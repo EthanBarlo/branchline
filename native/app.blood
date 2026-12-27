@@ -398,9 +398,11 @@ priv fn State.start_draft(mut s: State, move d: Draft, base: ui.Id) {
     let _ = s.list.scroll_to(off)
     for i in 0..s.refs.len() {
         if s.refs[i].part != .Draft { continue }
-        // Bring the box into view when it opened below the page.
-        let foot = s.list.rows.top(i) + ui.engine.units(s.draft_h())
-        if foot > off + s.list.view { let _ = s.list.scroll_to(foot - s.list.view) }
+        // Bring the box into view when it opened off the page.
+        let top = s.list.rows.top(i)
+        let foot = top + ui.engine.units(s.draft_h())
+        let head = ui.engine.units(HEAD_H + ROW_H * 3.0)
+        if top - head < off { let _ = s.list.scroll_to(top - head) } else if foot > off + s.list.view { let _ = s.list.scroll_to(foot - s.list.view) }
         s.focus = .Some(base.child("pane").child("diff").index(i).child("card").child("box"))
         return
     }

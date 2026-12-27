@@ -1,0 +1,288 @@
+namespace branchline.closed
+
+priv fn hash(c: str) -> str { branchline.branches.hash(c) }
+
+priv fn review() -> branchline.store.Review { branchline.branches.review() }
+
+priv fn item(key: str, head: str) -> branchline.remote.MergeItem {
+    branchline.remote.MergeItem { pr_key: key.clone(), approval: .Approved, merge: .Merged, cleanup: .Some(.Deleted), source_hash: hash(head), target_hash: hash("b") }
+}
+
+priv fn row(folder: str, status: branchline.remote.RowStatus) -> branchline.remote.BranchRow {
+    branchline.remote.BranchRow { repository: branchline.branches.repo(folder), source_branch: branchline.branches.FROM, target_branch: "main", source_hash: .Some(hash("a")), target_hash: .Some(hash("b")), merge_base_hash: .Some(hash("c")), status }
+}
+
+priv fn swept(state: branchline.remote.CleanupState) -> Option<branchline.remote.Cleanup> { .Some(branchline.remote.Cleanup { state }) }
+
+/// A review whose only request is merged and cleaned up.
+priv fn merged() -> branchline.remote.ReviewState {
+    let s = branchline.branches.opened()
+    s.operation = .Some(branchline.remote.Operation { action: .Merge, state: .Complete, updated_at: "2026-12-27T00:00:00Z", items: [item(".#7", "a")] })
+    s
+}
+
+priv fn comment(id: str, body: str) -> branchline.store.Comment {
+    branchline.store.Comment { id: id.clone(), file_id: "new.ts", path: "new.ts", side: .Additions, line_start: 1, line_end: 1, body: body.clone(), fingerprint: "v", context: "", created_at: "2026-12-27T00:00:00Z" }
+}
+
+priv fn sent(id: str, body: str) -> branchline.remote.Publication {
+    branchline.remote.Publication { comment_id: id.clone(), state: .Synced, remote_id: .Some(1), acknowledged: .Some(branchline.remote.Published { body: body.clone() }), anchor: branchline.remote.Anchor { pr_key: ".#7", source_hash: hash("a"), target_hash: hash("b"), path: "new.ts", side: .Additions, line_start: 1, line_end: 1, fingerprint: "v" } }
+}
+
+/// Bitbucket with the review's request in `state`.
+priv fn bitbucket(state: str) -> branchline.branches.World {
+    let w = branchline.branches.world()
+    w.prs[0].state = state.clone()
+    w
+}
+
+/// Asks about `s` with `w` as Bitbucket.
+priv fn asked(move w: branchline.branches.World, r: branchline.store.Review, s: branchline.remote.ReviewState, automatic: bool) -> Check needs { std.tasks.Tasks } {
+    let script = branchline.branches.Script.new(move w, 0)
+    defer branchline.branches.Script.close(move script)
+    let stop = std.sync.Atomic.new(false)
+    provide { branchline.branches.Fake(script) } { check(r, .Some(s.clone()), automatic, stop) }
+}
+
+test "finished only when every request is closed" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = branchline.branches.opened()
+        s.pull_requests.push(branchline.branches.request("child", 8, "d"))
+        for state in ["MERGED", "DECLINED", "SUPERSEDED", "OPEN", "ODD"] {
+            let w = bitbucket("MERGED")
+            let p = branchline.branches.request("child", 8, "d")
+            p.state = state.clone()
+            w.prs.push(move p)
+            let c = asked(move w, review(), s, false)
+            assert c.verdict == (if state == "OPEN" { .Open } else if state == "ODD" { .Unknown } else { .Finished })
+            assert [r.state.clone() for r in c.requests] == ["MERGED", state.clone()] && c.name == "Branch"
+        }
+    }
+}
+
+test "no answer never counts as closed" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for code in [401u64, 403, 404, 429, 500] {
+            let w = bitbucket("MERGED")
+            w.broken.insert("read .", branchline.remote.Failure { message: "Bitbucket returned $code", status: .Some(code) })
+            let c = asked(move w, review(), branchline.branches.opened(), false)
+            assert c.verdict == .Unknown && c.requests[0].state == "UNAVAILABLE" && c.reason.contains("$code") && c.reason.contains("was kept")
+        }
+        let w = bitbucket("MERGED")
+        w.prs[0].repository.workspace = "elsewhere"
+        assert asked(move w, review(), branchline.branches.opened(), false).reason.contains("different repository or PR identity")
+        let script = branchline.branches.Script.new(bitbucket("MERGED"), 0)
+        defer branchline.branches.Script.close(move script)
+        let stop = std.sync.Atomic.new(true)
+        provide { branchline.branches.Fake(script) } {
+            assert check(review(), .Some(branchline.branches.opened()), false, stop).verdict == .Unknown
+            assert check(review(), .None, false, stop).reason.contains("missing Bitbucket metadata")
+            let local = review()
+            local.remote = .None
+            assert check(local, .None, false, stop).verdict == .Blocked && script.count("") == 0
+        }
+    }
+}
+
+test "an unfinished merge or approval blocks" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for n in 0..11 {
+            let s = merged()
+            let op = s.operation.take() ?? branchline.remote.Operation { action: .Merge, state: .Complete, updated_at: "" }
+            match n {
+                0 => { op.state = .Running }
+                1 => { op.state = .Paused }
+                2 => { op.action = .Approve; op.state = .Paused }
+                3 => { op.items[0].merge = .Failed }
+                4 => { op.items[0].merge = .Unknown }
+                5 => { op.items[0].cleanup = .Some(.Retained) }
+                6 => { op.items[0].cleanup = .None }
+                7 => { op.items[0].pointer_state = .Some(.Review) }
+                8 => { op.items[0].error = .Some("Cleanup failed") }
+                9 => { op.error = .Some("Checks still pending") }
+                _ => { op.items[0].source_hash = hash("e") }
+            }
+            s.operation = .Some(move op)
+            assert !is_merge_complete(s)
+            let c = asked(bitbucket("MERGED"), review(), s, false)
+            assert c.verdict == .Blocked && c.reason == UNFINISHED
+        }
+        assert is_merge_complete(merged()) && asked(bitbucket("MERGED"), review(), merged(), false).verdict == .Finished
+    }
+}
+
+test "work without a request, and uncertain branch steps, keep the review" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let quiet = row("child", .NoChanges)
+        quiet.merge_base_hash = .Some(hash("a"))
+        let created = quiet.clone()
+        created.creation = .Some(branchline.remote.Creation { state: .Unknown, source_hash: hash("a"), target_hash: hash("b"), started_at: "2026-12-27T00:00:00Z", marker: "aaaaaaaaaaaaaaaaaaaaaaaa" })
+        let rows: Vec<branchline.remote.BranchRow> = [row("child", .Changes), row("child", .Unavailable), created.clone()]
+        for state in [branchline.remote.CleanupState.Pending, .Checking, .Sending, .Retained, .Unknown] { let r = quiet.clone(); r.cleanup = swept(state); rows.push(move r) }
+        for r in rows {
+            let s = branchline.branches.opened()
+            s.repositories = .Some([r.clone()])
+            let w = bitbucket("MERGED")
+            w.refs.insert("child:source", hash("a"))
+            // The quiet branch is all inside its target; the busy one is not.
+            if r.merge_base_hash == .Some(hash("a")) { w.bases.insert("child", hash("a")) }
+            assert asked(move w, review(), s, false).verdict == .Blocked
+        }
+        let done = row(".", .MissingBranch)
+        done.pr_id = .Some(7)
+        done.cleanup = swept(.Deleted)
+        let s = branchline.branches.opened()
+        s.repositories = .Some([done.clone()])
+        assert asked(bitbucket("MERGED"), review(), s, false).verdict == .Finished
+        // Someone pushed to the branch again.
+        let w = bitbucket("MERGED")
+        w.refs.insert(".:source", hash("e"))
+        assert asked(move w, review(), s, true).reason.contains("different revision")
+    }
+}
+
+test "deleted branches need an exact closed request or proof that the target has the work" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = branchline.branches.opened()
+        let first = row(".", .Unavailable)
+        first.pr_id = .Some(7)
+        let empty = row("empty", .Unavailable)
+        empty.merge_base_hash = .Some(hash("a"))
+        s.repositories = .Some([first.clone(), row("child", .Unavailable), empty.clone()])
+        for kind in ["closed", "open", "other", "contained", "denied"] {
+            let w = bitbucket("MERGED")
+            w.refs.clear()
+            let p = branchline.branches.request("child", 8, if kind == "other" { "d" } else { "a" })
+            p.state = if kind == "open" { "OPEN" } else { "MERGED" }
+            if kind != "contained" { w.prs.push(move p) } else { w.refs.insert("child:target", hash("e")); w.bases.insert("child", hash("a")) }
+            if kind == "denied" { w.broken.insert("find child", branchline.remote.Failure { message: "Permission denied", status: .Some(403) }) }
+            let c = asked(move w, review(), s, true)
+            match kind {
+                "closed" => assert c.verdict == .Finished && [r.id for r in c.requests] == [7, 8]
+                "open" => assert c.verdict == .Blocked && c.reason.contains("still open")
+                "other" => assert c.verdict == .Blocked && c.reason.contains("have not been confirmed merged")
+                "contained" => assert c.verdict == .Finished
+                _ => assert c.verdict == .Unknown
+            }
+        }
+    }
+}
+
+test "cleaning up alone notices new requests, forgives finished merges, and keeps unpublished feedback" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w = bitbucket("DECLINED")
+        w.prs.push(branchline.branches.request(".", 9, "a"))
+        assert asked(move w, review(), branchline.branches.opened(), true).reason.contains("PR for this branch is still open")
+        // Paused in cleanup, but by now everything is merged and every branch is gone.
+        let s = merged()
+        let op = s.operation.take() ?? branchline.remote.Operation { action: .Merge, state: .Paused, updated_at: "" }
+        op.state = .Paused
+        op.items[0].cleanup = .Some(.Unknown)
+        s.operation = .Some(move op)
+        let left = row(".", .PullRequest)
+        left.pr_id = .Some(7)
+        left.cleanup = swept(.Unknown)
+        s.repositories = .Some([left.clone()])
+        let gone = bitbucket("MERGED")
+        let _ = gone.refs.remove(".:source")
+        assert asked(move gone, review(), s, true).verdict == .Finished
+        let noted = review()
+        noted.comments.push(comment("c1", "Not sent yet"))
+        let kept = asked(bitbucket("MERGED"), noted, branchline.branches.opened(), true)
+        assert kept.verdict == .Blocked && kept.unpublished == 1 && kept.reason.contains("unpublished feedback")
+        assert asked(bitbucket("MERGED"), noted, branchline.branches.opened(), false).verdict == .Finished
+    }
+}
+
+test "drafts, edits and unsent deletions count as unpublished" {
+    let p: Map<str, branchline.remote.Publication> = Map.new()
+    assert unpublished([comment("a", "x")], p) == 1
+    p.insert("a", sent("a", "x"))
+    assert unpublished([comment("a", "x")], p) == 0 && unpublished([comment("a", "edited")], p) == 1 && unpublished([], p) == 1
+    let _ = p.modify("a", { mut q => q.acknowledged = .Some(branchline.remote.Published { body: "x", deleted: true }) })
+    assert unpublished([], p) == 0
+    let _ = p.modify("a", { mut q => { q.state = .Failed; q.remote_id = .None } })
+    assert unpublished([], p) == 0 && unpublished([comment("a", "x")], p) == 1
+}
+
+test "a merge under way can't be removed" {
+    assert removal_problem(branchline.branches.opened()) is .None && removal_problem(merged()) is .None
+    let s = merged()
+    let op = s.operation.take() ?? branchline.remote.Operation { action: .Merge, state: .Paused, updated_at: "" }
+    op.state = .Paused
+    s.operation = .Some(op.clone())
+    assert removal_problem(s) is .Some(_)
+    op.items[0].merge = .Failed
+    s.operation = .Some(move op)
+    assert removal_problem(s) is .None && !all_closed(s)
+}
+
+// ---- The dialog ----
+
+/// A merge that Bitbucket finished while Branchline was paused, before any cleanup.
+priv fn paused() -> branchline.remote.ReviewState {
+    let s = merged()
+    let r = row(".", .PullRequest)
+    r.pr_id = .Some(7)
+    s.repositories = .Some([r.clone()])
+    set(mut s, { mut op => { op.state = .Paused; op.items[0].cleanup = .None } })
+    s
+}
+
+priv fn set(mut s: branchline.remote.ReviewState, edit: |mut branchline.remote.Operation| -> ()) {
+    if s.operation.take() is .Some(op) { let next = move op; edit(mut next); s.operation = .Some(move next) }
+}
+
+priv fn seen(s: branchline.remote.ReviewState) -> Option<Preview> { .Some(Preview { requests: s.pull_requests.clone(), rows: s.repositories.clone() ?? [] }) }
+
+test "a finished merge offers to resume until its branches are gone" {
+    let s = paused()
+    s.pull_requests[0].state = "MERGED"
+    set(mut s, { mut op => op.state = .Complete })
+    let pending = offer(s, .Merge, seen(s))
+    assert !pending.ready_to_finish && pending.resume && pending.can_merge
+    set(mut s, { mut op => op.items[0].cleanup = .Some(.Deleted) })
+    let rows = s.repositories.take() ?? []
+    rows[0].cleanup = swept(.Deleted)
+    s.repositories = .Some(move rows)
+    let ended = offer(s, .Merge, seen(s))
+    assert ended.ready_to_finish && !ended.resume && ended.can_merge
+}
+
+test "blockers, a missing preview and drafts offer nothing" {
+    let s = paused()
+    let blocked = Preview { requests: s.pull_requests.clone(), rows: s.repositories.clone() ?? [], blockers: ["A repository is unavailable"] }
+    let o = offer(s, .Merge, .Some(move blocked))
+    assert !o.can_merge && !o.can_approve
+    let none = offer(s, .Merge, .None)
+    assert !none.can_merge && !none.can_approve
+    s.pull_requests[0].draft = true
+    assert !offer(s, .Approve, seen(s)).can_approve
+}
+
+test "a repository without a request still needs approving, and only the same action counts as done" {
+    let s = paused()
+    set(mut s, { mut op => { op.action = .Approve; op.state = .Complete } })
+    assert offer(s, .Approve, seen(s)).approved && !offer(s, .Merge, seen(s)).approved
+    s.pull_requests[0].state = "MERGED"
+    let rows = s.repositories.take() ?? []
+    rows.push(row("child", .Changes))
+    s.repositories = .Some(move rows)
+    let o = offer(s, .Approve, seen(s))
+    assert !o.approved && o.can_approve && o.can_merge
+}
+
+test "empty and missing branches can be cleaned up until that is on record" {
+    for status in [branchline.remote.RowStatus.NoChanges, .MissingBranch] {
+        let s = paused()
+        s.operation = .None
+        let r = row(".", status)
+        assert offer(s, .Merge, .Some(Preview { requests: [], rows: [r.clone()] })).can_merge
+        r.cleanup = swept(if status == .NoChanges { .Deleted } else { .Skipped })
+        assert !offer(s, .Merge, .Some(Preview { requests: [], rows: [r.clone()] })).can_merge
+    }
+}
+
+test "uncertain and conflicting comments are never sent blindly" {
+    assert !can_publish([], []) && !can_publish([], [.Unknown, .Conflict]) && can_publish([], [.Unknown, .Draft]) && !can_publish(["Branch changed"], [.Draft])
+}

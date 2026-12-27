@@ -1,0 +1,670 @@
+namespace branchline.branches
+
+// ---- A scripted Bitbucket, shared by the tests of every module that reads branches ----
+
+pub fn hash(c: str) -> str { std.text.join([c.clone() for _i in 0..40], "") }
+pub const FROM: str = "feature/APP-123"
+pub const ONTO: str = "main"
+
+pub fn repo(folder: str) -> branchline.remote.Mapping {
+    branchline.remote.Mapping { relative_path: folder.clone(), workspace: "team", repo_slug: if folder == "." { "root" } else { folder.replace("/", "-") } }
+}
+
+pub fn request(folder: str, id: u64, head: str) -> branchline.remote.PullRequest {
+    let m = repo(folder)
+    branchline.remote.PullRequest {
+        id, url: "https://bitbucket.org/team/${m.repo_slug}/pull-requests/$id", repository: m, title: "APP-123 changes"
+        source_branch: FROM, target_branch: ONTO, source_hash: hash(head), target_hash: hash("b"), merge_base_hash: .Some(hash("c"))
+        author: branchline.remote.Person { id: "author", name: "Author" }, state: "OPEN"
+    }
+}
+
+pub struct World {
+    /// `folder:source` and `folder:target` to a commit.
+    pub refs: Map<str, str> = Map.new()
+    pub prs: Vec<branchline.remote.PullRequest> = []
+    /// `folder@commit` to the files changed since the merge base.
+    pub changes: Map<str, Vec<branchline.remote.Changed>> = Map.new()
+    /// `folder@commit:path` to a file's text. Anything else reads as its own address.
+    pub files: Map<str, str> = Map.new()
+    /// The same address to the tag its answer carries; the usual one comes from the text.
+    pub etags: Map<str, str> = Map.new()
+    pub attributes: Map<str, Vec<str>> = Map.new()
+    /// Paths over the size limit, or in large-file storage.
+    pub huge: Vec<str> = []
+    pub stored_elsewhere: Vec<str> = []
+    /// Paths whose metadata promises more than arrives.
+    pub short: Vec<str> = []
+    /// `call folder`, or just `call`, to the failure it answers.
+    pub broken: Map<str, branchline.remote.Failure> = Map.new()
+    /// Creating a request works, but its answer is lost.
+    pub lose_answer: bool = false
+    /// A commit pushed to `folder:source` just before the request is created.
+    pub push_first: str = ""
+    /// The first read of this folder's source branch finds its request merged and the branch gone.
+    pub merge_race: str = ""
+    /// What `folder:source` contains of `folder:target`, when not the usual commit.
+    pub bases: Map<str, str> = Map.new()
+    pub calls: Vec<str> = []
+}
+
+/// Everything the fake needs, usable from every thread.
+pub struct Script {
+    pub world: std.sync.Shared<std.sync.Mutex<World>>
+    /// Requests answered at once, as the live layer limits them.
+    pub slots: std.sync.Shared<std.sync.Semaphore>
+    /// Requests under way now and at most.
+    pub busy: std.sync.Shared<std.sync.Atomic<u64>>
+    pub most: std.sync.Shared<std.sync.Atomic<u64>>
+    pub delay_ms: u64
+}
+
+pub fn Script.new(move w: World, delay_ms: u64) -> Script {
+    Script { world: std.sync.Shared.new_mutex(move w), slots: std.sync.Shared.new(std.sync.Semaphore.new(20)), busy: std.sync.Shared.new_atomic<u64>(0), most: std.sync.Shared.new_atomic<u64>(0), delay_ms }
+}
+
+pub fn Script.close(move s: Script) {
+    let Script { world, slots, busy, most, delay_ms: _ } = move s
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release(move slots)
+    std.sync.Shared.release_atomic(move busy)
+    std.sync.Shared.release_atomic(move most)
+}
+
+pub fn Script.edit(s: Script, change: |mut World| -> ()) { s.world.with_mutex { mut w => change(mut w) } }
+
+pub fn Script.count(s: Script, call: str) -> u64 { s.world.with_mutex { mut w => w.calls.filter({ c => c.starts_with(call) }).len() } }
+
+priv fn pause(ms: u64) {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_cancel(.Some(ms * 1_000_000))
+    std.sync.WaitFlag.close(move flag)
+}
+
+/// One request: waits its turn and its time, is written down, and may be told to fail.
+priv fn Script.asked(s: Script, call: str, folder: str) fails { branchline.remote.Failure } {
+    s.slots.with { slots => slots.acquire(1) }
+    if s.delay_ms > 0 {
+        let now = s.busy.with { b => b.fetch_add(1, .AcqRel) } + 1
+        s.most.with { m => { let seen = m.load(.Acquire); while now > seen { let (at, won) = m.compare_exchange(seen, now, .AcqRel, .Acquire); if won { break }; seen = at } } }
+        pause(s.delay_ms)
+        s.busy.with { b => { let _ = b.fetch_sub(1, .AcqRel) } }
+    }
+    s.slots.with { slots => slots.release(1) }
+    let failed = s.world.with_mutex { mut w =>
+        w.calls.push("$call $folder")
+        match w.broken.get_cloned("$call $folder") { .Some(e) => Option<branchline.remote.Failure>.Some(e.clone()), .None => w.broken.get_cloned(call) }
+    }
+    if failed is .Some(e) { fail e.clone() }
+    if s.delay_ms > 0 && std.tasks.scope_cancelled() { fail failure("The request was cancelled.") }
+}
+
+pub layer Fake(s: Script): branchline.remote.Bitbucket {
+    fn open_pull_requests(account: str, repo: branchline.remote.Mapping) -> Vec<branchline.remote.PullRequest> fails { branchline.remote.Failure } {
+        s.asked("open", repo.relative_path)?
+        s.world.with_mutex { mut w => [p.clone() for p in w.prs if p.repository.relative_path == repo.relative_path && p.state == "OPEN"] }
+    }
+    fn find_pull_requests(account: str, repo: branchline.remote.Mapping, branch: str, states: Vec<str>) -> Vec<branchline.remote.PullRequest> fails { branchline.remote.Failure } {
+        s.asked("find", repo.relative_path)?
+        s.world.with_mutex { mut w => [p.clone() for p in w.prs if p.repository.relative_path == repo.relative_path && p.source_branch == branch && states.contains(p.state)] }
+    }
+    fn pull_request(account: str, repo: branchline.remote.Mapping, id: u64, details: bool) -> branchline.remote.PullRequest fails { branchline.remote.Failure } {
+        s.asked("read", repo.relative_path)?
+        let got = s.world.with_mutex { mut w => w.prs.find({ p => p.id == id && p.repository.relative_path == repo.relative_path }) }
+        if got is .Some(p) { p.clone() } else { fail branchline.remote.Failure { message: "PR not found", status: .Some(404) } }
+    }
+    fn create_pull_request(account: str, repo: branchline.remote.Mapping, source: str, target: str, title: str, description: str) -> branchline.remote.PullRequest fails { branchline.remote.Failure } {
+        s.asked("create", repo.relative_path)?
+        let (made, lost) = s.world.with_mutex { mut w =>
+            let folder = repo.relative_path.clone()
+            if w.push_first.len() > 0 { w.refs.insert("$folder:source", w.push_first.clone()) }
+            let p = request(folder, 20 + w.prs.len(), "a")
+            p.source_hash = w.refs.get_cloned("$folder:source") ?? ""
+            p.target_hash = w.refs.get_cloned("$folder:target") ?? ""
+            p.title = title.clone()
+            w.calls.push("described $description")
+            w.prs.push(p.clone())
+            (p, w.lose_answer)
+        }
+        if lost { fail branchline.remote.Failure.new("Connection timed out after acceptance") }
+        made
+    }
+    fn default_branch(account: str, repo: branchline.remote.Mapping) -> str fails { branchline.remote.Failure } { s.asked("access", repo.relative_path)?; ONTO }
+    fn branch(account: str, repo: branchline.remote.Mapping, name: str) -> Option<str> fails { branchline.remote.Failure } {
+        s.asked("branch", repo.relative_path)?
+        // The race is only real once the open requests have been listed.
+        while name == FROM && s.world.with_mutex({ mut w => w.merge_race == repo.relative_path }) && s.count("find ${repo.relative_path}") == 0 { pause(1) }
+        s.world.with_mutex { mut w =>
+            let folder = repo.relative_path.clone()
+            if name == FROM && w.merge_race == folder {
+                w.merge_race = ""
+                for p in mut w.prs { if p.repository.relative_path == folder { p.state = "MERGED"; p.merge_commit = .Some(hash("9")) } }
+                w.refs.insert("$folder:target", hash("9"))
+                let _ = w.refs.remove("$folder:source")
+            }
+            w.refs.get_cloned(if name == FROM { "$folder:source" } else { "$folder:target" })
+        }
+    }
+    fn merge_base(account: str, repo: branchline.remote.Mapping, source: str, target: str) -> str fails { branchline.remote.Failure } {
+        s.asked("base", repo.relative_path)?
+        s.world.with_mutex { mut w => if source == target { source.clone() } else { w.bases.get_cloned(repo.relative_path) ?? hash("c") } }
+    }
+    fn conflicts(account: str, repo: branchline.remote.Mapping, source: str, target: str) -> Vec<branchline.remote.Conflict> fails { branchline.remote.Failure } { [] }
+    fn changes(account: str, repo: branchline.remote.Mapping, base: str, head: str) -> Vec<branchline.remote.Changed> fails { branchline.remote.Failure } {
+        s.asked("changes", repo.relative_path)?
+        if base == head { return [] }
+        s.world.with_mutex { mut w => w.changes.get_cloned("${repo.relative_path}@$head") ?? [branchline.remote.Changed { status: "renamed", old_path: .Some("old.ts"), new_path: .Some("new.ts"), added: 1, removed: 1 }] }
+    }
+    fn file(account: str, repo: branchline.remote.Mapping, commit: str, path: str, limit: u64) -> branchline.remote.Raw fails { branchline.remote.Failure } {
+        s.asked("file", repo.relative_path)?
+        s.world.with_mutex { mut w =>
+            let at = "${repo.relative_path}@$commit:$path"
+            if w.stored_elsewhere.contains(path) { return branchline.remote.Raw { redirected: true } }
+            if w.huge.contains(path) { return branchline.remote.Raw { too_large: true, etag: "large" } }
+            let text = w.files.get_cloned(at) ?? "$at\n"
+            branchline.remote.Raw { bytes: .Some(std.bytes.of_str(text)), etag: w.etags.get_cloned(at) ?? "\"${std.enc.hex_32(std.crypto.sha256(text))[0..12]}\"" }
+        }
+    }
+    fn meta(account: str, repo: branchline.remote.Mapping, commit: str, path: str) -> Option<branchline.remote.Meta> fails { branchline.remote.Failure } {
+        s.asked("meta", repo.relative_path)?
+        s.world.with_mutex { mut w =>
+            let at = "${repo.relative_path}@$commit:$path"
+            let size = (w.files.get_cloned(at) ?? "$at\n").len()
+            if w.short.contains(path) { size += 5 }
+            .Some(branchline.remote.Meta { size, attributes: w.attributes.get_cloned(path) ?? [] })
+        }
+    }
+    fn pointers(account: str, repo: branchline.remote.Mapping, commit: str) -> Vec<branchline.remote.Pointer> fails { branchline.remote.Failure } { [] }
+    fn comments(account: str, pr: branchline.remote.PullRequest) -> Vec<branchline.remote.RemoteComment> fails { branchline.remote.Failure } { [] }
+    fn add_comment(account: str, pr: branchline.remote.PullRequest, comment: branchline.remote.Inline) -> branchline.remote.RemoteComment fails { branchline.remote.Failure } { fail failure("Unexpected write") }
+    fn edit_comment(account: str, pr: branchline.remote.PullRequest, id: u64, body: str) -> branchline.remote.RemoteComment fails { branchline.remote.Failure } { fail failure("Unexpected write") }
+    fn delete_comment(account: str, pr: branchline.remote.PullRequest, id: u64) fails { branchline.remote.Failure } { fail failure("Unexpected write") }
+    fn resolve_comment(account: str, pr: branchline.remote.PullRequest, id: u64, resolved: bool) fails { branchline.remote.Failure } { fail failure("Unexpected write") }
+    fn approve(account: str, pr: branchline.remote.PullRequest) fails { branchline.remote.Failure } { fail failure("Unexpected write") }
+    fn request_changes(account: str, pr: branchline.remote.PullRequest) fails { branchline.remote.Failure } { fail failure("Unexpected write") }
+    fn merge(account: str, pr: branchline.remote.PullRequest) -> branchline.remote.Merged fails { branchline.remote.Failure } { fail failure("Unexpected write") }
+    fn merge_status(account: str, pr: branchline.remote.PullRequest, task: str) -> branchline.remote.Task fails { branchline.remote.Failure } { fail failure("Unexpected write") }
+    fn check_write(account: str, repo: branchline.remote.Mapping) fails { branchline.remote.Failure } {}
+    fn push_login(account: str) -> branchline.remote.Login fails { branchline.remote.Failure } { fail failure("Unexpected write") }
+}
+
+/// Keeps nothing; the book holds the state.
+pub layer Forgets: branchline.remote.Keeper { fn keep(review: str, state: branchline.remote.ReviewState) fails { branchline.remote.Failure } {} }
+
+// ---- The usual project: one repository of each kind ----
+
+pub fn world() -> World {
+    let w = World { prs: [request(".", 7, "a")] }
+    w.refs.insert(".:source", hash("a"))
+    w.refs.insert("child:source", hash("d"))
+    w.refs.insert("empty:source", hash("b"))
+    for f in [".", "child", "empty", "absent"] { w.refs.insert("$f:target", hash("b")) }
+    w
+}
+
+pub fn settings(folders: Vec<str>) -> branchline.remote.ProjectSettings { branchline.remote.ProjectSettings { bitbucket_connection_id: .Some("bb"), repositories: [repo(f) for f in folders] } }
+
+pub fn usual() -> branchline.remote.ProjectSettings { settings([".", "child", "empty", "absent"]) }
+
+pub fn review() -> branchline.store.Review {
+    branchline.store.Review { id: "r", project_id: "p", kind: .Saved, name: "Branch", repo_path: "/x", base_branch: ONTO, feature_branch: FROM, include_working_tree: false, created_at: "2026-12-27T10:15:00.042Z", remote: .Some(true) }
+}
+
+pub fn opened() -> branchline.remote.ReviewState { branchline.remote.ReviewState { connection_id: "bb", pull_requests: [request(".", 7, "a")] } }
+
+priv fn reload(b: branchline.remote.Book, set: branchline.remote.ProjectSettings, mut snap: branchline.remote.RemoteSnapshot) needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let started = false
+    refresh(b, review(), set, { => false }, { move p =>
+        if !started { branchline.remote_files.begin(mut snap, [s.repository.relative_path.clone() for s in p.steps]); started = true }
+        let Progress { steps: _, part } = move p
+        if move part is .Some(l) { branchline.remote_files.put(mut snap, move l) }
+    })?
+}
+
+priv fn row(b: branchline.remote.Book, folder: str) -> branchline.remote.BranchRow { row_of(b.read(), folder) ?? branchline.remote.BranchRow { repository: repo("none"), source_branch: "", target_branch: "", status: .Unavailable } }
+
+test "one starter request brings in every repository, each with its own status" {
+    let s = Script.new(world(), 0)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    let snap = branchline.remote.RemoteSnapshot {}
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks } {
+        reload(b, usual(), mut snap)?
+        let kinds = [r.status for r in b.read().repositories ?? []]
+        assert kinds == [.PullRequest, .Changes, .NoChanges, .MissingBranch]
+        assert [f.id.clone() for f in snap.files] == ["child/new.ts", "new.ts"]
+        assert snap.repos.len() == 4 && !branchline.remote_files.is_loading(snap) && snap.repos.all({ r => r.error.len() == 0 })
+        assert snap.warnings == ["absent: Source branch $FROM does not exist in this repository."]
+        assert preflight(b, review(), usual(), snap, .None)? == []
+        assert s.count("create") == 0
+    }
+}
+
+test "a refresh follows the target branch and splits again from there" {
+    let s = Script.new(world(), 0)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    let snap = branchline.remote.RemoteSnapshot {}
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks } {
+        reload(b, usual(), mut snap)?
+        s.edit({ mut w => { w.refs.insert(".:target", hash("e")); w.prs[0].target_hash = hash("e"); w.bases.insert(".", hash("f")) } })
+        reload(b, usual(), mut snap)?
+        let r = row(b, ".")
+        assert r.status == .PullRequest && r.target_hash == .Some(hash("e")) && r.merge_base_hash == .Some(hash("f"))
+        assert snap.files.any({ f => f.folder == "." && f.base_commit == hash("f") })
+    }
+}
+
+test "a request that disagrees with its branch leaves the repository unavailable and blocks" {
+    let s = Script.new(world(), 0)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    let snap = branchline.remote.RemoteSnapshot {}
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks } {
+        s.edit({ mut w => w.refs.insert(".:target", hash("e")) })
+        reload(b, usual(), mut snap)?
+        assert row(b, ".").status == .Unavailable && !snap.files.any({ f => f.folder == "." })
+        assert snap.repos[0].error.contains("consistent revision")
+        assert preflight(b, review(), usual(), snap, .None)?.any({ m => m.contains("consistent revision") })
+    }
+}
+
+test "a merge and deletion elsewhere, even between two reads, keeps the reviewed comparison" {
+    for known in [true, false] {
+        let s = Script.new(world(), 0)
+        defer Script.close(move s)
+        let b = branchline.remote.Book.new("r", opened())
+        defer branchline.remote.Book.drop(move b)
+        let snap = branchline.remote.RemoteSnapshot {}
+        provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks } {
+            s.edit({ mut w => w.prs.push(request("child", 8, "d")) })
+            if known { reload(b, usual(), mut snap)? }
+            s.edit({ mut w => { w.merge_race = "child"; w.calls = [] } })
+            reload(b, usual(), mut snap)?
+            let r = row(b, "child")
+            assert r.status == .PullRequest && r.error is .None && r.pr_id == .Some(8)
+            assert r.source_hash == .Some(hash("d")) && r.target_hash == .Some(hash("b")) && r.merge_base_hash == .Some(hash("c"))
+            assert linked(b.read(), "child") is .Some(p) && p.state == "MERGED"
+            assert snap.files.any({ f => f.folder == "child" && f.head_commit == hash("d") })
+            assert preflight(b, review(), usual(), snap, .None)? == []
+        }
+    }
+}
+
+test "a missing source branch never hides unmerged work" {
+    for uncertain in [false, true] {
+        let s = Script.new(world(), 0)
+        defer Script.close(move s)
+        let b = branchline.remote.Book.new("r", opened())
+        defer branchline.remote.Book.drop(move b)
+        let snap = branchline.remote.RemoteSnapshot {}
+        provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+            reload(b, usual(), mut snap)?
+            if uncertain {
+                s.edit({ mut w => w.broken.insert("create", failure("Connection timed out")) })
+                assert (try ensure_pull_requests(b, review(), usual(), snap, ["child"], false)) is .Err(_)
+            }
+            s.edit({ mut w => { let _ = w.refs.remove("child:source"); let _ = w.refs.remove("child:target") } })
+            reload(b, usual(), mut snap)?
+            let r = row(b, "child")
+            assert r.status == .Unavailable && r.source_hash == .Some(hash("d"))
+            assert (r.error ?? "").contains(if uncertain { "creation is still unconfirmed" } else { "changes without a matching closed PR" })
+            assert preflight(b, review(), usual(), snap, .None)?.len() > 0
+        }
+    }
+    let s = Script.new(world(), 0)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    let snap = branchline.remote.RemoteSnapshot {}
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks } {
+        s.edit({ mut w => { w.prs.push(request("child", 8, "d")); let _ = w.refs.remove("child:source") } })
+        reload(b, usual(), mut snap)?
+        assert (row(b, "child").error ?? "").contains("still open") && (row(b, "child").error ?? "").contains("will not skip unmerged changes")
+    }
+}
+
+test "closed requests are found after both branches are gone, but only exact ones" {
+    for state in closed_states() {
+        let s = Script.new(world(), 0)
+        defer Script.close(move s)
+        let b = branchline.remote.Book.new("r", opened())
+        defer branchline.remote.Book.drop(move b)
+        let snap = branchline.remote.RemoteSnapshot {}
+        provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks } {
+            reload(b, usual(), mut snap)?
+            s.edit({ mut w => { w.prs[0].state = state.clone(); let p = request("child", 21, "d"); p.state = state.clone(); w.prs.push(move p); w.refs.clear() } })
+            reload(b, usual(), mut snap)?
+            assert row(b, ".").status == .PullRequest && row(b, "child").pr_id == .Some(21) && row(b, "child").target_hash == .Some(hash("b"))
+            assert row(b, "empty").status == .MissingBranch || row(b, "empty").error is .Some(_)
+            let blockers = preflight(b, review(), usual(), snap, .Some([".", "child"]))?
+            // A declined request can be read, but never merged.
+            assert (state == "MERGED") == !blockers.any({ m => m.contains("cannot be merged") })
+        }
+    }
+    for kind in ["target", "duplicate", "other work"] {
+        let s = Script.new(world(), 0)
+        defer Script.close(move s)
+        let b = branchline.remote.Book.new("r", opened())
+        defer branchline.remote.Book.drop(move b)
+        let snap = branchline.remote.RemoteSnapshot {}
+        provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks } {
+            reload(b, usual(), mut snap)?
+            s.edit({ mut w =>
+                let p = request("child", 21, if kind == "other work" { "e" } else { "d" })
+                p.state = "MERGED"
+                if kind == "target" { p.target_branch = "release" }
+                w.prs.push(p.clone())
+                if kind == "duplicate" { p.id = 22; p.state = "DECLINED"; w.prs.push(move p) }
+                let _ = w.refs.remove("child:source")
+                let _ = w.refs.remove("child:target")
+            })
+            reload(b, usual(), mut snap)?
+            let r = row(b, "child")
+            assert r.status == .Unavailable && r.pr_id is .None
+            assert (r.error ?? "").contains(if kind == "duplicate" { "Multiple closed PRs" } else { "without a matching closed PR" })
+        }
+    }
+}
+
+test "missing targets, closed doors and conflicting requests stay visible and block" {
+    for kind in ["target", "permission", "conflict"] {
+        let s = Script.new(world(), 0)
+        defer Script.close(move s)
+        let b = branchline.remote.Book.new("r", opened())
+        defer branchline.remote.Book.drop(move b)
+        let snap = branchline.remote.RemoteSnapshot {}
+        provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks } {
+            s.edit({ mut w => match kind {
+                "target" => { let _ = w.refs.remove("child:target") }
+                "permission" => w.broken.insert("access child", branchline.remote.Failure { message: "Repository access denied", status: .Some(403) })
+                _ => { let p = request("child", 99, "d"); p.target_branch = "release"; w.prs.push(move p) }
+            } })
+            reload(b, usual(), mut snap)?
+            assert row(b, "child").status == .Unavailable && preflight(b, review(), usual(), snap, .None)?.len() > 0
+        }
+    }
+}
+
+test "changed mappings never shrink or redirect a saved review" {
+    let s = Script.new(world(), 0)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    let snap = branchline.remote.RemoteSnapshot {}
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks } {
+        reload(b, usual(), mut snap)?
+        let more = settings([".", "child", "empty", "absent", "extra"])
+        assert preflight(b, review(), more, snap, .None)? == ["The project’s repository mappings changed. Refresh and review the full branch before continuing."]
+        let moved = usual()
+        moved.repositories[1].repo_slug = "replacement"
+        reload(b, moved, mut snap)?
+        assert row(b, "child").repository.repo_slug == "child" && row(b, "child").status == .Unavailable
+        reload(b, settings(["."]), mut snap)?
+        assert (b.read().repositories ?? []).len() == 4 && row(b, "empty").status == .Unavailable
+    }
+}
+
+test "new work in an empty or missing repository blocks until it is reviewed" {
+    for folder in ["empty", "absent"] {
+        let s = Script.new(world(), 0)
+        defer Script.close(move s)
+        let b = branchline.remote.Book.new("r", opened())
+        defer branchline.remote.Book.drop(move b)
+        let snap = branchline.remote.RemoteSnapshot {}
+        provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks } {
+            reload(b, usual(), mut snap)?
+            s.edit({ mut w => w.refs.insert("$folder:source", hash("e")) })
+            assert preflight(b, review(), usual(), snap, .None)? == ["$folder: The branch changed since it was loaded. Refresh and review its latest changes before continuing."]
+            reload(b, usual(), mut snap)?
+            assert snap.files.any({ f => f.folder == folder }) && preflight(b, review(), usual(), snap, .None)? == []
+        }
+    }
+}
+
+test "a check can cover some repositories, shows its progress, and waits for loading" {
+    let s = Script.new(world(), 0)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    let snap = branchline.remote.RemoteSnapshot {}
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks } {
+        reload(b, usual(), mut snap)?
+        s.edit({ mut w => { w.calls = []; w.broken.insert("access child", failure("Repository access denied")) } })
+        assert preflight(b, review(), usual(), snap, .None)? == ["child: Repository access denied"]
+        let states = [(if r.check is .Some(c) { c.state } else { branchline.remote.CheckState.Queued }) for r in b.read().repositories ?? []]
+        assert states == [.Ready, .Failed, .Ready, .Ready]
+        s.edit({ mut w => w.calls = [] })
+        assert preflight(b, review(), usual(), snap, .Some(["empty"]))? == [] && s.count("access") == 1
+        assert preflight(b, review(), usual(), snap, .Some(["nowhere"]))? == ["Choose a repository from the captured branch review."]
+        branchline.remote_files.begin(mut snap, [".", "child", "empty", "absent"])
+        s.edit({ mut w => w.calls = [] })
+        assert preflight(b, review(), usual(), snap, .None)? == ["Wait for all repositories to finish loading before continuing."]
+        assert s.count("") == 0
+    }
+}
+
+priv fn note(id: str, folder: str) -> branchline.remote.Publication {
+    branchline.remote.Publication { comment_id: id.clone(), state: .Draft, anchor: branchline.remote.Anchor { pr_key: branchline.remote.branch_key(folder), source_hash: hash("d"), target_hash: hash("b"), path: "new.ts", side: .Additions, line_start: 1, line_end: 1, fingerprint: "v" } }
+}
+
+test "a request is created once, linked at once, and its drafts move onto it" {
+    let s = Script.new(world(), 0)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    let snap = branchline.remote.RemoteSnapshot {}
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        reload(b, usual(), mut snap)?
+        b.change({ mut r => { r.publications.insert("c1", note("c1", "child")); r.publications.insert("c2", note("c2", "empty")) } })?
+        ensure_pull_requests(b, review(), usual(), snap, ["child", "child"], false)?
+        ensure_pull_requests(b, review(), usual(), snap, ["child"], true)?
+        assert s.count("create") == 1 && row(b, "child").pr_id == .Some(21) && row(b, "child").creation is .None
+        assert b.read().publications.get("c1")?.anchor.pr_key == "child#21" && b.read().publications.get("c2")?.anchor.pr_key == "empty#branch"
+        // The marker is the Electron app's, so either app finds the other's request.
+        let marker = std.enc.hex_32(std.crypto.sha256("r:child:${hash("d")}:${hash("b")}"))[0..24].clone()
+        assert s.count("described Changes for $FROM, reviewed with https://bitbucket.org/team/root/pull-requests/7.\n\nCreated by Branchline (review $marker).") == 1
+        assert (try ensure_pull_requests(b, review(), usual(), snap, ["empty"], true)) is .Err(e) && e.message.contains("no reviewed branch changes")
+    }
+}
+
+test "a lost answer is reconciled, never posted again" {
+    let s = Script.new(world(), 0)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    let snap = branchline.remote.RemoteSnapshot {}
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        reload(b, usual(), mut snap)?
+        s.edit({ mut w => w.lose_answer = true })
+        assert (try ensure_pull_requests(b, review(), usual(), snap, ["child"], false)) is .Err(e) && e.message.contains("timed out")
+        assert row(b, "child").creation is .Some(c) && c.state == .Unknown
+        ensure_pull_requests(b, review(), usual(), snap, ["child"], true)?
+        assert s.count("create") == 1 && row(b, "child").pr_id == .Some(21)
+    }
+}
+
+test "an unconfirmed creation with nothing to show is never repeated, and a refusal can be" {
+    let s = Script.new(world(), 0)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    let snap = branchline.remote.RemoteSnapshot {}
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        reload(b, usual(), mut snap)?
+        s.edit({ mut w => w.broken.insert("create", branchline.remote.Failure { message: "Missing write scope", status: .Some(403) }) })
+        assert (try ensure_pull_requests(b, review(), usual(), snap, ["child"], false)) is .Err(_)
+        assert row(b, "child").creation is .Some(c) && c.state == .Failed
+        s.edit({ mut w => w.broken.insert("create", branchline.remote.Failure { message: "Connection timed out", status: .Some(408) }) })
+        assert (try ensure_pull_requests(b, review(), usual(), snap, ["child"], false)) is .Err(_)
+        assert row(b, "child").creation is .Some(d) && d.state == .Unknown
+        s.edit({ mut w => w.broken = Map.new() })
+        reload(b, usual(), mut snap)?
+        assert (try ensure_pull_requests(b, review(), usual(), snap, ["child"], true)) is .Err(e) && e.message.contains("unconfirmed")
+        assert s.count("create") == 2
+    }
+}
+
+test "a push while the request is created keeps the link and stops" {
+    let s = Script.new(world(), 0)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    let snap = branchline.remote.RemoteSnapshot {}
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        reload(b, usual(), mut snap)?
+        s.edit({ mut w => w.push_first = hash("e") })
+        assert (try ensure_pull_requests(b, review(), usual(), snap, ["child"], false)) is .Err(e) && e.message.contains("branch changed while")
+        assert row(b, "child").pr_id == .Some(21) && row(b, "child").creation is .None
+    }
+}
+
+test "after a failed creation nothing new starts, and those already sent are saved" {
+    let s = Script.new(world(), 20)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    let snap = branchline.remote.RemoteSnapshot {}
+    let extras = ["x0", "x1", "x2", "x3", "x4"]
+    let set = settings([".", "child", "x0", "x1", "x2", "x3", "x4"])
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        s.edit({ mut w => for f in extras { w.refs.insert("$f:source", hash("d")); w.refs.insert("$f:target", hash("b")) } })
+        reload(b, set, mut snap)?
+        // The first one fails while three others are still on their way to being created.
+        s.edit({ mut w => w.broken.insert("find child", failure("Bitbucket is unavailable")) })
+        assert (try ensure_pull_requests(b, review(), set, snap, ["child", "x0", "x1", "x2", "x3", "x4"], true)) is .Err(e) && e.message == "Bitbucket is unavailable"
+        assert s.count("create") == 3 && [r.clone() for r in b.read().repositories ?? [] if r.pr_id is .Some(_)].len() == 4
+    }
+}
+
+/// A disk that fills up after the first write.
+priv layer FillsUp(left: std.sync.Shared<std.sync.Atomic<u64>>): branchline.remote.Keeper {
+    fn keep(review: str, state: branchline.remote.ReviewState) fails { branchline.remote.Failure } {
+        let before = left.with { n => n.fetch_add(1, .AcqRel) }
+        if before >= 2 { fail failure("Review storage unavailable") }
+    }
+}
+
+test "files whose revisions can't be saved are never shown" {
+    let s = Script.new(world(), 0)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    let writes = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move writes)
+    provide { Fake(s), FillsUp(writes), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let parts: u64 = 0
+        let last: Vec<Step> = []
+        let ended = try refresh(b, review(), usual(), { => false }, { move p => { if p.part is .Some(_) { parts += 1 }; last = p.steps.clone() } })
+        assert ended is .Err(e) && e.message == "Review storage unavailable"
+        assert parts == 1 && last.all({ x => x.stage is .Ready | .Failed }) && last.filter({ x => x.error == "Review storage unavailable" }).len() == 3
+    }
+}
+
+test "each repository arrives as it finishes, steps go in order, and a stop is quick" {
+    let s = Script.new(world(), 0)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let seen: Vec<Stage> = []
+        let arrived: Vec<str> = []
+        refresh(b, review(), usual(), { => false }, { move p =>
+            if seen.is_empty() || seen[seen.len() - 1] != p.steps[1].stage { seen.push(p.steps[1].stage) }
+            if p.part is .Some(l) { arrived.push(l.repo.folder.clone()) }
+        })?
+        assert seen == [.Queued, .Checking, .Files, .Ready] && arrived.len() == 4
+        s.edit({ mut w => w.calls = [] })
+        let news: u64 = 0
+        let ended = try refresh(b, review(), usual(), { => true }, { move _p => news += 1 })
+        assert ended is .Err(e) && e.message == STOPPED && news == 2
+        assert s.count("changes") == 0
+    }
+}
+
+/// Milliseconds since `began`.
+priv fn since(began: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - began) / 1_000_000 }
+
+test "six repositories of ten files each take the time their requests need side by side" {
+    let w = World { prs: [request("r0", 7, "a")] }
+    let folders: Vec<str> = ["r0", "r1", "r2", "r3", "r4", "r5"]
+    for f in folders {
+        w.refs.insert("$f:source", hash("a"))
+        w.refs.insert("$f:target", hash("b"))
+        w.changes.insert("$f@${hash("a")}", [branchline.remote.Changed { status: "modified", old_path: .Some("src/file$n.ts"), new_path: .Some("src/file$n.ts"), added: 1, removed: 1 } for n in 0..10])
+    }
+    let s = Script.new(move w, 50)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", branchline.remote.ReviewState { connection_id: "bb", pull_requests: [request("r0", 7, "a")] })
+    defer branchline.remote.Book.drop(move b)
+    let snap = branchline.remote.RemoteSnapshot {}
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let first: u64 = 0
+        let began = std.sys.Clock.now()
+        refresh(b, review(), settings(folders), { => false }, { move p =>
+            let Progress { steps: _, part } = move p
+            if move part is .Some(l) {
+                if first == 0 { first = since(began) }
+                branchline.remote_files.put(mut snap, move l)
+            }
+        })?
+        let ms = since(began)
+        let calls = s.count("")
+        let most = s.most.with { m => m.load(.Acquire) }
+        std.sys.Stdio.eprintln("refresh: $ms ms, first repository after $first ms, $calls requests of 50 ms (${calls * 50} ms one by one), at most $most at once")
+        assert snap.files.len() == 60 && most > 8 && ms < calls * 50 / 5
+        let again = std.sys.Clock.now()
+        assert preflight(b, review(), settings(folders), snap, .None)? == []
+        std.sys.Stdio.eprintln("preflight: ${since(again)} ms")
+    }
+}
+
+
+
+test "what a refresh and a new request saved is there after a restart" {
+    let s = Script.new(world(), 0)
+    defer Script.close(move s)
+    let snap = branchline.remote.RemoteSnapshot {}
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("branchline-branches")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.join("x")?
+        let details = branchline.integrations.open(dir)?
+        defer branchline.integrations.Integrations.close(move details)
+        details.set_review("r", opened())?
+        let b = branchline.remote.Book.new("r", opened())
+        defer branchline.remote.Book.drop(move b)
+        provide { Fake(s), branchline.integrations.Live(details) } {
+            reload(b, usual(), mut snap)?
+            s.edit({ mut w => w.lose_answer = true })
+            assert (try ensure_pull_requests(b, review(), usual(), snap, ["child"], false)) is .Err(_)
+        }
+        assert details.review("r") == .Some(b.read())
+        let again = branchline.integrations.open(dir)?
+        defer branchline.integrations.Integrations.close(move again)
+        let .Some(back) = again.review("r") else { fail failure("The review was lost.") }
+        assert back.repositories is .Some(rows) && rows.len() == 4 && rows[1].creation is .Some(c) && c.state == .Unknown && rows[1].check is .None
+        // The restarted app finds the request that was accepted, and makes no second one.
+        let next = branchline.remote.Book.new("r", back)
+        defer branchline.remote.Book.drop(move next)
+        provide { Fake(s), branchline.integrations.Live(again) } { reload(next, usual(), mut snap)? }
+        assert row(next, "child").pr_id == .Some(21) && s.count("create") == 1
+    }
+}
+
+test "stopping a refresh cuts off slow requests and keeps the review as it was" {
+    let s = Script.new(world(), 5000)
+    defer Script.close(move s)
+    let b = branchline.remote.Book.new("r", opened())
+    defer branchline.remote.Book.drop(move b)
+    provide { Fake(s), Forgets, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let began = std.sys.Clock.now()
+        let last: Vec<Step> = []
+        let ended = try refresh(b, review(), usual(), { => since(began) > 100 }, { move p => last = p.steps.clone() })
+        assert ended is .Err(e) && e.message == STOPPED && since(began) < 1000
+        assert last.all({ x => x.stage == .Failed && x.error == STOPPED }) && linked(b.read(), ".") == .Some(request(".", 7, "a"))
+    }
+}

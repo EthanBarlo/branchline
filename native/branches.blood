@@ -1,0 +1,465 @@
+/// Compares one branch across every mapped Bitbucket repository, and opens the pull requests it
+/// needs. Whether a repository is part of a review and whether it has a pull request are separate
+/// questions; only [[ensure_pull_requests]] creates one.
+namespace branchline.branches
+
+/// Repositories read or checked at the same time.
+priv const AT_ONCE: u64 = 4
+priv const STOPPED: str = "Loading was stopped."
+/// How often a refresh looks at `halt` while nothing arrives.
+priv const POLL_NS: u64 = 20_000_000
+
+/// Every state `remote_files.is_closed` accepts.
+pub fn closed_states() -> Vec<str> { ["MERGED", "DECLINED", "SUPERSEDED"] }
+
+/// Whether two mappings put the same Bitbucket repository in the same folder.
+pub fn same_mapping(a: branchline.remote.Mapping, b: branchline.remote.Mapping) -> bool {
+    let ids = if a.uuid is .Some(x) && b.uuid is .Some(y) { x == y } else { true }
+    ids && a.relative_path == b.relative_path && branchline.mapping.same_repository(a, b)
+}
+
+priv fn failure(message: str) -> branchline.remote.Failure { branchline.remote.Failure.new(message) }
+
+/// The value of a call made with `try`, or its failure again.
+pub fn got<T>(move r: Result<T, branchline.remote.Failure>) -> T fails { branchline.remote.Failure } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn linked(s: branchline.remote.ReviewState, folder: str) -> Option<branchline.remote.PullRequest> { s.pull_requests.find { p => p.repository.relative_path == folder } }
+
+priv fn row_of(s: branchline.remote.ReviewState, folder: str) -> Option<branchline.remote.BranchRow> {
+    let rows = s.repositories ?? []
+    rows.find { r => r.repository.relative_path == folder }
+}
+
+priv fn edit_row(mut s: branchline.remote.ReviewState, folder: str, edit: |mut branchline.remote.BranchRow| -> ()) {
+    let .Some(rows) = s.repositories.take() else { return }
+    let next = move rows
+    for row in mut next { if row.repository.relative_path == folder { edit(mut row) } }
+    s.repositories = .Some(move next)
+}
+
+/// Every repository a review covers. One that the project no longer maps stays, so that its
+/// absence is seen instead of silently shrinking the review.
+priv fn mappings(settings: branchline.remote.ProjectSettings, s: branchline.remote.ReviewState) -> Vec<branchline.remote.Mapping> {
+    let out = settings.repositories.clone()
+    let before = if s.repositories is .Some(rows) { [r.repository.clone() for r in rows] } else { [p.repository.clone() for p in s.pull_requests] }
+    for m in before { if !out.any({ o => o.relative_path == m.relative_path }) { out.push(m.clone()) } }
+    out
+}
+
+// ---- Comparing one repository ----
+
+priv struct Found { row: branchline.remote.BranchRow, pr: Option<branchline.remote.PullRequest> = .None }
+
+/// Both live branches, and where they split when both exist.
+priv struct Heads {
+    source: Option<str>
+    target: Option<str>
+    base: Result<str, branchline.remote.Failure>
+}
+
+priv fn read_heads(account: str, row: branchline.remote.BranchRow) -> Heads needs { branchline.remote.Bitbucket, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let (source, target) = all {
+        branchline.remote.Bitbucket.branch(account, row.repository, row.source_branch)?,
+        branchline.remote.Bitbucket.branch(account, row.repository, row.target_branch)?
+    }
+    let base: Result<str, branchline.remote.Failure> = if source is .Some(a) && target is .Some(b) { try branchline.remote.Bitbucket.merge_base(account, row.repository, a, b) } else { .Ok("") }
+    Heads { source, target, base }
+}
+
+priv fn read_linked(account: str, repo: branchline.remote.Mapping, pr: Option<branchline.remote.PullRequest>) -> Option<branchline.remote.PullRequest> needs { branchline.remote.Bitbucket } fails { branchline.remote.Failure } {
+    let .Some(p) = pr else { return .None }
+    .Some(branchline.remote.Bitbucket.pull_request(account, repo, p.id, false)?)
+}
+
+/// Whether `pr` compares the same branches of the same repository as `row`.
+priv fn fits(row: branchline.remote.BranchRow, pr: branchline.remote.PullRequest) -> bool {
+    same_mapping(row.repository, pr.repository) && pr.source_branch == row.source_branch && pr.target_branch == row.target_branch && pr.unsupported_reason is .None
+}
+
+/// Keeps the reviewed diff available after a closed request's branch is deleted.
+priv fn closed_comparison(account: str, row: branchline.remote.BranchRow, pr: branchline.remote.PullRequest) -> Found needs { branchline.remote.Bitbucket } fails { branchline.remote.Failure } {
+    if !fits(row, pr) { fail failure("The closed PR no longer matches this repository and branch comparison.") }
+    let target = (row.target_hash ?? pr.target_hash).clone()
+    let base = if row.merge_base_hash is .Some(b) && row.source_hash is .Some(s) && s == pr.source_hash { b.clone() }
+        else { branchline.remote.Bitbucket.merge_base(account, row.repository, pr.source_hash, target)? }
+    let kept = branchline.remote.PullRequest { target_hash: target.clone(), merge_base_hash: .Some(base.clone()), ..pr.clone() }
+    let next = branchline.remote.BranchRow { status: .PullRequest, pr_id: .Some(pr.id), source_hash: .Some(pr.source_hash.clone()), target_hash: .Some(target), merge_base_hash: .Some(base), creation: .None, ..row.clone() }
+    Found { row: next, pr: .Some(kept) }
+}
+
+/// What Bitbucket says about one repository now. The reads run together but are judged in order: a
+/// repository the account can't open must never look like a missing branch.
+priv fn inspect(account: str, initial: branchline.remote.BranchRow, link: Option<branchline.remote.PullRequest>) -> Found needs { branchline.remote.Bitbucket, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let row = branchline.remote.BranchRow { error: .None, ..initial.clone() }
+    let repo = row.repository.clone()
+    let from = row.source_branch.clone()
+    let onto = row.target_branch.clone()
+    if from == onto { fail failure("The source and target branches must be different.") }
+    let open: Vec<str> = ["OPEN"]
+    let (access, current, listed, live) = all {
+        try branchline.remote.Bitbucket.default_branch(account, repo),
+        try read_linked(account, repo, link),
+        try branchline.remote.Bitbucket.find_pull_requests(account, repo, from, open),
+        try read_heads(account, row)
+    }
+    let _ = got(move access)?
+    let pr = got(move current)?
+    if pr is .Some(p) {
+        if !fits(row, p) { fail failure("The linked PR no longer matches this repository and branch comparison.") }
+        if branchline.remote_files.is_closed(p.state) { return closed_comparison(account, row, p)? }
+        if p.state != "OPEN" { fail failure("PR #${p.id} is ${std.text.ascii_lower_str(p.state)}. Resolve it in Bitbucket before continuing.") }
+    }
+    let candidates = got(move listed)?
+    if candidates.any({ c => c.unsupported_reason is .Some(_) || c.target_branch != onto }) {
+        fail failure("An open PR for this source branch has a different target or source repository. Resolve that PR in Bitbucket before continuing.")
+    }
+    let another = if pr is .Some(p) { candidates.any({ c => c.id != p.id }) } else { false }
+    if candidates.len() > 1 || another { fail failure("Multiple open PRs use this branch. Resolve the duplicate PRs in Bitbucket before continuing.") }
+    let found: Option<branchline.remote.PullRequest> = if pr is .Some(p) { .Some(p.clone()) } else { candidates.get_cloned(0) }
+    let Heads { source, target, base } = got(move live)?
+    let sent: Option<str> = if row.creation is .Some(c) { .Some(c.source_hash.clone()) } else { .None }
+    if found is .None {
+        let expected = (source ?? (row.source_hash ?? (sent ?? ""))).clone()
+        let ended: Vec<branchline.remote.PullRequest> = if expected.len() == 0 { [] } else { branchline.remote.Bitbucket.find_pull_requests(account, repo, from, closed_states())? }
+        ended.retain { p => fits(row, p) && p.source_hash == expected }
+        if ended.len() > 1 { fail failure("Multiple closed PRs match the captured branch changes. Open the correct PR in Bitbucket and reopen its review to resolve the ambiguous history.") }
+        if ended.len() == 1 { return closed_comparison(account, row, ended[0])? }
+    }
+    let .Some(head) = source else {
+        if found is .Some(f) {
+            // Another reviewer may have merged and deleted it during these reads.
+            let latest = branchline.remote.Bitbucket.pull_request(account, repo, f.id, false)?
+            if branchline.remote_files.is_closed(latest.state) { return closed_comparison(account, row, latest)? }
+            fail failure("Source branch “$from” is missing for PR #${f.id}, which is still ${std.text.ascii_lower_str(latest.state)}. Restore the branch or resolve the PR in Bitbucket, then refresh this review. Branchline will not skip unmerged changes.")
+        }
+        if unconfirmed(row) { fail failure(UNCONFIRMED) }
+        if row.source_hash is .Some(_) && row.source_hash != row.merge_base_hash {
+            fail failure("Source branch “$from” is missing, but this review contains changes without a matching closed PR. Restore the branch or confirm its PR in Bitbucket before continuing.")
+        }
+        return Found { row: branchline.remote.BranchRow { status: .MissingBranch, target_hash: target.clone(), pr_id: .None, ..row.clone() } }
+    }
+    let .Some(tip) = target else { fail failure("Target branch “$onto” is missing. Configure or restore it before continuing.") }
+    let split = got(move base)?
+    if found is .Some(f) && (f.source_hash != head || f.target_hash != tip) {
+        fail failure("The branch changed while checking its PR. Refresh to load a consistent revision.")
+    }
+    let status: branchline.remote.RowStatus = if found is .Some(_) { .PullRequest } else if split == head { .NoChanges } else { .Changes }
+    let next = branchline.remote.BranchRow { source_hash: .Some(head.clone()), target_hash: .Some(tip.clone()), merge_base_hash: .Some(split), status, pr_id: .None, ..row.clone() }
+    if found is .Some(f) { next.pr_id = .Some(f.id); next.creation = .None }
+    Found { row: next, pr: found }
+}
+
+priv const UNCONFIRMED: str = "PR creation is still unconfirmed. Check its result in Bitbucket before continuing, even if the source branch is now missing."
+
+priv fn unconfirmed(row: branchline.remote.BranchRow) -> bool { row.creation is .Some(c) && c.state is .Sending | .Unknown }
+
+// ---- Refreshing a review ----
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Queued, Checking, Files, Ready, Failed }
+
+/// How far one repository has come.
+@derive(Eq, Show)
+pub struct Step { pub repository: branchline.remote.Mapping, pub stage: Stage = .Queued, pub error: str = "" }
+
+/// News of a refresh. `part` is a repository that has just loaded, for `remote_files.put`.
+pub struct Progress { pub steps: Vec<Step>, pub part: Option<branchline.remote_files.Loaded> = .None }
+
+/// From a worker to the refresh that started it.
+priv struct Note { at: u64, stage: Stage, part: Option<branchline.remote_files.Loaded> = .None }
+
+/// Reads every repository of a Bitbucket review again, four at a time. `tell` hears about each step
+/// on this thread, in order, and is given each repository as soon as it has loaded and been saved.
+/// One that can't be read says so in its row and in the snapshot. When `halt` answers true, the
+/// reads under way are cancelled and the refresh fails; what had loaded by then stays.
+pub fn refresh(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, halt: () -> bool, tell: (move Progress) -> ()) needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let before = b.read()
+    if before.pull_requests.is_empty() { fail failure("This PR review has lost its integration metadata. Reconnect and reopen the PR; your local feedback is preserved.") }
+    let repos = mappings(settings, before)
+    let initial = [first_row(before, review, m) for m in repos]
+    b.change({ mut s => s.repositories = .Some(starting_rows(before, initial)) })?
+    let steps = [Step { repository: m.clone() } for m in repos]
+    tell(Progress { steps: steps.clone() })
+    let notes = std.sync.Channel.new<Note>(0)
+    defer std.sync.Channel.release(move notes)
+    let stop = std.sync.Atomic.new(false)
+    let problem: Option<branchline.remote.Failure> = scope {
+        let work = fork { std.tasks.for_n_bounded(repos.len(), AT_ONCE, { i => load_one(before, settings, initial[i], i, notes, stop) }) }
+        let ended = listen(b, mut steps, notes, stop, std.tasks.scope_token(), halt, tell)
+        let _ = std.tasks.Task.join(move work)
+        ended
+    }
+    if problem is .Some(e) {
+        for step in mut steps { if !(step.stage is .Ready | .Failed) { step.stage = .Failed; step.error = e.message.clone() } }
+        tell(Progress { steps: move steps })
+        fail e.clone()
+    }
+}
+
+/// Saves and passes on what the workers find, until each repository has ended. Answers what cut the
+/// refresh short.
+priv fn listen(b: branchline.remote.Book, mut steps: Vec<Step>, notes: std.sync.Channel<Note>, stop: std.sync.Atomic<bool>, readers: std.tasks.CancelToken, halt: () -> bool, tell: (move Progress) -> ()) -> Option<branchline.remote.Failure> needs { branchline.remote.Keeper, std.tasks.Tasks } {
+    let problem: Option<branchline.remote.Failure> = .None
+    let left = steps.len()
+    while left > 0 {
+        if problem.is_none() && halt() {
+            problem = .Some(failure(STOPPED))
+            stop.store(true, .Release)
+            readers.cancel()
+        }
+        let .Ok(note) = notes.recv_timeout(POLL_NS) else { continue }
+        let Note { at, stage, part } = move note
+        if stage is .Ready | .Failed { left -= 1 }
+        if problem.is_some() { continue }
+        if part is .Some(p) {
+            // Files are shown only once the revisions they belong to are saved.
+            let saved = try save(b, p)
+            if saved is .Err(e) {
+                problem = .Some(e.clone())
+                stop.store(true, .Release)
+                readers.cancel()
+                continue
+            }
+            steps[at].error = p.repo.error.clone()
+        }
+        steps[at].stage = stage
+        tell(Progress { steps: steps.clone(), part: move part })
+    }
+    problem
+}
+
+/// A repository's row as the review knew it, for today's branches. Nothing is confirmed yet.
+priv fn first_row(s: branchline.remote.ReviewState, review: branchline.store.Review, repo: branchline.remote.Mapping) -> branchline.remote.BranchRow {
+    let row = row_of(s, repo.relative_path) ?? branchline.remote.BranchRow { repository: repo.clone(), source_branch: "", target_branch: "", status: .Unavailable }
+    if linked(s, repo.relative_path) is .Some(p) {
+        if row.pr_id is .None { row.pr_id = .Some(p.id) }
+        if row.source_hash is .None { row.source_hash = .Some(p.source_hash.clone()) }
+        if row.target_hash is .None { row.target_hash = .Some(p.target_hash.clone()) }
+        if row.merge_base_hash is .None { row.merge_base_hash = p.merge_base_hash.clone() }
+    }
+    branchline.remote.BranchRow { repository: repo.clone(), source_branch: review.feature_branch.clone(), target_branch: review.base_branch.clone(), status: .Unavailable, check: .None, ..move row }
+}
+
+/// The rows to save before anything is read: known ones as they were, new ones without a result.
+priv fn starting_rows(s: branchline.remote.ReviewState, initial: Vec<branchline.remote.BranchRow>) -> Vec<branchline.remote.BranchRow> {
+    let out: Vec<branchline.remote.BranchRow> = []
+    for first in initial {
+        let folder = first.repository.relative_path.clone()
+        if row_of(s, folder) is .Some(known) { out.push(branchline.remote.BranchRow { check: .None, ..known.clone() }); continue }
+        let row = first.clone()
+        if linked(s, folder) is .Some(p) { row.repository = p.repository.clone(); row.status = .PullRequest }
+        out.push(move row)
+    }
+    out
+}
+
+priv fn load_one(s: branchline.remote.ReviewState, settings: branchline.remote.ProjectSettings, first: branchline.remote.BranchRow, at: u64, notes: std.sync.Channel<Note>, stop: std.sync.Atomic<bool>) needs { branchline.remote.Bitbucket, std.tasks.Tasks } {
+    if stop.load(.Acquire) { let _ = notes.send(Note { at, stage: .Failed }); return }
+    let _ = notes.send(Note { at, stage: .Checking })
+    let folder = first.repository.relative_path.clone()
+    let known = row_of(s, folder)
+    let link = linked(s, folder)
+    let found = try {
+        let mapped = settings.repositories.any { m => same_mapping(m, first.repository) }
+        let moved = (known is .Some(k) && !same_mapping(k.repository, first.repository)) || (link is .Some(p) && !same_mapping(p.repository, first.repository))
+        if !mapped || moved { fail failure("The repository mapping changed. Restore this review’s mapping or start a new review.") }
+        inspect(s.connection_id, first, link)?
+    } catch {
+        e => {
+            let row = branchline.remote.BranchRow { error: .Some(e.message.clone()), ..first.clone() }
+            if known is .Some(k) { row.repository = k.repository.clone() } else if link is .Some(p) { row.repository = p.repository.clone() }
+            Found { row: move row, pr: link.clone() }
+        }
+    }
+    let _ = notes.send(Note { at, stage: .Files })
+    let part = branchline.remote_files.load(s.connection_id, found.row, found.pr, stop)
+    let stage: Stage = if part.repo.error.len() > 0 { .Failed } else { .Ready }
+    let _ = notes.send(Note { at, stage, part: .Some(move part) })
+}
+
+priv fn save(b: branchline.remote.Book, part: branchline.remote_files.Loaded) needs { branchline.remote.Keeper } fails { branchline.remote.Failure } { b.change({ mut s => accept(mut s, part) })? }
+
+priv fn accept(mut s: branchline.remote.ReviewState, part: branchline.remote_files.Loaded) {
+    edit_row(mut s, part.row.repository.relative_path, { mut row => row = part.row.clone() })
+    if part.pr is .Some(p) {
+        let at = s.pull_requests.find_index({ q => q.repository.relative_path == p.repository.relative_path }) ?? s.pull_requests.len()
+        if at < s.pull_requests.len() { s.pull_requests[at] = p.clone() } else { s.pull_requests.push(p.clone()) }
+    }
+    link_drafts(mut s)
+}
+
+/// Moves drafts written before a repository had a pull request onto the one it has now. Their paths,
+/// lines and revisions stay as captured.
+pub fn link_drafts(mut s: branchline.remote.ReviewState) {
+    for row in s.repositories ?? [] {
+        let .Some(id) = row.pr_id else { continue }
+        let folder = row.repository.relative_path.clone()
+        s.publications.for_each_mut { _id, mut p =>
+            if p.remote_id is .None && p.anchor.pr_key == branchline.remote.branch_key(folder) { p.anchor.pr_key = branchline.remote.pr_key(folder, id) }
+        }
+    }
+}
+
+// ---- Checking before anything is sent ----
+
+/// Checks the live branches against what the user reviewed, and answers what stands in the way, in
+/// words. `only` limits the check to some repository folders. Never changes the reviewed revisions.
+pub fn preflight(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, only: Option<Vec<str>>) -> Vec<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let s = b.read()
+    let .Some(rows) = s.repositories else { return ["Refresh this review to include every project repository before continuing."] }
+    let covered = settings.repositories.all { m => rows.any({ r => same_mapping(r.repository, m) }) }
+    if mappings(settings, s).len() != rows.len() || !covered {
+        return ["The project’s repository mappings changed. Refresh and review the full branch before continuing."]
+    }
+    if branchline.remote_files.is_loading(snap) { return ["Wait for all repositories to finish loading before continuing."] }
+    let out: Vec<str> = []
+    let shown = rows.all { r => snap.repos.any({ p => p.folder == r.repository.relative_path }) }
+    if !shown || snap.repos.any({ r => r.error.len() > 0 }) || snap.files.any({ f => f.unavailable.len() > 0 }) {
+        out.push("Refresh and review the complete branch diff before continuing.")
+    }
+    let folders = [r.repository.relative_path.clone() for r in rows]
+    let chosen = if only is .Some(f) { f.clone() } else { folders.clone() }
+    if !chosen.all({ c => folders.contains(c) }) { out.push("Choose a repository from the captured branch review."); return out }
+    let picked = [r.clone() for r in rows if chosen.contains(r.repository.relative_path)]
+    b.change({ mut next => for r in picked { edit_row(mut next, r.repository.relative_path, { mut row => row.check = .Some(branchline.remote.RowCheck { state: .Queued }) }) } })?
+    let answers = std.tasks.for_n_bounded(picked.len(), AT_ONCE, { i => try check_one(b, s, settings, picked[i]) })
+    for a in answers {
+        match a {
+            .Ok(problem) => if problem.len() > 0 && !out.contains(problem) { out.push(problem.clone()) }
+            .Err(e) => fail e.clone()
+        }
+    }
+    out
+}
+
+/// Checks one repository and shows the result in its row. Fails only when that can't be saved.
+priv fn check_one(b: branchline.remote.Book, s: branchline.remote.ReviewState, settings: branchline.remote.ProjectSettings, row: branchline.remote.BranchRow) -> str needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let folder = row.repository.relative_path.clone()
+    b.change({ mut next => edit_row(mut next, folder, { mut r => r.check = .Some(branchline.remote.RowCheck { state: .Checking }) }) })?
+    let problem = try { compare(s, settings, row)?; "" } catch { e => e.message.clone() }
+    let check = if problem.len() == 0 { branchline.remote.RowCheck { state: .Ready } } else { branchline.remote.RowCheck { state: .Failed, error: .Some(problem.clone()) } }
+    b.change({ mut next => edit_row(mut next, folder, { mut r => r.check = .Some(check.clone()) }) })?
+    if problem.len() == 0 { "" } else { "$folder: $problem" }
+}
+
+/// Fails unless the live repository still is what the user reviewed.
+priv fn compare(s: branchline.remote.ReviewState, settings: branchline.remote.ProjectSettings, row: branchline.remote.BranchRow) needs { branchline.remote.Bitbucket, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let account = s.connection_id.clone()
+    if row.status == .Unavailable || !settings.repositories.any({ m => same_mapping(m, row.repository) }) {
+        fail failure(row.error ?? "The repository mapping is unavailable.")
+    }
+    if row.pr_id is .None && row.cleanup is .Some(c) && c.state == .Deleted {
+        let _ = branchline.remote.Bitbucket.default_branch(account, row.repository)?
+        if branchline.remote.Bitbucket.branch(account, row.repository, row.source_branch)? is .None { return }
+        fail failure("The source branch was recreated after cleanup. Start a new review for its changes; the completed deletion will not be repeated.")
+    }
+    let now = inspect(account, row, linked(s, row.repository.relative_path))?
+    if unconfirmed(row) && now.pr is .None { fail failure(UNCONFIRMED) }
+    if now.pr is .Some(p) {
+        // A confirmed merge changes the target. Merging reconciles these requests.
+        if p.state == "MERGED" {
+            if row.source_hash != .Some(p.source_hash.clone()) { fail failure("The merged source differs from the reviewed revision. Refresh and review the actual merged changes before resuming.") }
+            let head = branchline.remote.Bitbucket.branch(account, row.repository, row.source_branch)?
+            if head is .Some(_) && head != row.source_hash {
+                fail failure("The source branch changed after its PR was merged. Reopen the branch from Pull requests to review that new work. The completed PR will not merge or delete it.")
+            }
+            return
+        }
+        if branchline.remote_files.is_closed(p.state) { fail failure("PR #${p.id} is ${std.text.ascii_lower_str(p.state)} and cannot be merged. Refresh to reconcile this closed review.") }
+    }
+    let same = now.row.source_hash == row.source_hash && now.row.target_hash == row.target_hash && now.row.merge_base_hash == row.merge_base_hash
+    if !same || (now.row.status == .MissingBranch) != (row.status == .MissingBranch) {
+        fail failure("The branch changed since it was loaded. Refresh and review its latest changes before continuing.")
+    }
+    if row.pr_id is .Some(_) && now.row.pr_id != row.pr_id { fail failure("The linked PR changed. Refresh the review before continuing.") }
+}
+
+// ---- Opening pull requests ----
+
+/// Opens a pull request for each of `folders` that has none, four at a time. After a failure no new
+/// one is started, and those already sent are waited for and saved. `checked` skips the check of the
+/// whole group when the caller has just run [[preflight]].
+pub fn ensure_pull_requests(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, folders: Vec<str>, checked: bool) needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { branchline.remote.Failure } {
+    if folders.is_empty() { return }
+    if !checked {
+        let blockers = preflight(b, review, settings, snap, .None)?
+        if blockers.len() > 0 { fail failure(std.text.join(blockers, "\n")) }
+    }
+    let wanted: Vec<str> = []
+    for f in folders { if !wanted.contains(f) { wanted.push(f.clone()) } }
+    let broken = std.sync.Atomic.new(false)
+    let answers: Vec<Option<branchline.remote.Failure>> = std.tasks.for_n_bounded(wanted.len(), AT_ONCE, { i =>
+        if broken.load(.Acquire) { return .None }
+        try { ensure_one(b, wanted[i])?; Option<branchline.remote.Failure>.None } catch { e => { broken.store(true, .Release); Option<branchline.remote.Failure>.Some(e.clone()) } }
+    })
+    for a in answers { if a is .Some(e) { fail e.clone() } }
+}
+
+priv fn ensure_one(b: branchline.remote.Book, folder: str) needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    let s = b.read()
+    let account = s.connection_id.clone()
+    let .Some(row) = row_of(s, folder) else { fail failure("Choose a repository from the captured branch review.") }
+    if row.pr_id is .Some(_) { return }
+    let head = (row.source_hash ?? "").clone()
+    let target = (row.target_hash ?? "").clone()
+    if row.status != .Changes || head.len() == 0 || target.len() == 0 { fail failure("$folder: there are no reviewed branch changes to publish as a PR.") }
+    // Read before every attempt, including one after a restart.
+    let open = branchline.remote.Bitbucket.find_pull_requests(account, row.repository, row.source_branch, ["OPEN"])?
+    if open.len() > 1 || open.any({ p => p.target_branch != row.target_branch || p.unsupported_reason is .Some(_) }) {
+        fail failure("$folder: conflicting PRs already exist. Resolve them in Bitbucket.")
+    }
+    if open.len() == 1 { link(b, row, open[0])?; return }
+    if unconfirmed(row) {
+        // The uncertain request may have been merged or declined since.
+        let ended = branchline.remote.Bitbucket.find_pull_requests(account, row.repository, row.source_branch, closed_states())?
+        let sent = if row.creation is .Some(c) { c.source_hash.clone() } else { "" }
+        if ended.any({ p => p.target_branch == row.target_branch && p.source_hash == sent }) {
+            fail failure("$folder: A matching PR has already been closed. Check its result in Bitbucket; another PR will not be created automatically.")
+        }
+        fail failure("$folder: PR creation is still unconfirmed. Check Bitbucket and refresh; another PR will not be created automatically.")
+    }
+    // Check again after listing: Bitbucket takes no expected commit when it creates a request.
+    let now = inspect(account, row, .None)?
+    if now.pr is .Some(p) { link(b, row, p)?; return }
+    if now.row.source_hash != row.source_hash || now.row.target_hash != row.target_hash {
+        fail failure("$folder: the branch changed. Refresh and review it before creating its PR.")
+    }
+    let marker = std.enc.hex_32(std.crypto.sha256("${b.review}:$folder:$head:$target"))[0..24].clone()
+    let creation = branchline.remote.Creation { state: .Sending, source_hash: head, target_hash: target, started_at: branchline.store.now(), marker: marker.clone() }
+    b.change({ mut next => edit_row(mut next, folder, { mut r => r.creation = .Some(creation.clone()) }) })?
+    let first: view branchline.remote.PullRequest = s.pull_requests[0]
+    let title = first.title[0..first.title.floor_char_boundary(std.num.min(255, first.title.len()))].clone()
+    let about = "Changes for ${row.source_branch}, reviewed with ${first.url}.\n\nCreated by Branchline (review $marker)."
+    let failed: Option<branchline.remote.Failure> = try {
+        link(b, row, branchline.remote.Bitbucket.create_pull_request(account, row.repository, row.source_branch, row.target_branch, title, about)?)?
+        .None
+    } catch { e => .Some(e.clone()) }
+    let .Some(e) = failed else { return }
+    // A link that was saved stands, even when the branch turned out to have moved.
+    if row_of(b.read(), folder) is .Some(r) && r.pr_id is .None {
+        let refused = e.status is .Some(code) && code >= 400 && code < 500 && code != 408
+        let result = branchline.remote.Creation { state: if refused { .Failed } else { .Unknown }, error: .Some(e.message.clone()), ..move creation }
+        b.change({ mut next => edit_row(mut next, folder, { mut r => r.creation = .Some(result.clone()) }) })?
+    }
+    fail e.clone()
+}
+
+/// Saves that `pr` belongs to `row`, then checks that it holds exactly the reviewed commits.
+priv fn link(b: branchline.remote.Book, row: branchline.remote.BranchRow, pr: branchline.remote.PullRequest) needs { branchline.remote.Keeper } fails { branchline.remote.Failure } {
+    if !fits(row, pr) || pr.state != "OPEN" { fail failure("Bitbucket returned a PR that does not match the reviewed branch. Check Bitbucket before continuing.") }
+    let folder = row.repository.relative_path.clone()
+    if linked(b.read(), folder) is .Some(p) && p.id != pr.id { fail failure("This repository is already linked to another PR.") }
+    b.change({ mut s =>
+        if linked(s, folder) is .None { s.pull_requests.push(pr.clone()) }
+        edit_row(mut s, folder, { mut r => { r.pr_id = .Some(pr.id); r.status = .PullRequest; r.creation = .None } })
+        link_drafts(mut s)
+    })?
+    if row.source_hash != .Some(pr.source_hash.clone()) || row.target_hash != .Some(pr.target_hash.clone()) {
+        fail failure("The branch changed while its PR was created. Refresh and review the changes before continuing.")
+    }
+}

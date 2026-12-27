@@ -1,0 +1,157 @@
+/// The open pull requests of a project, grouped by branch, and turning one into a review.
+namespace branchline.inbox
+
+priv const AT_ONCE: u64 = 4
+
+priv fn failure(message: str) -> branchline.remote.Failure { branchline.remote.Failure.new(message) }
+
+/// Every open pull request of a project's repositories, as last read. Keep it to show at once the
+/// next time, while a new list is read.
+@derive(Eq)
+pub struct Inbox {
+    /// The account it was read with, and that account's Bitbucket user.
+    pub account: str
+    pub me: str
+    pub repositories: Vec<branchline.remote.Mapping>
+    pub requests: Vec<branchline.remote.PullRequest>
+    pub checked_at: str
+}
+
+/// Reads the list, four repositories at a time. `me` is the account's `Connection.account_id`. When
+/// `stop` turns true, no further repository is asked.
+pub fn read(settings: branchline.remote.ProjectSettings, me: str, stop: std.sync.Atomic<bool>) -> Inbox needs { branchline.remote.Bitbucket, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    let .Some(account) = settings.bitbucket_connection_id else { fail failure("Connect Bitbucket in project integrations first.") }
+    let lists = std.tasks.for_n_bounded(settings.repositories.len(), AT_ONCE, { i => try listed(account, settings.repositories[i], stop) })
+    let requests: Vec<branchline.remote.PullRequest> = []
+    for list in lists {
+        match list {
+            .Ok(found) => requests.append_cloned(found)
+            .Err(e) => fail e.clone()
+        }
+    }
+    Inbox { account: account.clone(), me: me.clone(), repositories: settings.repositories.clone(), requests, checked_at: branchline.store.now() }
+}
+
+priv fn listed(account: str, repo: branchline.remote.Mapping, stop: std.sync.Atomic<bool>) -> Vec<branchline.remote.PullRequest> needs { branchline.remote.Bitbucket } fails { branchline.remote.Failure } {
+    if stop.load(.Acquire) { fail failure("Loading was stopped.") }
+    branchline.remote.Bitbucket.open_pull_requests(account, repo)?
+}
+
+/// Whether the list still belongs to the project's account and repositories.
+pub fn Inbox.is_current(i: Inbox, settings: branchline.remote.ProjectSettings) -> bool {
+    settings.bitbucket_connection_id == .Some(i.account.clone()) && i.repositories == settings.repositories
+}
+
+/// The requests a filter shows. "Needs my review" leaves out the ones the user has approved.
+pub fn Inbox.shown(i: Inbox, filter: branchline.remote.Filter) -> Vec<branchline.remote.PullRequest> {
+    i.requests.filter { p =>
+        match filter {
+            .All => true
+            .Author => p.author.id == i.me
+            .Reviewer => p.reviewers.any({ r => r.id == i.me }) && !p.participants.any({ a => a.id == i.me && a.approved })
+        }
+    }
+}
+
+/// Requests with the same source and target branch. They are reviewed together.
+@derive(Eq)
+pub struct Group { pub source: str, pub target: str, pub requests: Vec<branchline.remote.PullRequest> }
+
+pub fn groups(requests: Vec<branchline.remote.PullRequest>) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for p in requests {
+        let at = out.find_index({ g => g.source == p.source_branch && g.target == p.target_branch }) ?? out.len()
+        if at == out.len() { out.push(Group { source: p.source_branch.clone(), target: p.target_branch.clone(), requests: [] }) }
+        out[at].requests.push(p.clone())
+    }
+    out
+}
+
+/// The request to open a group's review with; the others join by their branch. `.None` when none
+/// can be reviewed, such as one from a fork.
+pub fn Group.starter(g: Group) -> Option<Ref> {
+    for p in g.requests { if p.unsupported_reason is .None { return .Some(Ref { folder: p.repository.relative_path.clone(), id: p.id }) } }
+    .None
+}
+
+// ---- Opening a review ----
+
+@derive(Eq, Show)
+pub struct Ref { pub folder: str, pub id: u64 }
+
+/// A saved Bitbucket review with its state.
+pub struct Known { pub review: branchline.store.Review, pub state: branchline.remote.ReviewState }
+
+pub enum Opened {
+    /// This saved review already covers the requests.
+    Again { review: str }
+    /// Add a review with these values, mark it remote, then save `state` under its id.
+    New { name: str, feature: str, target: str, state: branchline.remote.ReviewState }
+}
+
+/// Reads the chosen requests again and finds or prepares their review. `known` is every Bitbucket
+/// review of the project.
+pub fn open(settings: branchline.remote.ProjectSettings, refs: Vec<Ref>, known: Vec<Known>) -> Opened needs { branchline.remote.Bitbucket, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let .Some(account) = settings.bitbucket_connection_id else { fail failure("Choose a Bitbucket connection for this project.") }
+    let folders: Set<str> = Set.new()
+    for r in refs { folders.insert(r.folder.clone()) }
+    if refs.is_empty() || refs.len() > 100 || folders.len() != refs.len() { fail failure("Select one PR per participating repository.") }
+    for r in refs { if r.id == 0 || !settings.repositories.any({ m => m.relative_path == r.folder }) { fail failure("Choose a PR from a mapped project repository.") } }
+    let reads = std.tasks.for_n_bounded(refs.len(), AT_ONCE, { i => try chosen(account, settings, refs[i]) })
+    let requests: Vec<branchline.remote.PullRequest> = []
+    for r in reads {
+        match r {
+            .Ok(p) => requests.push(p.clone())
+            .Err(e) => fail e.clone()
+        }
+    }
+    let first = requests[0].clone()
+    if !requests.all({ p => p.source_branch == first.source_branch && p.target_branch == first.target_branch }) {
+        fail failure("Grouped PRs must use matching source and target branch names.")
+    }
+    for k in known {
+        let same = k.state.connection_id == account && k.review.feature_branch == first.source_branch && k.review.base_branch == first.target_branch
+        if !same || !requests.all({ p => k.state.pull_requests.any({ q => q.key() == p.key() }) }) { continue }
+        let mapped = if k.state.repositories is .Some(rows) { [r.repository.clone() for r in rows] } else { [p.repository.clone() for p in k.state.pull_requests] }
+        if !mapped.all({ m => settings.repositories.any({ n => branchline.branches.same_mapping(m, n) }) }) { continue }
+        if !has_new_work(account, k.state)? { return .Again { review: k.review.id.clone() } }
+    }
+    let title = "${first.source_branch} · branch review"
+    .New {
+        name: title[0..title.floor_char_boundary(std.num.min(200, title.len()))].clone()
+        feature: first.source_branch.clone(), target: first.target_branch.clone()
+        state: branchline.remote.ReviewState { connection_id: account.clone(), pull_requests: move requests }
+    }
+}
+
+priv fn chosen(account: str, settings: branchline.remote.ProjectSettings, r: Ref) -> branchline.remote.PullRequest needs { branchline.remote.Bitbucket } fails { branchline.remote.Failure } {
+    let .Some(repo) = settings.repositories.find({ m => m.relative_path == r.folder }) else { fail failure("Choose a PR from a mapped project repository.") }
+    let p = branchline.remote.Bitbucket.pull_request(account, repo, r.id, false)?
+    if p.id != r.id || !branchline.branches.same_mapping(p.repository, repo) { fail failure("Bitbucket returned a PR that does not match the selected repository and ID.") }
+    if p.unsupported_reason is .Some(why) { fail failure(why) }
+    if p.state != "OPEN" { fail failure("${r.folder} #${r.id} is no longer open.") }
+    p
+}
+
+/// Whether a branch this review already merged or deleted has new commits. An old result can't
+/// cover those, so they get a review of their own.
+priv fn has_new_work(account: str, s: branchline.remote.ReviewState) -> bool needs { branchline.remote.Bitbucket, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let done = (s.repositories ?? []).filter { row => is_done(s, row) }
+    let heads = std.tasks.for_n_bounded(done.len(), AT_ONCE, { i => try branchline.remote.Bitbucket.branch(account, done[i].repository, done[i].source_branch) })
+    for i in 0..heads.len() {
+        match heads[i] {
+            .Ok(head) => if head is .Some(_) && head != done[i].source_hash { return true }
+            .Err(e) => fail e.clone()
+        }
+    }
+    false
+}
+
+priv fn is_done(s: branchline.remote.ReviewState, row: branchline.remote.BranchRow) -> bool {
+    if row.cleanup is .Some(c) && c.state == .Deleted { return true }
+    let folder = row.repository.relative_path.clone()
+    if s.pull_requests.any({ p => p.repository.relative_path == folder && p.state == "MERGED" }) { return true }
+    let .Some(op) = s.operation else { return false }
+    let .Some(id) = row.pr_id else { return false }
+    op.items.any { item => item.pr_key == branchline.remote.pr_key(folder, id) && item.merge == .Merged }
+}

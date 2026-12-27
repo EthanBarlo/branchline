@@ -1,0 +1,135 @@
+namespace branchline.remote_files
+
+priv fn hash(c: str) -> str { branchline.branches.hash(c) }
+
+priv fn changed(status: str, old: str, new: str) -> branchline.remote.Changed {
+    branchline.remote.Changed { status: status.clone(), old_path: if old.len() > 0 { .Some(old.clone()) } else { .None }, new_path: if new.len() > 0 { .Some(new.clone()) } else { .None }, added: 2, removed: 1 }
+}
+
+priv fn compared(folder: str) -> branchline.remote.BranchRow {
+    branchline.remote.BranchRow { repository: branchline.branches.repo(folder), source_branch: "f", target_branch: "main", source_hash: .Some(hash("a")), target_hash: .Some(hash("b")), merge_base_hash: .Some(hash("c")), status: .Changes }
+}
+
+/// Loads `row` when its comparison lists `changes`.
+priv fn loaded(move w: branchline.branches.World, row: branchline.remote.BranchRow, pr: Option<branchline.remote.PullRequest>, changes: Vec<branchline.remote.Changed>) -> Loaded needs { std.tasks.Tasks } {
+    w.changes.insert("${row.repository.relative_path}@${hash("a")}", changes.clone())
+    let s = branchline.branches.Script.new(move w, 0)
+    defer branchline.branches.Script.close(move s)
+    let stop = std.sync.Atomic.new(false)
+    provide { branchline.branches.Fake(s) } { load("bb", row, pr, stop) }
+}
+
+test "ids, modes and fingerprints are the Electron app's" {
+    // Written by `buildRemoteRepositorySnapshot` in `remote-snapshot.ts` for the same contents.
+    let core = ["1e4a6c78a55feaf0479fa88ed88ea953c2de10cc85123fd34384f9e6cab1bc70", "4248605d6c0e9c4d830eb3b9581a351ae2443703b3b6bdb44be75e4570627c4d", "0d98acf6d8a47181cc01bd419e4c0a383429a1cec9c1983cb53fa57fefa00a12", "f2508f7ddf3f4e3ed2569258ff1612a63567dc6ba5d2a7fe0992dc716ec7f564", "890cb3f8b4d7a63910839680ff47913282bebc184e4f29a6a7346c58aa384e56", "8e26f3606210ec8b2afd8675ceb31694d2cf505e66aeaca6bdbe81c80c826b1b"]
+    let root = ["23fb7b06c09ebe936390c299bad19152b3159d0bde0eaf1e75f43a08a916468a", "343d045f50a895f0f2096829089554d7b8b0c0116ef3ebd566b52d9e67337464", "56982b4c348d2459482bf4f26472b8bccdb94c75112b6c305379007b418040af", "b8d37caaf75d2370a22b054f07ef46e55d445ff044c782361f59472c23d39375", "55e453869e07c55e7ad265feb8ccefaa2acb94111a431145deb3086907cfd826", "b7762edae6f256bc5ec558729d8fbacce0290d869713e2ff86cf9c9502b47570"]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for folder in ["libs/core", "."] {
+            let w = branchline.branches.World {}
+            for c in ["a", "c"] {
+                for path in ["old \"é\".ts", "new.ts", "src/run.sh", "gone.ts", "plain.ts", "short.ts"] {
+                    let at = "$folder@${hash(c)}:$path"
+                    w.files.insert(at.clone(), "$c $path\n")
+                    w.etags.insert(at, if path == "plain.ts" { "" } else { "\"$c-tag\"" })
+                }
+            }
+            w.attributes.insert("src/run.sh", ["executable"])
+            w.stored_elsewhere = ["lfs.bin"]
+            w.short = ["short.ts"]
+            let got = loaded(move w, compared(folder), .None, [changed("renamed", "old \"é\".ts", "new.ts"), changed("added", "", "src/run.sh"), changed("removed", "gone.ts", ""), changed("modified", "plain.ts", "plain.ts"), changed("modified", "lfs.bin", "lfs.bin"), changed("added", "", "short.ts")])
+            let prefix: str = if folder == "." { "" } else { "libs/core/" }
+            assert [f.id.clone() for f in got.files] == ["${prefix}gone.ts", "${prefix}lfs.bin", "${prefix}new.ts", "${prefix}plain.ts", "${prefix}short.ts", "${prefix}src/run.sh"]
+            for i in 0..6 { assert got.files[i].fingerprint == (if folder == "." { root[i].clone() } else { core[i].clone() }) }
+            assert got.files[2].old_path == .Some("old \"é\".ts") && got.files[2].remote_path == "new.ts" && got.files[2].status == .Renamed
+            assert got.files[5].new_mode == "100755" && got.files[5].old_mode == "000000"
+            assert got.files[4].unavailable == "The file content for short.ts is incomplete." && got.files[1].unavailable.contains("LFS")
+            // Anything missing keeps the repository from counting as reviewed.
+            assert got.repo.error.contains("Review is incomplete") && got.row.error is .Some(_) && got.warnings.len() == 1
+        }
+    }
+}
+
+test "a file's diff is ready to draw, and big or binary ones keep Bitbucket's counts" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w = branchline.branches.World {}
+        w.files.insert(".@${hash("c")}:a.ts", "one\ntwo\n")
+        w.files.insert(".@${hash("a")}:a.ts", "one\nTWO\nthree\n")
+        w.files.insert(".@${hash("a")}:b.bin", "\0\x01")
+        w.attributes.insert("c.png", ["binary"])
+        w.huge = ["d.csv"]
+        let got = loaded(move w, compared("."), .None, [changed("modified", "a.ts", "a.ts"), changed("added", "", "b.bin"), changed("modified", "c.png", "c.png"), changed("modified", "d.csv", "d.csv")])
+        assert got.repo.error == "" && got.row.status == .Changes && got.files[0].base_commit == hash("c") && got.files[0].head_commit == hash("a")
+        assert got.files[0].diff.added == 2 && got.files[0].diff.removed == 1 && got.files[0].diff.rows.len() == 4
+        assert got.files[1].diff.binary && got.files[2].diff.binary && got.files[3].diff.too_large
+        assert got.files[3].diff.added == 2 && got.files[3].diff.removed == 1 && got.files[3].unavailable == ""
+    }
+}
+
+test "submodule pointers are not files, unless a file takes their place" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w = branchline.branches.World {}
+        w.attributes.insert("child", ["subrepository"])
+        w.attributes.insert("odd", ["subrepository"])
+        w.files.insert(".@${hash("c")}:child", "${hash("1")}\n")
+        w.files.insert(".@${hash("a")}:child", hash("2"))
+        w.files.insert(".@${hash("c")}:odd", hash("3"))
+        let got = loaded(move w, compared("."), .None, [changed("modified", "child", "child")])
+        assert got.files.is_empty() && got.repo.error == "" && got.row.status == .Changes
+        assert got.repo.pointers == [branchline.remote.PointerMove { path: "child", from: .Some(hash("1")), to: .Some(hash("2")) }]
+        let mixed = branchline.branches.World {}
+        mixed.attributes.insert("odd", ["subrepository"])
+        mixed.files.insert(".@${hash("c")}:odd", hash("3"))
+        let bad = loaded(move mixed, compared("."), .None, [changed("renamed", "odd", "file.ts")])
+        assert bad.files[0].unavailable.contains("between a submodule and a regular file") && bad.repo.error.len() > 0
+    }
+}
+
+test "an incomplete or unsafe list fails the repository, never as empty content" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let lists: Vec<Vec<branchline.remote.Changed>> = [[changed("modified", "", "a")], [changed("renamed", "a", "")], [changed("removed", "a", "a")], [changed("added", "a", "a")], [changed("added", "", "../a")], [changed("modified", "/a", "a")], [changed("conflicted", "a", "a")], [changed("added", "", "a"), changed("added", "", "a")]]
+        for list in lists {
+            let got = loaded(branchline.branches.World {}, compared("."), .None, list)
+            assert got.repo.error.len() > 0 && got.files.is_empty() && got.row.status == .Unavailable && got.warnings.len() == 1
+        }
+        let w = branchline.branches.World {}
+        w.broken.insert("changes .", branchline.remote.Failure.new("Bitbucket did not answer."))
+        assert loaded(move w, compared("."), .None, []).repo.error == "Bitbucket did not answer."
+    }
+}
+
+test "a request must agree with its row; a closed one keeps the reviewed comparison" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let row = branchline.remote.BranchRow { status: .PullRequest, pr_id: .Some(3), source_branch: branchline.branches.FROM, ..compared(".") }
+        let p = branchline.branches.request(".", 3, "a")
+        p.target_hash = hash("9")
+        assert loaded(branchline.branches.World {}, row, .Some(p.clone()), []).repo.error.contains("pull request changed")
+        p.state = "MERGED"
+        let kept = loaded(branchline.branches.World {}, row, .Some(p.clone()), [changed("added", "", "a")])
+        assert kept.repo.error == "" && kept.files.len() == 1 && kept.row.status == .PullRequest
+        assert kept.pr is .Some(q) && q.target_hash == hash("b") && q.merge_base_hash == .Some(hash("c")) && q.state == "MERGED"
+        p.source_hash = hash("d")
+        assert loaded(branchline.branches.World {}, row, .Some(p.clone()), []).files.is_empty()
+        assert loaded(branchline.branches.World {}, row, .None, []).repo.error.contains("missing from this review")
+        // Commits without file changes still have to be merged.
+        assert loaded(branchline.branches.World {}, compared("."), .None, []).row.status == .Changes
+    }
+}
+
+test "a refresh replaces repositories one by one and never drops ticks it can't judge" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let snap = branchline.remote.RemoteSnapshot {}
+        begin(mut snap, [".", "child"])
+        put(mut snap, loaded(branchline.branches.World {}, compared("."), .None, [changed("added", "", "b.ts"), changed("added", "", "a.ts")]))
+        assert is_loading(snap)
+        put(mut snap, loaded(branchline.branches.World {}, compared("child"), .None, [changed("added", "", "a.ts")]))
+        assert !is_loading(snap) && [f.id.clone() for f in snap.files] == ["a.ts", "b.ts", "child/a.ts"]
+        let whole = snap.fingerprint.clone()
+        begin(mut snap, [".", "child"])
+        assert snap.files.len() == 3 && is_loading(snap) && snap.fingerprint != whole
+        assert marks(snap).1.all({ r => r.unread })
+        put(mut snap, loaded(branchline.branches.World {}, compared("."), .None, [changed("added", "", "b.ts")]))
+        assert [f.id.clone() for f in snap.files] == ["b.ts", "child/a.ts"] && marks(snap).1.any({ r => r.path == "." && !r.unread })
+        give_up(mut snap, "Loading was stopped.")
+        assert !is_loading(snap) && snap.repos[1].error == "Loading was stopped." && marks(snap).1.any({ r => r.path == "child" && r.unread })
+    }
+}

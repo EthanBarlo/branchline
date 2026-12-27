@@ -392,6 +392,7 @@ priv fn window(dir: str, extra: str) needs { ui.WindowHost, ui.desktop.Host, std
                 })
                 sh.on_change { info => .Resize { w: info.w, h: info.h } }
                 if !s.loading && s.page != .Settings { sh.every("refresh", std.time.seconds(4), .Tick) }
+                if s.loading && !s.slow { sh.every("slow", std.time.millis(200), .Slow) }
                 if s.view.draft is .Some(d) && d.box.text != d.saved { sh.every("autosave", std.time.millis(500), .View(.Keep)) }
             },
             { _w, s, mut v => desk.draw(s, mut v) },

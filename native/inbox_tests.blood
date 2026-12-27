@@ -1,0 +1,100 @@
+namespace branchline.inbox
+
+priv fn pr(folder: str, id: u64) -> branchline.remote.PullRequest { branchline.branches.request(folder, id, "a") }
+
+priv fn person(id: str) -> branchline.remote.Person { branchline.remote.Person { id: id.clone(), name: id.clone() } }
+
+priv fn known(id: str, requests: Vec<branchline.remote.PullRequest>) -> Known {
+    let r = branchline.branches.review()
+    r.id = id.clone()
+    Known { review: move r, state: branchline.remote.ReviewState { connection_id: "bb", pull_requests: requests.clone() } }
+}
+
+test "filters and groups follow the reader and the branch pair" {
+    let mine = pr(".", 1)
+    mine.author = person("me")
+    let asked = pr("child", 2)
+    asked.reviewers = [person("me")]
+    let approved = pr("lib", 3)
+    approved.reviewers = [person("me")]
+    approved.participants = [branchline.remote.Participant { id: "me", approved: true }]
+    let fork = pr("a", 4)
+    fork.unsupported_reason = .Some("Forks are not supported.")
+    fork.target_branch = "release"
+    let set = branchline.branches.settings([".", "child", "lib", "a"])
+    let i = Inbox { account: "bb", me: "me", repositories: set.repositories.clone(), requests: [mine.clone(), fork.clone(), asked.clone(), approved.clone()], checked_at: "" }
+    assert [p.id for p in i.shown(.All)] == [1, 4, 2, 3] && [p.id for p in i.shown(.Author)] == [1] && [p.id for p in i.shown(.Reviewer)] == [2]
+    let all = groups(i.requests)
+    assert all.len() == 2 && [p.id for p in all[0].requests] == [1, 2, 3] && all[1].target == "release"
+    assert all[0].starter() == .Some(Ref { folder: ".", id: 1 }) && all[1].starter() is .None
+    assert i.is_current(set) && !i.is_current(branchline.branches.settings(["."]))
+    let other = set.clone()
+    other.bitbucket_connection_id = .Some("another")
+    assert !i.is_current(other)
+}
+
+test "the list covers every repository, fails whole, and stops when told" {
+    let w = branchline.branches.world()
+    w.prs.push(pr("child", 8))
+    let closed = pr("child", 9)
+    closed.state = "MERGED"
+    w.prs.push(move closed)
+    let s = branchline.branches.Script.new(move w, 0)
+    defer branchline.branches.Script.close(move s)
+    let stop = std.sync.Atomic.new(false)
+    provide { branchline.branches.Fake(s), std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        assert [p.id for p in read(branchline.branches.usual(), "me", stop)?.requests] == [7, 8]
+        assert (try read(branchline.remote.ProjectSettings {}, "me", stop)) is .Err(_)
+        s.edit({ mut w => w.broken.insert("open child", failure("No access")) })
+        assert (try read(branchline.branches.usual(), "me", stop)) is .Err(e) && e.message == "No access"
+        s.edit({ mut w => w.calls = [] })
+        stop.store(true, .Release)
+        assert (try read(branchline.branches.usual(), "me", stop)) is .Err(_)
+        assert s.count("") == 0
+    }
+}
+
+test "opening trusts only what Bitbucket returns, and finds the review that has it" {
+    let w = branchline.branches.world()
+    w.prs.push(pr("child", 8))
+    let s = branchline.branches.Script.new(move w, 0)
+    defer branchline.branches.Script.close(move s)
+    let set = branchline.branches.usual()
+    let both: Vec<Ref> = [Ref { folder: ".", id: 7 }, Ref { folder: "child", id: 8 }]
+    provide { branchline.branches.Fake(s), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let first = open(set, both, [])?
+        assert first is .New { name, feature, target, state } && name == "feature/APP-123 · branch review" && feature == branchline.branches.FROM && target == "main" && state.pull_requests.len() == 2 && state.connection_id == "bb"
+        let saved = known("saved", [pr(".", 7), pr("child", 8)])
+        for refs in [both.clone(), [both[1].clone(), both[0].clone()], [both[1].clone()]] { assert open(set, refs, [saved.clone()])? is .Again { review } && review == "saved" }
+        let wrong: Vec<Vec<Ref>> = [[], [Ref { folder: ".", id: 0 }], [Ref { folder: "../outside", id: 7 }], [both[0].clone(), both[0].clone()]]
+        for refs in wrong { assert (try open(set, refs, [])) is .Err(_) }
+        // A review of the old mapping keeps its feedback; the new mapping gets its own.
+        let moved = set.clone()
+        moved.repositories[1].repo_slug = "replacement"
+        assert open(moved, [both[0].clone()], [saved.clone()])? is .New { .. }
+        s.edit({ mut w => w.prs[1].source_branch = "different" })
+        assert (try open(set, both, [])) is .Err(e) && e.message.contains("matching source")
+        s.edit({ mut w => w.prs[0].state = "MERGED" })
+        assert (try open(set, [both[0].clone()], [])) is .Err(g) && g.message.contains("no longer open")
+        s.edit({ mut w => { w.prs[0].state = "OPEN"; w.prs[0].repository.workspace = "other" } })
+        assert (try open(set, [both[0].clone()], [])) is .Err(h) && h.message.contains("does not match")
+    }
+}
+
+test "new commits after a merge open a new review" {
+    let w = branchline.branches.world()
+    w.prs.push(pr("child", 8))
+    let s = branchline.branches.Script.new(move w, 0)
+    defer branchline.branches.Script.close(move s)
+    let saved = known("saved", [pr(".", 7), pr("child", 8)])
+    let merged = branchline.remote.BranchRow { repository: branchline.branches.repo("child"), source_branch: branchline.branches.FROM, target_branch: "main", source_hash: .Some(branchline.branches.hash("d")), target_hash: .Some(branchline.branches.hash("b")), status: .PullRequest, pr_id: .Some(8), cleanup: .Some(branchline.remote.Cleanup { state: .Deleted }) }
+    saved.state.repositories = .Some([merged.clone()])
+    let refs: Vec<Ref> = [Ref { folder: ".", id: 7 }]
+    provide { branchline.branches.Fake(s), std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert open(branchline.branches.usual(), refs, [saved.clone()])? is .Again { .. }
+        s.edit({ mut w => w.refs.insert("child:source", branchline.branches.hash("e")) })
+        assert open(branchline.branches.usual(), refs, [saved.clone()])? is .New { .. }
+        s.edit({ mut w => { let _ = w.refs.remove("child:source") } })
+        assert open(branchline.branches.usual(), refs, [saved.clone()])? is .Again { .. }
+    }
+}

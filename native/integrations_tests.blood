@@ -1,0 +1,229 @@
+namespace branchline.integrations
+
+priv fn h(c: str) -> str { std.text.join([c.clone() for _i in 0..40], "") }
+
+const WHEN: str = "2026-12-27T10:15:00.042Z"
+
+priv fn repo(folder: str) -> branchline.remote.Mapping { branchline.remote.Mapping { relative_path: folder.clone(), workspace: "team", repo_slug: if folder == "." { "root" } else { folder.clone() } } }
+
+priv fn request() -> branchline.remote.PullRequest {
+    branchline.remote.PullRequest { id: 7, repository: repo("."), title: "APP-1 changes", url: "https://bitbucket.org/team/root/pull-requests/7", source_branch: "f", target_branch: "main", source_hash: h("a"), target_hash: h("b"), author: branchline.remote.Person { id: "me", name: "Me" }, state: "OPEN" }
+}
+
+priv fn row(folder: str) -> branchline.remote.BranchRow {
+    branchline.remote.BranchRow { repository: repo(folder), source_branch: "f", target_branch: "main", source_hash: .Some(h("a")), target_hash: .Some(h("b")), status: .Changes }
+}
+
+priv fn draft(id: str, key: str) -> branchline.remote.Publication {
+    branchline.remote.Publication { comment_id: id.clone(), anchor: branchline.remote.Anchor { pr_key: key.clone(), source_hash: h("a"), target_hash: h("b"), path: "src/a.ts", side: .Additions, line_start: 1, line_end: 2, fingerprint: "v1" }, state: .Draft }
+}
+
+priv fn review() -> branchline.remote.ReviewState {
+    let first = branchline.remote.BranchRow { status: .PullRequest, pr_id: .Some(7), ..row(".") }
+    let s = branchline.remote.ReviewState { connection_id: "bb", pull_requests: [request()], repositories: .Some([first.clone(), row("child")]) }
+    s.publications.insert("c1", draft("c1", "child#branch"))
+    s.operation = .Some(branchline.remote.Operation { action: .Merge, state: .Paused, updated_at: WHEN, items: [branchline.remote.MergeItem { pr_key: ".#7", source_hash: h("a"), target_hash: h("b") }] })
+    s
+}
+
+priv fn saved() -> Saved {
+    let s = nothing()
+    s.projects.insert("p", branchline.remote.ProjectSettings { bitbucket_connection_id: .Some("bb"), repositories: [repo("."), repo("child")] })
+    s.reviews.insert("r", review())
+    s.tickets.insert("r", .Some("APP-1"))
+    s.tickets.insert("cleared", .None)
+    s.ticket_branches.insert("cleared", "main")
+    s
+}
+
+/// The rows of the only review, changed.
+priv fn with_row(mut s: Saved, at: u64, edit: |mut branchline.remote.BranchRow| -> ()) {
+    s.reviews.for_each_mut { _id, mut r =>
+        let rows = r.repositories.take() ?? []
+        edit(mut rows[at])
+        r.repositories = .Some(move rows)
+    }
+}
+
+priv fn with_operation(mut s: Saved, edit: |mut branchline.remote.Operation| -> ()) {
+    s.reviews.for_each_mut { _id, mut r =>
+        if r.operation.take() is .Some(op) { let next = move op; edit(mut next); r.operation = .Some(move next) }
+    }
+}
+
+priv fn with_draft(mut s: Saved, edit: |mut branchline.remote.Publication| -> ()) {
+    s.reviews.for_each_mut { _id, mut r => r.publications.for_each_mut { _c, mut p => edit(mut p) } }
+}
+
+test "a full state has the Electron app's shape and passes every check" {
+    let s = saved()
+    check(s)?
+    let text = std.json.encode(s)
+    assert text.contains("\"cleared\":null") && text.contains("\"ticketBranches\":{") && text.contains("\"updateSubmodulePointers\":false")
+    assert parse(text)? == s
+    assert parse("{\"version\":1,\"projects\":{},\"reviews\":{},\"tickets\":{}}")? == nothing()
+}
+
+test "damage inside a nested record is noticed" {
+    let bad: Vec<Saved> = []
+    for n in 0..24 {
+        let s = saved()
+        match n {
+            0 => with_draft(mut s, { mut p => p.anchor.path = "../escape" })
+            1 => with_draft(mut s, { mut p => p.remote_id = .Some(200) })
+            2 => with_draft(mut s, { mut p => p.anchor.pr_key = "gone#3" })
+            3 => with_draft(mut s, { mut p => p.anchor.line_end = 0 })
+            4 => with_draft(mut s, { mut p => p.comment_id = "other" })
+            5 => with_draft(mut s, { mut p => p.url = .Some("http://bitbucket.org/x") })
+            6 => with_row(mut s, 0, { mut r => r.pr_id = .Some(8) })
+            7 => with_row(mut s, 0, { mut r => r.pr_id = .None })
+            8 => with_row(mut s, 1, { mut r => r.source_hash = .None })
+            9 => with_row(mut s, 1, { mut r => r.source_branch = "elsewhere" })
+            10 => with_row(mut s, 1, { mut r => r.cleanup = .Some(branchline.remote.Cleanup { state: .Sending }) })
+            11 => with_row(mut s, 1, { mut r => r.creation = .Some(branchline.remote.Creation { state: .Failed, source_hash: h("a"), target_hash: h("b"), started_at: WHEN, marker: "short" }) })
+            12 => with_row(mut s, 1, { mut r => r.repository = repo(".") })
+            13 => with_operation(mut s, { mut op => op.items[0].pr_key = "child#9" })
+            14 => with_operation(mut s, { mut op => op.items[0].skipped = .Some(true) })
+            15 => with_operation(mut s, { mut op => op.items[0].task_id = .Some("a/b") })
+            16 => with_operation(mut s, { mut op => op.updated_at = "yesterday" })
+            17 => { let _ = s.projects.modify("p", { mut p => p.repositories[0].relative_path = "/absolute" }) }
+            18 => { let _ = s.reviews.modify("r", { mut r => r.pull_requests[0].source_hash = "main" }) }
+            19 => { let _ = s.reviews.modify("r", { mut r => r.pull_requests = [] }) }
+            20 => s.tickets.insert("r", .Some("app 1"))
+            21 => s.ticket_branches.insert("missing", "main")
+            22 => s.ticket_branches.insert("r", "main\0")
+            _ => { s.version = 2 }
+        }
+        bad.push(move s)
+    }
+    for i in 0..bad.len() { if (try check(bad[i])) is .Ok(_) { assert i == 999 } }
+}
+
+test "tickets" {
+    assert is_ticket("APP-123") && is_ticket("A1-9")
+    for t in ["app-1", "APP-0", "APP-", "-1", "APP", "1A-2", "APP-1x", "APP-1-2"] { assert !is_ticket(t) }
+}
+
+test "work cut short by a restart becomes unknown, paused or pending" {
+    let s = saved()
+    with_row(mut s, 0, { mut r => { r.check = .Some(branchline.remote.RowCheck { state: .Checking }); r.cleanup = .Some(branchline.remote.Cleanup { state: .Sending, expected_head: .Some(h("a")) }) } })
+    with_row(mut s, 1, { mut r => {
+        r.creation = .Some(branchline.remote.Creation { state: .Sending, source_hash: h("a"), target_hash: h("b"), started_at: WHEN, marker: "aaaaaaaaaaaaaaaaaaaaaaaa" })
+        r.cleanup = .Some(branchline.remote.Cleanup { state: .Checking })
+    } })
+    with_draft(mut s, { mut p => p.state = .Sending })
+    with_operation(mut s, { mut op => { op.state = .Running; op.items[0].merge = .Sending; op.items[0].phase = .Some(.Merging) } })
+    repair(mut s)
+    check(s)?
+    let r = s.reviews.get("r")?
+    let rows = r.repositories ?? []
+    assert rows[0].check is .None && (rows[0].cleanup is .Some(c) && c.state == .Unknown && c.error is .Some(_))
+    assert (rows[1].creation is .Some(c) && c.state == .Unknown) && (rows[1].cleanup is .Some(d) && d.state == .Pending)
+    assert r.publications.get("c1")?.state == .Unknown
+    let .Some(op) = r.operation else { fail Unreadable { reason: "lost" } }
+    assert op.state == .Paused && op.items[0].merge == .Unknown && op.items[0].phase is .None
+}
+
+test "the details survive a restart in a private file, and unsafe changes are refused whole" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("branchline-integrations")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.join("a/new folder")?
+        let i = open(dir)?
+        defer Integrations.close(move i)
+        assert i.damaged is .None && i.review("r") is .None && i.project("p") == branchline.remote.ProjectSettings {}
+        i.set_project("p", branchline.remote.ProjectSettings { repositories: [repo(".")], update_submodule_pointers: true })?
+        i.set_review("r", review())?
+        i.set_ticket("r", TicketChoice { ticket: .Chosen { key: "APP-2" }, branch: .Some("f") })?
+        let path = std.path.join(dir, FILE)
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        let before = std.sys.Fs.read_text(path)?
+        let broken = review()
+        broken.publications.insert("bad", draft("other", ".#7"))
+        assert (try i.set_review("r", broken)) is .Err(_)
+        assert (try i.set_ticket("r", TicketChoice { ticket: .Chosen { key: "nope" } })) is .Err(_)
+        assert std.sys.Fs.read_text(path)? == before && i.review("r") == .Some(review())
+        let again = open(dir)?
+        defer Integrations.close(move again)
+        assert again.review("r") == .Some(review()) && again.project("p").update_submodule_pointers
+        assert again.ticket("r") == TicketChoice { ticket: .Chosen { key: "APP-2" }, branch: .Some("f") }
+        again.set_ticket("r", TicketChoice { ticket: .Cleared })?
+        assert again.ticket("r") == TicketChoice { ticket: .Cleared }
+        again.set_ticket("r", TicketChoice {})?
+        assert again.ticket("r") == TicketChoice {}
+        again.remove_orphans([])?
+        assert again.review("r") is .None
+    }
+}
+
+test "damaged details are moved aside whole and reported" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("branchline-integrations")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.join("x")?
+        std.sys.Fs.make_dir_all(dir)?
+        for text in ["{broken", "", "[]", "{\"version\":1,\"projects\":{},\"reviews\":{},\"tickets\":{\"r\":{\"key\":\"APP-1\"}}}"] {
+            std.sys.Fs.write(std.path.join(dir, FILE), std.bytes.of_str(text))?
+            let i = open(dir)?
+            defer Integrations.close(move i)
+            let kept = match i.damaged { .Some(bad) => bad.kept_at.clone(), .None => "" }
+            assert kept.len() > 0 && std.sys.Fs.read_text(kept)? == text
+        }
+    }
+}
+
+/// A disk that can't replace files.
+priv layer Full: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    ..
+}
+
+test "an operation saves through the keeper: never lost, never brought back, and free while only checking" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("branchline-integrations")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.join("x")?
+        let i = open(dir)?
+        defer Integrations.close(move i)
+        i.set_review("r", review())?
+        let path = std.path.join(dir, FILE)
+        let before = std.sys.Fs.read_text(path)?
+        let checking = review()
+        let rows = checking.repositories.take() ?? []
+        rows[1].check = .Some(branchline.remote.RowCheck { state: .Checking })
+        checking.repositories = .Some(move rows)
+        let next = review()
+        next.publications.insert("c2", draft("c2", ".#7"))
+        provide { Full } {
+            provide { Live(i) } {
+                // Showing a check needs no write, so a full disk can't stop it.
+                branchline.remote.Keeper.keep("r", checking)?
+                assert (try branchline.remote.Keeper.keep("r", next)) is .Err(_)
+            }
+        }
+        assert i.review("r") == .Some(checking.clone()) && std.sys.Fs.read_text(path)? == before
+        provide { Live(i) } {
+            branchline.remote.Keeper.keep("r", next)?
+            assert std.sys.Fs.read_text(path)?.contains("\"c2\"")
+            i.remove_review("r")?
+            assert (try branchline.remote.Keeper.keep("r", next)) is .Err(_)
+        }
+        assert i.review("r") is .None
+    }
+}
+
+test "changes from several threads all arrive" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("branchline-integrations")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.join("x")?
+        let i = open(dir)?
+        defer Integrations.close(move i)
+        let done = std.tasks.for_n_bounded(16, 8, { n => (try i.set_ticket("r$n", TicketChoice { ticket: .Chosen { key: "APP-${n + 1}" } })) is .Ok(_) })
+        assert !done.contains(false)
+        let again = open(dir)?
+        defer Integrations.close(move again)
+        for n in 0..16 { assert again.ticket("r$n") == TicketChoice { ticket: .Chosen { key: "APP-${n + 1}" } } }
+    }
+}

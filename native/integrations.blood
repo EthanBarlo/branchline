@@ -1,0 +1,425 @@
+/// `integrations.json`: each project's Bitbucket and Jira settings, everything saved about each
+/// Bitbucket review, and the tickets chosen by hand. It has the Electron app's shape. Tokens are
+/// never here.
+///
+/// One [[Integrations]] may be used from any thread. Reading only waits for a copy in memory, so it
+/// is safe on the window's thread; everything that changes something writes to disk first.
+namespace branchline.integrations
+
+pub const FILE: str = "integrations.json"
+
+/// The file's contents.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Saved {
+    pub version: u64
+    pub projects: Map<str, branchline.remote.ProjectSettings>
+    pub reviews: Map<str, branchline.remote.ReviewState>
+    /// A ticket chosen for a review, or `null` when the user cleared the detected one.
+    pub tickets: Map<str, Option<str>>
+    /// The branch a ticket was chosen on, for reviews that follow the checkout.
+    @std.Json(omit_empty: true) pub ticket_branches: Map<str, str> = Map.new()
+}
+
+priv fn nothing() -> Saved { Saved { version: 1, projects: Map.new(), reviews: Map.new(), tickets: Map.new() } }
+
+// ---- Checking ----
+
+/// Why saved data can't be used. `reason` never quotes the data.
+@derive(Eq, Show)
+pub struct Unreadable { pub reason: str }
+
+priv fn need(ok: bool, what: str) fails { Unreadable } {
+    if !ok { fail Unreadable { reason: "The saved Bitbucket details have an invalid format ($what)." } }
+}
+
+priv fn is_hash(h: Option<str>) -> bool { if h is .Some(x) { branchline.remote.valid_hash(x) } else { true } }
+
+priv fn is_date(s: str) -> bool { (try std.time.parse_rfc3339(s)) is .Ok(_) }
+
+priv fn is_range(start: u64, end: u64) -> bool { end >= start && (start != 0 || end == 0) }
+
+/// Such as `APP-123`.
+pub fn is_ticket(key: str) -> bool {
+    let dash = key.find("-") ?? 0
+    if dash == 0 || dash + 1 >= key.len() || key.byte(0) < 'A' || key.byte(0) > 'Z' || key.byte(dash + 1) == '0' { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if i != dash && !(c >= '0' && c <= '9') && !(i < dash && c >= 'A' && c <= 'Z') { return false }
+    }
+    true
+}
+
+/// An `https` address without a user name or password.
+priv fn is_link(link: str) -> bool {
+    for i in 0..link.len() { if link.byte(i) < 32 || link.byte(i) == 127 { return false } }
+    if !std.text.ascii_lower_str(link).starts_with("https://") { return false }
+    let host = link[8..link.find_from("/", 8) ?? link.len()].clone()
+    !host.contains("@") && (try std.url.parse(link)) is .Ok(_)
+}
+
+priv fn is_mapping(repos: Vec<branchline.remote.Mapping>) -> bool { (try branchline.mapping.validate(repos)) is .Ok(_) }
+
+priv fn check_row(row: branchline.remote.BranchRow, first: branchline.remote.PullRequest, keys: Set<str>) fails { Unreadable } {
+    let what: str = "a repository of a review"
+    let ok = row.source_branch.len() > 0 && row.source_branch == first.source_branch && row.target_branch.len() > 0 && row.target_branch == first.target_branch
+    need(ok && is_hash(row.source_hash) && is_hash(row.target_hash) && is_hash(row.merge_base_hash), what)?
+    if row.pr_id is .Some(id) { need(keys.contains(branchline.remote.pr_key(row.repository.relative_path, id)), what)? }
+    if row.status is .PullRequest | .Changes | .NoChanges { need(row.source_hash is .Some(_) && row.target_hash is .Some(_), what)? }
+    if row.status == .PullRequest { need(row.pr_id is .Some(_), what)? }
+    if row.creation is .Some(c) {
+        let marker = c.marker.len() == 24
+        for i in 0..c.marker.len() { let d = c.marker.byte(i); if !(d >= '0' && d <= '9') && !(d >= 'a' && d <= 'f') { marker = false } }
+        need(marker && branchline.remote.valid_hash(c.source_hash) && branchline.remote.valid_hash(c.target_hash) && is_date(c.started_at), "a pull request being created")?
+    }
+    if row.cleanup is .Some(c) { need(is_hash(c.expected_head) && (c.state != .Sending || c.expected_head is .Some(_)), "a branch being deleted")? }
+}
+
+priv fn check_publication(id: str, p: branchline.remote.Publication, keys: Set<str>, branches: Set<str>) fails { Unreadable } {
+    let a: view branchline.remote.Anchor = p.anchor
+    let known = keys.contains(a.pr_key) || (branches.contains(a.pr_key) && p.remote_id is .None)
+    let placed = branchline.remote.valid_hash(a.source_hash) && branchline.remote.valid_hash(a.target_hash) && branchline.remote.valid_path(a.path, false)
+    need(id.len() > 0 && p.comment_id == id && known && placed && is_range(a.line_start, a.line_end) && a.fingerprint.len() > 0, "a published comment")?
+    let numbered = if p.remote_id is .Some(n) { n > 0 } else { true }
+    for n in p.baseline_ids ?? [] { if n == 0 { numbered = false } }
+    need(numbered && (p.url is .None || is_link(p.url ?? "")) && (p.started_at is .None || is_date(p.started_at ?? "")), "a published comment")?
+    if p.backup is .Some(c) {
+        let sound = c.id == id && branchline.remote.valid_path(c.repo_relative_path, true) && branchline.remote.valid_path(c.path, false)
+        need(sound && is_range(c.line_start, c.line_end) && is_date(c.created_at), "a deleted comment")?
+    }
+}
+
+priv fn check_operation(op: branchline.remote.Operation, requests: u64, keys: Set<str>) fails { Unreadable } {
+    let what: str = "an approval or merge"
+    need(is_date(op.updated_at) && op.items.len() <= requests, what)?
+    let seen: Set<str> = Set.new()
+    for item in op.items {
+        need(keys.contains(item.pr_key) && seen.insert(item.pr_key.clone()), what)?
+        need(branchline.remote.valid_hash(item.source_hash) && branchline.remote.valid_hash(item.target_hash), what)?
+        need(is_hash(item.merge_commit) && is_hash(item.pointer_commit) && is_hash(item.pointer_base), what)?
+        need(!(item.skipped ?? false) || item.merge == .Merged, what)?
+        if item.task_id is .Some(t) {
+            need(t.len() > 0, what)?
+            for i in 0..t.len() { let c = t.byte(i); need(std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c == '{' || c == '}', what)? }
+        }
+        if item.pointer_children is .Some(children) {
+            for path in children.keys_view() { need(branchline.remote.valid_path(path, false), what)? }
+            for hash in children.values_view() { need(branchline.remote.valid_hash(hash), what)? }
+        }
+    }
+}
+
+priv fn check_review(r: branchline.remote.ReviewState) fails { Unreadable } {
+    need(r.connection_id.len() > 0 && r.pull_requests.len() > 0 && (r.ticket_key is .None || is_ticket(r.ticket_key ?? "")), "a review")?
+    need(is_mapping([p.repository.clone() for p in r.pull_requests]), "a review's repositories")?
+    let keys: Set<str> = Set.new()
+    for p in r.pull_requests {
+        let named = p.id > 0 && p.source_branch.len() > 0 && p.target_branch.len() > 0 && is_link(p.url)
+        need(named && branchline.remote.valid_hash(p.source_hash) && branchline.remote.valid_hash(p.target_hash), "a pull request")?
+        need(is_hash(p.merge_base_hash) && is_hash(p.merge_commit), "a pull request")?
+        for c in p.checks ?? [] { need(c.url is .None || is_link(c.url ?? ""), "a build check")? }
+        keys.insert(p.key())
+    }
+    let branches: Set<str> = Set.new()
+    if r.repositories is .Some(rows) {
+        need(rows.len() > 0 && is_mapping([row.repository.clone() for row in rows]), "a review's repositories")?
+        for row in rows {
+            check_row(row, r.pull_requests[0], keys)?
+            branches.insert(branchline.remote.branch_key(row.repository.relative_path))
+        }
+    }
+    let ids = r.publications.keys_view()
+    let publications = r.publications.values_view()
+    for i in 0..ids.len() { check_publication(ids[i], publications[i], keys, branches)? }
+    if r.operation is .Some(op) { check_operation(op, r.pull_requests.len(), keys)? }
+}
+
+/// Checks everything the types don't already promise.
+pub fn check(s: Saved) fails { Unreadable } {
+    need(s.version == 1, "the version")?
+    for id in s.projects.keys_view() { need(id.len() > 0, "a project")? }
+    for p in s.projects.values_view() {
+        need(is_mapping(p.repositories) && p.jira_connection_id != .Some("") && p.bitbucket_connection_id != .Some(""), "a project's settings")?
+    }
+    for id in s.reviews.keys_view() { need(id.len() > 0, "a review")? }
+    for r in s.reviews.values_view() { check_review(r)? }
+    for id in s.tickets.keys_view() { need(id.len() > 0, "a ticket")? }
+    for t in s.tickets.values_view() { need(t is .None || is_ticket(t ?? ""), "a ticket")? }
+    let on = s.ticket_branches.keys_view()
+    let names = s.ticket_branches.values_view()
+    for i in 0..on.len() { need(s.tickets.contains(on[i]) && names[i].len() <= 4096 && !names[i].contains("\0"), "a ticket's branch")? }
+}
+
+pub fn parse(bytes: [u8]) -> Saved fails { Unreadable } {
+    let saved = try { std.json.decode_bytes<Saved>(bytes)? } catch {
+        std.json.Bad { at, .. } => fail Unreadable { reason: "The saved Bitbucket details are damaged at byte $at." }
+    }
+    check(saved)?
+    saved
+}
+
+/// Corrects what was under way when the app last ended. Bitbucket may have accepted a request whose
+/// answer never arrived, so it is marked as unknown and never simply sent again.
+pub fn repair(mut s: Saved) {
+    s.reviews.for_each_mut { _id, mut r =>
+        if r.repositories.take() is .Some(rows) {
+            let next = move rows
+            for row in mut next { repair_row(mut row) }
+            r.repositories = .Some(move next)
+        }
+        r.publications.for_each_mut { _comment, mut p =>
+            if p.state == .Sending {
+                p.state = .Unknown
+                p.error = .Some("Delivery is unknown after restart. Reconcile before retrying.")
+            }
+        }
+        if r.operation.take() is .Some(running) {
+            let op = move running
+            if op.state == .Running {
+                op.state = .Paused
+                op.error = .Some("The previous operation was interrupted. Resume to reconcile its remote results.")
+                for item in mut op.items {
+                    if item.merge == .Sending { item.merge = .Unknown }
+                    item.phase = .None
+                }
+            }
+            r.operation = .Some(move op)
+        }
+    }
+}
+
+priv fn repair_row(mut row: branchline.remote.BranchRow) {
+    row.check = .None
+    if row.creation.take() is .Some(sent) {
+        let c = move sent
+        if c.state == .Sending {
+            c.state = .Unknown
+            c.error = .Some("PR creation was interrupted. Check Bitbucket before retrying.")
+        }
+        row.creation = .Some(move c)
+    }
+    if row.cleanup.take() is .Some(sent) {
+        let c = move sent
+        if c.state == .Sending {
+            c.state = .Unknown
+            c.error = .Some("Branch deletion was interrupted. Reconcile the remote branch before retrying.")
+        }
+        if c.state == .Checking { c.state = .Pending }
+        row.cleanup = .Some(move c)
+    }
+}
+
+// ---- The file ----
+
+/// The saved details and the file they live in. Only [[open]] makes one, so nothing can be saved
+/// over a file that wasn't read first.
+pub struct Integrations {
+    /// Set when the saved file was damaged. The user must be told, and where it was kept.
+    pub damaged: Option<branchline.store.Damaged>
+    priv dir: str
+    /// What the file holds now. Held for the whole of a write, so writes happen one at a time.
+    priv file: std.sync.Shared<std.sync.Mutex<str>>
+    /// What every reader sees. Never held during a write.
+    priv now: std.sync.Shared<std.sync.Mutex<Saved>>
+}
+
+/// Loads the details from the app's data folder. A missing file starts empty. A damaged one is
+/// first moved aside in the same folder; if that fails, so does `open`, and the file stays.
+pub fn open(dir: str) -> Integrations needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = std.path.join(dir, FILE)
+    let bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { e => if e.kind is .NotFound { .None } else { fail e } }
+    let .Some(found) = bytes else { return holding(dir, nothing(), .None) }
+    let read = try parse(found)
+    match move read {
+        .Ok(good) => {
+            let saved = move good
+            repair(mut saved)
+            holding(dir, move saved, .None)
+        }
+        .Err(e) => {
+            let kept_at = spare_name(dir)?
+            std.sys.Fs.rename(path, kept_at)?
+            holding(dir, nothing(), .Some(branchline.store.Damaged { reason: e.reason.clone(), kept_at }))
+        }
+    }
+}
+
+priv fn holding(dir: str, move saved: Saved, move damaged: Option<branchline.store.Damaged>) -> Integrations {
+    Integrations { damaged: move damaged, dir: dir.clone(), file: std.sync.Shared.new_mutex(""), now: std.sync.Shared.new_mutex(move saved) }
+}
+
+pub fn Integrations.close(move i: Integrations) {
+    let Integrations { damaged: _, dir: _, file, now } = move i
+    std.sync.Shared.release_mutex(move file)
+    std.sync.Shared.release_mutex(move now)
+}
+
+/// A free name for a damaged file, such as `integrations.damaged-2026-12-27T10-15-00.json`.
+priv fn spare_name(dir: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let stamp = branchline.store.now().replace(":", "-")
+    let n: u64 = 1
+    let path = std.path.join(dir, "integrations.damaged-${stamp[0..19]}.json")
+    while std.sys.Fs.exists(path)? {
+        n += 1
+        path = std.path.join(dir, "integrations.damaged-${stamp[0..19]}-$n.json")
+    }
+    path
+}
+
+/// Replaces the file whole: a crash at any point leaves the old file or the new one.
+priv fn write(dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let file = std.sys.AtomicFile.create(std.path.join(dir, FILE), 0o600)?
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(file, text)?
+        .None
+    } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail e.clone()
+    }
+    std.sys.AtomicFile.commit_with(move file, .Some(.Ordered))?
+}
+
+/// The file's text. A repository's running check means nothing after a restart, so it stays out,
+/// and showing one costs no write.
+priv fn text_of(s: Saved) -> str {
+    let plain = s.clone()
+    plain.reviews.for_each_mut { _id, mut r =>
+        if r.repositories.take() is .Some(rows) {
+            let next = move rows
+            for row in mut next { row.check = .None }
+            r.repositories = .Some(move next)
+        }
+    }
+    std.json.encode(plain)
+}
+
+/// Applies `edit`, checks the result and saves it before anyone can see it. If any of that fails,
+/// nothing changes, in memory or on disk.
+priv fn Integrations.change(i: Integrations, edit: |mut Saved| -> ()) needs { std.sys.Fs } fails { branchline.remote.Failure } {
+    let problem: str = i.file.with_mutex { mut text =>
+        let next = i.now.with_mutex { mut s => s.clone() }
+        edit(mut next)
+        try {
+            check(next)?
+            let wanted = text_of(next)
+            if wanted != text {
+                write(i.dir, wanted)?
+                text = move wanted
+            }
+            i.now.with_mutex { mut s => s = move next }
+            ""
+        } catch {
+            Unreadable { reason } => reason.clone()
+            std.sys.IoError { .. } => "The Bitbucket details could not be saved. Check that the disk has free space, then try again."
+        }
+    }
+    if problem.len() > 0 { fail branchline.remote.Failure.new(problem) }
+}
+
+// ---- Projects ----
+
+/// A project's settings, or empty ones when none were saved.
+pub fn Integrations.project(i: Integrations, id: str) -> branchline.remote.ProjectSettings {
+    let found = i.now.with_mutex { mut s => s.projects.get_cloned(id) }
+    found ?? branchline.remote.ProjectSettings {}
+}
+
+pub fn Integrations.set_project(i: Integrations, id: str, settings: branchline.remote.ProjectSettings) needs { std.sys.Fs } fails { branchline.remote.Failure } {
+    branchline.mapping.validate(settings.repositories)?
+    i.change({ mut s => s.projects.insert(id.clone(), settings.clone()) })?
+}
+
+/// Forgets a removed project and its reviews.
+pub fn Integrations.remove_project(i: Integrations, id: str, reviews: Vec<str>) needs { std.sys.Fs } fails { branchline.remote.Failure } {
+    i.change({ mut s =>
+        let _ = s.projects.shift_remove(id)
+        for r in reviews { forget(mut s, r) }
+    })?
+}
+
+// ---- Reviews ----
+
+/// What is saved about a Bitbucket review. `.None` for a local one, or when it was lost.
+pub fn Integrations.review(i: Integrations, id: str) -> Option<branchline.remote.ReviewState> { i.now.with_mutex { mut s => s.reviews.get_cloned(id) } }
+
+/// Saves a review's state, adding the review if it is new. An operation under way saves through
+/// [[Live]] instead.
+pub fn Integrations.set_review(i: Integrations, id: str, state: branchline.remote.ReviewState) needs { std.sys.Fs } fails { branchline.remote.Failure } {
+    i.change({ mut s => s.reviews.insert(id.clone(), state.clone()) })?
+}
+
+priv fn forget(mut s: Saved, id: str) {
+    let _ = s.reviews.shift_remove(id)
+    let _ = s.tickets.shift_remove(id)
+    let _ = s.ticket_branches.shift_remove(id)
+}
+
+/// Forgets a removed review and its ticket. Doing it twice is safe.
+pub fn Integrations.remove_review(i: Integrations, id: str) needs { std.sys.Fs } fails { branchline.remote.Failure } {
+    i.change({ mut s => forget(mut s, id) })?
+}
+
+/// Forgets every review that isn't in `kept`: its removal was cut short. Run it once at startup.
+pub fn Integrations.remove_orphans(i: Integrations, kept: Vec<str>) needs { std.sys.Fs } fails { branchline.remote.Failure } {
+    let gone: Vec<str> = i.now.with_mutex { mut s =>
+        let ids = s.reviews.keys()
+        ids.append_move(s.tickets.keys())
+        [id.clone() for id in ids if !kept.contains(id)]
+    }
+    if gone.is_empty() { return }
+    i.change({ mut s => for id in gone { forget(mut s, id) } })?
+}
+
+// ---- Tickets ----
+
+@derive(Eq, Show)
+pub enum Ticket {
+    /// Nothing was chosen, so the branch name decides.
+    Detected
+    /// The user cleared the detected ticket.
+    Cleared
+    Chosen { key: str }
+}
+
+@derive(Eq, Show)
+pub struct TicketChoice {
+    pub ticket: Ticket = .Detected
+    /// The branch it was chosen on, for a review that follows the checkout.
+    pub branch: Option<str> = .None
+}
+
+pub fn Integrations.ticket(i: Integrations, review: str) -> TicketChoice {
+    i.now.with_mutex { mut s =>
+        let ticket: Ticket = match s.tickets.get_cloned(review) {
+            .Some(.Some(key)) => .Chosen { key: key.clone() }
+            .Some(.None) => .Cleared
+            .None => .Detected
+        }
+        TicketChoice { ticket, branch: s.ticket_branches.get_cloned(review) }
+    }
+}
+
+pub fn Integrations.set_ticket(i: Integrations, review: str, choice: TicketChoice) needs { std.sys.Fs } fails { branchline.remote.Failure } {
+    if choice.ticket is .Chosen(key) && !is_ticket(key) { fail branchline.remote.Failure.new("Enter a Jira ticket such as APP-123.") }
+    i.change({ mut s =>
+        let _ = s.ticket_branches.shift_remove(review)
+        match choice.ticket {
+            .Detected => { let _ = s.tickets.shift_remove(review) }
+            .Cleared => s.tickets.insert(review.clone(), .None)
+            .Chosen { key } => s.tickets.insert(review.clone(), .Some(key.clone()))
+        }
+        if choice.branch is .Some(b) && choice.ticket != .Detected { s.ticket_branches.insert(review.clone(), b.clone()) }
+    })?
+}
+
+// ---- Operations ----
+
+/// Saves the state of a running operation. A review removed meanwhile stays removed.
+pub layer Live(details: Integrations): branchline.remote.Keeper needs { std.sys.Fs } {
+    fn keep(review: str, state: branchline.remote.ReviewState) fails { branchline.remote.Failure } {
+        if details.review(review) is .None { fail branchline.remote.Failure.new("This remote review is unavailable.") }
+        details.set_review(review, state)?
+    }
+}

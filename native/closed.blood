@@ -1,0 +1,322 @@
+/// Whether a Bitbucket review is finished, and what may be done with one. Nothing here removes
+/// anything or writes to Bitbucket.
+namespace branchline.closed
+
+priv const AT_ONCE: u64 = 4
+priv const UNFINISHED: str = "This review has an unfinished approval, merge or branch cleanup. Open the review and resume or reconcile that operation first."
+
+priv fn failure(message: str) -> branchline.remote.Failure { branchline.remote.Failure.new(message) }
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// Every pull request is closed and no work is left behind, so the review can go.
+    Finished
+    Open
+    /// Something has to be done in Branchline or Bitbucket first; see the reason.
+    Blocked
+    /// Bitbucket couldn't be asked, which never counts as closed.
+    Unknown
+}
+
+/// One pull request of a review and what Bitbucket said about it: its state, `UNCHECKED` or
+/// `UNAVAILABLE`.
+@derive(Eq, Show)
+pub struct Listed { pub folder: str, pub repo_slug: str, pub id: u64, pub url: str, pub state: str }
+
+@derive(Eq, Show)
+pub struct Check {
+    pub review: str
+    pub name: str
+    pub verdict: Verdict = .Unknown
+    /// Why, for the user. Empty when finished.
+    pub reason: str = ""
+    /// Local comments, edits and deletions that Bitbucket doesn't have.
+    pub unpublished: u64 = 0
+    pub requests: Vec<Listed> = []
+}
+
+priv fn Check.with(c: Check, verdict: Verdict, reason: str) -> Check { Check { verdict, reason: reason.clone(), ..c.clone() } }
+
+/// How many comments would be lost, or left out of step with Bitbucket, if the review went.
+pub fn unpublished(comments: Vec<branchline.store.Comment>, publications: Map<str, branchline.remote.Publication>) -> u64 {
+    let ids: Set<str> = Set.new()
+    for c in comments { ids.insert(c.id.clone()) }
+    for id in publications.keys_view() { ids.insert(id.clone()) }
+    let n: u64 = 0
+    for id in ids.items_view() {
+        let local = comments.find({ c => c.id == id })
+        let .Some(p) = publications.get_view(id) else { n += 1; continue }
+        let lost = if p.state != .Synced {
+            local is .Some(_) || p.remote_id is .Some(_) || p.state is .Sending | .Unknown | .Conflict
+        } else if p.acknowledged is .Some(sent) {
+            if local is .Some(c) { sent.deleted || c.body != sent.body || c.resolved != sent.resolved } else { p.remote_id is .Some(_) && !sent.deleted }
+        } else { local is .Some(_) || p.remote_id is .Some(_) }
+        if lost { n += 1 }
+    }
+    n
+}
+
+/// Whether every pull request was merged and every branch cleaned up, going by the saved receipts.
+pub fn is_merge_complete(s: branchline.remote.ReviewState) -> bool {
+    let .Some(op) = s.operation else { return false }
+    if op.action != .Merge || op.state != .Complete || op.error is .Some(_) || s.pull_requests.is_empty() { return false }
+    let rows = s.repositories ?? []
+    for p in s.pull_requests {
+        let .Some(item) = op.items.find({ i => i.pr_key == p.key() }) else { return false }
+        let pointers = item.pointer_state is .None || item.pointer_state == .Some(.Ready)
+        if item.merge != .Merged || item.cleanup != .Some(.Deleted) || item.source_hash != p.source_hash || item.error is .Some(_) || !pointers { return false }
+    }
+    for row in rows {
+        if row.status == .Unavailable || row.creation is .Some(_) || (row.status == .Changes && row.pr_id is .None) { return false }
+        let swept = if row.cleanup is .Some(c) { c.state is .Deleted | .Skipped } else {
+            let key = branchline.remote.pr_key(row.repository.relative_path, row.pr_id ?? 0)
+            op.items.any({ i => i.pr_key == key && i.cleanup == .Some(.Deleted) })
+        }
+        if !swept { return false }
+    }
+    true
+}
+
+/// Whether every known pull request is closed: the time to run [[check]] after a refresh.
+pub fn all_closed(s: branchline.remote.ReviewState) -> bool { s.pull_requests.len() > 0 && s.pull_requests.all({ p => branchline.remote_files.is_closed(p.state) }) }
+
+/// Why the user can't remove this review yet, or `.None` when they can.
+pub fn removal_problem(s: branchline.remote.ReviewState) -> Option<str> {
+    let .Some(op) = s.operation else { return .None }
+    let under_way = op.items.any({ i => i.merge is .Sending | .Merging | .Unknown | .Merged || i.pointer_commit is .Some(_) })
+    if op.state != .Complete && under_way { .Some("Finish or reconcile this merge operation before removing its review.") } else { .None }
+}
+
+// ---- Asking Bitbucket ----
+
+/// What is known without asking Bitbucket.
+pub fn summary(review: branchline.store.Review, state: Option<branchline.remote.ReviewState>) -> Check {
+    let out = Check { review: review.id.clone(), name: review.name.clone(), unpublished: review.comments.len() }
+    if state is .Some(s) {
+        out.unpublished = unpublished(review.comments, s.publications)
+        out.requests = [listed(p, "UNCHECKED") for p in s.pull_requests]
+    }
+    out
+}
+
+priv fn listed(p: branchline.remote.PullRequest, state: str) -> Listed {
+    Listed { folder: p.repository.relative_path.clone(), repo_slug: p.repository.repo_slug.clone(), id: p.id, url: p.url.clone(), state: state.clone() }
+}
+
+priv fn known_state(state: str) -> bool { state == "OPEN" || branchline.remote_files.is_closed(state) }
+
+/// Asks Bitbucket whether a review is finished. `automatic` is for cleaning up without a question:
+/// it also looks for new pull requests of the branch, and never lets unpublished feedback go. When
+/// `stop` turns true the answer is unknown.
+pub fn check(review: branchline.store.Review, state: Option<branchline.remote.ReviewState>, automatic: bool, stop: std.sync.Atomic<bool>) -> Check needs { branchline.remote.Bitbucket, std.tasks.Tasks } {
+    let out = summary(review, state)
+    if review.remote != .Some(true) || review.kind == .Current { return out.with(.Blocked, "Only saved Bitbucket reviews can be removed by this check.") }
+    let missing: str = "This review has missing Bitbucket metadata. Open it to recover its repository links before removing it."
+    let .Some(s) = state else { return out.with(.Blocked, missing) }
+    if s.pull_requests.is_empty() { return out.with(.Blocked, missing) }
+    if s.operation is .Some(op) {
+        if op.state == .Running || op.items.any({ i => i.pointer_state is .Some(p) && p != .Ready }) { return out.with(.Blocked, UNFINISHED) }
+    }
+    let reads = std.tasks.for_n_bounded(s.pull_requests.len(), AT_ONCE, { i => try read_again(s.connection_id, s.pull_requests[i], stop) })
+    let fresh: Vec<branchline.remote.PullRequest> = []
+    let failures: Vec<str> = []
+    for i in 0..reads.len() {
+        let label = "${out.requests[i].repo_slug} #${out.requests[i].id}"
+        match reads[i] {
+            .Ok(p) => {
+                out.requests[i].state = p.state.clone()
+                if !known_state(p.state) { failures.push("$label: Bitbucket returned an unrecognized PR state (${if p.state.len() == 0 { "empty" } else { p.state }}).") }
+                fresh.push(p.clone())
+            }
+            .Err(e) => { out.requests[i].state = "UNAVAILABLE"; failures.push("$label: ${e.message}") }
+        }
+    }
+    if failures.len() > 0 { return out.with(.Unknown, "${std.text.join(failures, " ")} This review was kept; check the account’s access and try again.") }
+    if out.requests.any({ r => r.state == "OPEN" }) { return out.with(.Open, "At least one PR in this review is still open.") }
+    let rows = scope_of(s, automatic)
+    let looks = std.tasks.for_n_bounded(rows.len(), AT_ONCE, { i => try look(s.connection_id, rows[i], fresh, stop) })
+    let gone: u64 = 0
+    let unfinished: Vec<str> = []
+    for i in 0..looks.len() {
+        match looks[i] {
+            .Ok(l) => {
+                if l.source_gone { gone += 1 }
+                if l.unfinished.len() > 0 { unfinished.push("${name_of(rows[i])}: ${l.unfinished}") }
+                if l.closed is .Some(p) { out.requests.push(listed(p, p.state)) }
+            }
+            .Err(e) => failures.push("${name_of(rows[i])}: ${e.message}")
+        }
+    }
+    if failures.len() > 0 { return out.with(.Unknown, "${std.text.join(failures, " ")} This review was kept; refresh to retry.") }
+    if s.operation is .Some(op) && (op.state != .Complete || (op.action == .Merge && !is_merge_complete(s))) {
+        // Nothing is left to do once everything was merged and every branch is gone.
+        let settled = rows.len() > 0 && gone == rows.len() && op.items.all({ i => out.requests.any({ r => branchline.remote.pr_key(r.folder, r.id) == i.pr_key && r.state == "MERGED" }) })
+        if !settled { return out.with(.Blocked, UNFINISHED) }
+    }
+    if unfinished.len() > 0 { return out.with(.Blocked, std.text.join(unfinished, " ")) }
+    if automatic && out.unpublished > 0 {
+        return out.with(.Blocked, "This review is closed in Bitbucket, but unpublished feedback is still saved in Branchline. Remove or publish that feedback, or use Clean up closed Bitbucket reviews to remove it explicitly.")
+    }
+    out.with(.Finished, "")
+}
+
+/// Checks several reviews, four at a time, and answers in their order.
+pub fn check_all(reviews: Vec<branchline.inbox.Known>, automatic: bool, stop: std.sync.Atomic<bool>) -> Vec<Check> needs { branchline.remote.Bitbucket, std.tasks.Tasks } {
+    std.tasks.for_n_bounded(reviews.len(), AT_ONCE, { i => check(reviews[i].review, .Some(reviews[i].state.clone()), automatic, stop) })
+}
+
+priv fn going(stop: std.sync.Atomic<bool>) fails { branchline.remote.Failure } { if stop.load(.Acquire) { fail failure("The check was stopped.") } }
+
+priv fn read_again(account: str, saved: branchline.remote.PullRequest, stop: std.sync.Atomic<bool>) -> branchline.remote.PullRequest needs { branchline.remote.Bitbucket } fails { branchline.remote.Failure } {
+    going(stop)?
+    let p = branchline.remote.Bitbucket.pull_request(account, saved.repository, saved.id, false)?
+    if p.id != saved.id || !branchline.branches.same_mapping(p.repository, saved.repository) { fail failure("Bitbucket returned a different repository or PR identity.") }
+    if p.source_branch != saved.source_branch || p.target_branch != saved.target_branch || p.unsupported_reason is .Some(_) {
+        fail failure("The pull request branch comparison changed. Reopen and review its current scope.")
+    }
+    p
+}
+
+/// The repositories to look into. A review saved before branch comparisons existed has only its
+/// pull requests, which count when nobody is asked.
+priv fn scope_of(s: branchline.remote.ReviewState, automatic: bool) -> Vec<branchline.remote.BranchRow> {
+    let rows: Vec<branchline.remote.BranchRow> = s.repositories.clone() ?? []
+    if s.repositories is .None && !automatic { return rows }
+    for p in s.pull_requests {
+        if rows.any({ r => r.repository.relative_path == p.repository.relative_path }) { continue }
+        rows.push(branchline.remote.BranchRow {
+            repository: p.repository.clone(), source_branch: p.source_branch.clone(), target_branch: p.target_branch.clone()
+            source_hash: .Some(p.source_hash.clone()), target_hash: .Some(p.target_hash.clone()), merge_base_hash: p.merge_base_hash.clone(), status: .PullRequest, pr_id: .Some(p.id)
+        })
+    }
+    rows
+}
+
+priv fn name_of(row: branchline.remote.BranchRow) -> str { if row.repository.relative_path == "." { row.repository.repo_slug.clone() } else { row.repository.relative_path.clone() } }
+
+/// What one repository says about the review being over.
+priv struct Look {
+    source_gone: bool
+    /// What is left to do, or empty.
+    unfinished: str = ""
+    /// The closed request that took work which had none of its own.
+    closed: Option<branchline.remote.PullRequest> = .None
+}
+
+/// Reads one request the branch lookup found, which may be out of date.
+priv fn confirmed(account: str, row: branchline.remote.BranchRow, id: u64) -> branchline.remote.PullRequest needs { branchline.remote.Bitbucket } fails { branchline.remote.Failure } {
+    let p = branchline.remote.Bitbucket.pull_request(account, row.repository, id, false)?
+    let same = p.id == id && branchline.branches.same_mapping(p.repository, row.repository) && p.source_branch == row.source_branch
+    if !same || p.unsupported_reason is .Some(_) || !known_state(p.state) { fail failure("The branch PR lookup returned an unverified identity or state. Refresh to retry.") }
+    p
+}
+
+priv fn look(account: str, row: branchline.remote.BranchRow, fresh: Vec<branchline.remote.PullRequest>, stop: std.sync.Atomic<bool>) -> Look needs { branchline.remote.Bitbucket, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    going(stop)?
+    let repo = row.repository.clone()
+    // Read together, judged in order: a repository that can't be opened isn't one without a branch.
+    let open: Vec<str> = ["OPEN"]
+    let (access, listing, head_now) = all {
+        try branchline.remote.Bitbucket.default_branch(account, repo),
+        try branchline.remote.Bitbucket.find_pull_requests(account, repo, row.source_branch, open),
+        try branchline.remote.Bitbucket.branch(account, repo, row.source_branch)
+    }
+    let _ = branchline.branches.got(move access)?
+    let linked = fresh.find { p => p.repository.relative_path == repo.relative_path }
+    if row.pr_id is .Some(id) && !(linked is .Some(p) && p.id == id) { fail failure("The saved PR link is incomplete. Refresh this review to recover it.") }
+    if linked is .Some(p) && (!branchline.mapping.same_repository(p.repository, repo) || p.source_branch != row.source_branch || p.target_branch != row.target_branch) {
+        fail failure("The saved repository comparison no longer matches its PR. Reopen the review to recover its scope.")
+    }
+    for c in branchline.branches.got(move listing)? {
+        if confirmed(account, row, c.id)?.state == "OPEN" { return Look { source_gone: false, unfinished: "a PR for this branch is still open. Refresh or open that PR before removing this group." } }
+    }
+    let source = branchline.branches.got(move head_now)?
+    going(stop)?
+    let out = Look { source_gone: source is .None }
+    if source is .Some(_) && row.source_hash is .Some(_) && source != row.source_hash { return Look { unfinished: "the source branch contains a different revision. Refresh and review the new work.", ..out } }
+    let sweeping = source is .Some(_) && row.cleanup is .Some(c) && !(c.state is .Deleted | .Skipped)
+    let left: str = if sweeping { "branch cleanup is unfinished. Resume the operation first." } else { "" }
+    if linked is .Some(_) { return Look { unfinished: if row.creation is .Some(_) { "PR creation needs attention. Refresh to reconcile it." } else { left }, ..out } }
+    let captured = (row.source_hash ?? (if row.creation is .Some(c) { c.source_hash.clone() } else { "" })).clone()
+    let base = row.merge_base_hash ?? ""
+    let had_changes = row.status == .Changes || row.creation is .Some(_) || (captured.len() > 0 && captured != base)
+    if had_changes && captured.len() > 0 {
+        let ended = branchline.remote.Bitbucket.find_pull_requests(account, repo, row.source_branch, branchline.branches.closed_states())?
+        ended.retain { p => p.source_branch == row.source_branch && p.target_branch == row.target_branch && p.source_hash == captured && p.unsupported_reason is .None }
+        if ended.len() > 1 { return Look { unfinished: "multiple closed PRs match this work. Open the review to reconcile its PR links.", ..out } }
+        if ended.len() == 1 {
+            let p = confirmed(account, row, ended[0].id)?
+            if p.source_hash != captured || p.target_branch != row.target_branch || p.state == "OPEN" { fail failure("The matching closed PR changed while checking it. Refresh to retry.") }
+            return Look { unfinished: left, closed: .Some(p), ..out }
+        }
+    }
+    if row.creation is .Some(_) { return Look { unfinished: "PR creation is still unconfirmed. Reconcile it before removing the review.", ..out } }
+    // A missing branch ends an empty comparison, but never proves that its own commits were merged.
+    if source is .None && !had_changes { return out }
+    let target = branchline.remote.Bitbucket.branch(account, repo, row.target_branch)?
+    let head = (source ?? captured).clone()
+    if target is .Some(tip) && head.len() > 0 && branchline.remote.Bitbucket.merge_base(account, repo, head, tip)? == head { return Look { unfinished: left, ..out } }
+    let why = if source is .None { "the source branch is missing, but its captured changes have not been confirmed merged" }
+        else if target is .None { "target branch “${row.target_branch}” is missing, so its changes cannot be verified" }
+        else { "the branch still contains changes without a closed PR" }
+    Look { unfinished: "$why. This review was kept.", ..out }
+}
+
+// ---- What the approve and merge dialog offers ----
+
+/// A fresh look at the branch before approving or merging.
+pub struct Preview {
+    pub requests: Vec<branchline.remote.PullRequest>
+    pub rows: Vec<branchline.remote.BranchRow>
+    pub blockers: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct Offer {
+    /// Everything is merged and cleaned up: only the review itself is left to remove.
+    pub ready_to_finish: bool
+    /// The last operation stopped before its end.
+    pub resume: bool
+    pub can_approve: bool
+    pub can_merge: bool
+    /// The approval ended and no repository still needs a request.
+    pub approved: bool
+}
+
+/// What the dialog for `act` may offer. Without a preview nothing can start.
+pub fn offer(s: branchline.remote.ReviewState, act: branchline.remote.Act, preview: Option<Preview>) -> Offer {
+    let ready = is_merge_complete(s)
+    let rows = if preview is .Some(p) { p.rows.clone() } else { s.repositories.clone() ?? [] }
+    let requests = if preview is .Some(p) { p.requests.clone() } else { s.pull_requests.clone() }
+    let lacks_request = rows.any { r => r.status == .Changes && r.pr_id is .None }
+    let sweep = rows.any { r => needs_cleanup(r, requests, s.operation) }
+    let resume = false
+    let same = false
+    let approved = false
+    if s.operation is .Some(op) {
+        same = op.action == act
+        resume = op.state == .Paused || (op.action == .Merge && op.state == .Complete && !ready)
+        approved = act == .Approve && same && op.state == .Complete && !lacks_request
+        if op.action == .Merge && op.items.any({ i => i.merge == .Merged && i.cleanup != .Some(.Deleted) }) { sweep = true }
+    }
+    let clear = preview is .Some(p) && p.blockers.is_empty()
+    let open = requests.any { p => p.state == "OPEN" }
+    Offer {
+        ready_to_finish: ready, resume, approved
+        can_approve: clear && (lacks_request || requests.any({ p => p.state == "OPEN" && !p.draft }))
+        can_merge: clear && (ready || lacks_request || sweep || open || (act == .Merge && same && resume))
+    }
+}
+
+priv fn needs_cleanup(row: branchline.remote.BranchRow, requests: Vec<branchline.remote.PullRequest>, op: Option<branchline.remote.Operation>) -> bool {
+    let request = requests.find { p => p.repository.relative_path == row.repository.relative_path && row.pr_id == .Some(p.id) }
+    let item: Option<branchline.remote.MergeItem> = if request is .Some(p) && op is .Some(o) { o.items.find({ i => i.pr_key == p.key() }) } else { .None }
+    if request is .Some(p) {
+        if p.state != "MERGED" && !(item is .Some(i) && i.merge == .Merged) { return false }
+    } else if !(row.status is .NoChanges | .MissingBranch) { return false }
+    if row.cleanup is .Some(c) { return !(c.state is .Deleted | .Skipped) }
+    !(item is .Some(i) && i.cleanup == .Some(.Deleted))
+}
+
+/// Whether publishing has anything it may send: uncertain and conflicting comments need a decision.
+pub fn can_publish(blockers: Vec<str>, comments: Vec<branchline.remote.Delivery>) -> bool { blockers.is_empty() && comments.any({ d => !(d is .Unknown | .Conflict) }) }

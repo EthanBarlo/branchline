@@ -91,6 +91,8 @@ pub struct State {
     pub head: str = ""
     pub known: bool = false
     pub loading: bool = false
+    /// Loading has taken long enough to say so.
+    pub slow: bool = false
     pub problem: str = ""
     pub notices: Vec<str> = []
     pub repos: Vec<Repo> = []
@@ -151,6 +153,7 @@ pub enum Msg {
     Theme(branchline.store.Theme)
     Import(bool)
     Dismiss
+    Slow
 }
 
 pub fn State.new(w: f32, h: f32) -> State {
@@ -187,7 +190,7 @@ pub fn State.ask(mut s: State, quiet: bool) {
     if s.project.len() == 0 || s.view.remote { return }
     let (base, feature, current, working) = s.pair()
     let want = Want { review: s.view.review.clone(), path: s.path(), base, feature: if current { "" } else { feature }, working, known: s.view.print.clone(), quiet }
-    if quiet { for w in s.wants { if w.review == want.review { return } } } else { s.wants.retain({ w => w.review != want.review }); s.loading = true }
+    if quiet { for w in s.wants { if w.review == want.review { return } } } else { s.wants.retain({ w => w.review != want.review }); s.loading = true; s.slow = false }
     s.wants.push(move want)
 }
 
@@ -576,6 +579,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.forget_gone()
         }
         .Theme(t) => { if branchline.store.set_theme(mut s.view.data, t) { s.view.dirty = true }; s.dress() }
+        .Slow => s.slow = s.loading
         .Dismiss => { s.problem = ""; s.view.problem = "" }
         .Import(yes) => { s.offered = true; s.import = yes }
     }
@@ -650,7 +654,7 @@ priv fn bar(mut v: ui.View<Msg>, s: State) {
         v.text("arrow", "\u{2190}", quiet)
         v.text("feature", if feature.len() > 0 { feature } else if s.known { "No branch checked out" } else { "" }, branchline.kit.ink(mut v, 12.0, ui.FACE_MONO, k.text_default))
         v.text("scope", if s.view.remote { "Bitbucket" } else if working { "with local edits" } else { "commits only" }, quiet)
-        if s.loading { v.text("busy", "Reading\u{2026}", quiet) }
+        if s.loading && s.slow { v.text("busy", "Reading\u{2026}", quiet) }
         if s.notices.len() > 0 { branchline.kit.pill(mut v, k, "notices", if s.notices.len() == 1 { "1 notice" } else { "${s.notices.len()} notices" }, false, .Show(.Notices)) }
         v.space()
         if s.view.files.len() > 0 { v.text("count", "+${s.view.added}  \u{2212}${s.view.removed}", branchline.kit.ink(mut v, 11.5, ui.FACE_TABULAR_MONO, k.text_quiet)) }
@@ -882,7 +886,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     return
                 }
                 if current && feature.len() == 0 && s.known { message(mut v, s, "No branch is checked out", "Check one out to use Current, or review another branch.") { mut v => branchline.kit.button(mut v, k, "new", "Review another branch", .Plain, true, .NewReview) }; return }
-                if s.loading && s.view.files.len() == 0 { message(mut v, s, "Reading changes", "") { _v => () }; return }
+                if s.loading && s.view.files.len() == 0 { message(mut v, s, if s.slow { "Reading changes" } else { "" }, "") { _v => () }; return }
                 v.scope("view", { move m: branchline.app.Msg => .View(move m) }, { mut v => branchline.app.draw(s.view, mut v) })
             }
         }

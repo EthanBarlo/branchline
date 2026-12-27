@@ -1,0 +1,264 @@
+/// Reads the files of a remote review from Bitbucket, at the exact commits its comparison captured.
+/// File ids and fingerprints are the Electron app's, so reviewed ticks and comments carry over.
+namespace branchline.remote_files
+
+/// The files of one repository read at the same time.
+priv const FILES_AT_ONCE: u64 = 4
+/// What `RemoteRepo.error` says until a repository's files arrive.
+pub const LOADING: str = "This repository is still loading."
+
+priv fn digest(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }
+
+// ---- One repository ----
+
+/// One repository, read.
+pub struct Loaded {
+    pub row: branchline.remote.BranchRow
+    pub pr: Option<branchline.remote.PullRequest> = .None
+    pub repo: branchline.remote.RemoteRepo
+    pub files: Vec<branchline.remote.RemoteFile> = []
+    pub warnings: Vec<str> = []
+}
+
+/// One side of a file.
+priv struct Side {
+    mode: str = "000000"
+    identity: str = ""
+    bytes: Vec<u8> = []
+    binary: bool = false
+    too_large: bool = false
+    pointer: Option<str> = .None
+    elsewhere: bool = false
+}
+
+priv fn has(m: branchline.remote.Meta, word: str) -> bool { m.attributes.any { a => a == word } }
+
+priv fn read_side(account: str, repo: branchline.remote.Mapping, commit: str, path: Option<str>) -> Side needs { branchline.remote.Bitbucket, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let .Some(at) = path else { return Side {} }
+    let (found, raw) = all {
+        branchline.remote.Bitbucket.meta(account, repo, commit, at)?,
+        branchline.remote.Bitbucket.file(account, repo, commit, at, branchline.engine.TEXT_LIMIT)?
+    }
+    let .Some(meta) = found else { fail branchline.remote.Failure.new("Bitbucket returned incomplete metadata for $at.") }
+    let gitlink = has(meta, "subrepository")
+    let side = Side {
+        mode: if gitlink { "160000" } else if has(meta, "link") { "120000" } else if has(meta, "executable") { "100755" } else { "100644" }
+        binary: has(meta, "binary")
+        too_large: raw.too_large || meta.size > branchline.engine.TEXT_LIMIT
+        elsewhere: raw.redirected
+    }
+    let bytes: Vec<u8> = raw.bytes.clone() ?? []
+    side.identity = if raw.etag.len() > 0 { raw.etag.clone() } else if raw.bytes is .Some(_) { std.enc.hex_32(std.crypto.sha256(bytes)) } else { "$commit:$at" }
+    if side.elsewhere { return side }
+    if gitlink {
+        let hash = std.text.from_utf8_lossy(bytes).trim()
+        if !branchline.remote.valid_hash(hash) { fail branchline.remote.Failure.new("The submodule pointer at $at could not be read.") }
+        side.identity = hash.clone()
+        side.pointer = .Some(hash)
+        return side
+    }
+    if side.too_large { return side }
+    // A size of 0 also stands for one Bitbucket left out.
+    if raw.bytes is .None || (meta.size > 0 && bytes.len() != meta.size) { fail branchline.remote.Failure.new("The file content for $at is incomplete.") }
+    side.bytes = move bytes
+    side
+}
+
+/// A listed change that names every version it needs.
+priv struct Wanted {
+    status: branchline.engine.Status
+    path: str
+    old: Option<str>
+    new: Option<str>
+    added: u64
+    removed: u64
+}
+
+/// Refuses a list that is incomplete, unsafe or repeats a path, before anything is downloaded.
+priv fn wanted(changes: Vec<branchline.remote.Changed>) -> Vec<Wanted> fails { branchline.remote.Failure } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<Wanted> = Vec.with_capacity(changes.len())
+    for c in changes {
+        let status: branchline.engine.Status = match c.status {
+            "added" => .Added
+            "removed" => .Deleted
+            "modified" => .Modified
+            "renamed" => .Renamed
+            "typechanged" | "type-changed" => .TypeChanged
+            _ => fail branchline.remote.Failure.new("Bitbucket returned an unsupported or incomplete file change.")
+        }
+        let path = (c.new_path ?? (c.old_path ?? "")).clone()
+        if !branchline.remote.valid_path(path, false) || !branchline.remote.valid_path(c.old_path ?? path, false) {
+            fail branchline.remote.Failure.new("Bitbucket returned an unsupported or incomplete file change.")
+        }
+        if (c.old_path is .None) != (status == .Added) || (c.new_path is .None) != (status == .Deleted) {
+            fail branchline.remote.Failure.new("Bitbucket omitted a required file version from this change. Review is incomplete.")
+        }
+        if !seen.insert(path.clone()) { fail branchline.remote.Failure.new("Bitbucket returned a duplicate file change.") }
+        out.push(Wanted { status, path, old: c.old_path.clone(), new: c.new_path.clone(), added: c.added, removed: c.removed })
+    }
+    out
+}
+
+/// A changed file, or a moved submodule pointer, which is not a file to review.
+priv struct Read {
+    file: Option<branchline.remote.RemoteFile> = .None
+    pointer: Option<branchline.remote.PointerMove> = .None
+}
+
+priv fn read_file(account: str, repo: branchline.remote.Mapping, base: str, head: str, w: Wanted, stop: std.sync.Atomic<bool>) -> Read needs { branchline.remote.Bitbucket, std.tasks.Tasks } {
+    let folder = repo.relative_path.clone()
+    let versions: Vec<Option<str>> = [.Some(folder.clone()), w.old.clone(), w.new.clone(), .Some(base.clone()), .Some(head.clone())]
+    let file = branchline.remote.RemoteFile {
+        id: branchline.mapping.child_folder(folder, w.path), folder: folder.clone(), path: w.path.clone(), remote_path: w.path.clone()
+        old_path: if w.old is .Some(old) && old != w.path { .Some(old.clone()) } else { .None }
+        status: w.status, base_commit: base.clone(), head_commit: head.clone()
+        fingerprint: digest(std.json.encode(versions))
+        diff: branchline.engine.FileDiff { added: w.added, removed: w.removed }
+    }
+    if stop.load(.Acquire) { file.unavailable = "Loading was stopped."; return Read { file: .Some(move file) } }
+    let got = try {
+        let (before, after) = all { read_side(account, repo, base, w.old)?, read_side(account, repo, head, w.new)? }
+        if before.pointer is .Some(_) || after.pointer is .Some(_) {
+            let whole = (before.pointer is .Some(_) || w.old is .None) && (after.pointer is .Some(_) || w.new is .None)
+            if !whole { fail branchline.remote.Failure.new("This path changes between a submodule and a regular file. Review that structural change in Bitbucket.") }
+            return Read { pointer: .Some(branchline.remote.PointerMove { path: w.path.clone(), from: before.pointer.clone(), to: after.pointer.clone() }) }
+        }
+        file.old_mode = before.mode.clone()
+        file.new_mode = after.mode.clone()
+        file.fingerprint = branchline.store.fingerprint(folder, w.old ?? w.path, w.path, before.mode, before.identity, after.mode, after.identity)
+        if before.elsewhere || after.elsewhere { file.unavailable = "This file uses external or LFS storage and cannot be previewed here."; return Read { file: .Some(move file) } }
+        let d: branchline.engine.FileDiff = if before.too_large || after.too_large { branchline.engine.FileDiff { too_large: true } }
+            else if before.binary || after.binary { branchline.engine.FileDiff { binary: true } }
+            else { branchline.engine.build(std.mem.take(mut before.bytes), std.mem.take(mut after.bytes)) }
+        if d.too_large || d.binary { d.added = w.added; d.removed = w.removed }
+        file.diff = move d
+        ""
+    } catch { e => e.message.clone() }
+    file.unavailable = got
+    Read { file: .Some(move file) }
+}
+
+/// Reads one compared repository. Problems come back inside it, never as a failure, so one
+/// repository can't take the others down. When `stop` turns true it gives up between requests.
+pub fn load(account: str, row: branchline.remote.BranchRow, pr: Option<branchline.remote.PullRequest>, stop: std.sync.Atomic<bool>) -> Loaded needs { branchline.remote.Bitbucket, std.tasks.Tasks } {
+    let out = Loaded { row: row.clone(), pr: pr.clone(), repo: branchline.remote.RemoteRepo { folder: row.repository.relative_path.clone() } }
+    let problem = try { read_repository(account, mut out, stop)?; "" } catch { e => e.message.clone() }
+    if problem.len() > 0 {
+        out.repo.pointers = []
+        out.files = []
+        out.row.status = .Unavailable
+        out.row.error = .Some(problem.clone())
+        out.warnings.push("${out.repo.folder}: $problem")
+        out.repo.error = problem
+    }
+    out
+}
+
+/// Whether a pull request in this state is over: merged, declined or superseded.
+pub fn is_closed(state: str) -> bool { state == "MERGED" || state == "DECLINED" || state == "SUPERSEDED" }
+
+priv fn read_repository(account: str, mut out: Loaded, stop: std.sync.Atomic<bool>) needs { branchline.remote.Bitbucket, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let row = out.row.clone()
+    if row.status == .Unavailable { fail branchline.remote.Failure.new(row.error ?? "This repository could not be compared. Refresh to retry.") }
+    if row.status == .MissingBranch {
+        out.warnings.push("${out.repo.folder}: Source branch ${row.source_branch} does not exist in this repository.")
+        return
+    }
+    let head = row.source_hash ?? ""
+    let target = row.target_hash ?? ""
+    if out.pr is .Some(p) {
+        let same = p.source_hash == head && p.source_branch == row.source_branch && p.target_branch == row.target_branch
+        if !same || (!is_closed(p.state) && p.target_hash != target) {
+            fail branchline.remote.Failure.new("The pull request changed while loading. Refresh to review its latest revision.")
+        }
+    } else if row.pr_id is .Some(_) { fail branchline.remote.Failure.new("The captured pull request is missing from this review.") }
+    if !branchline.remote.valid_hash(head) || !branchline.remote.valid_hash(target) {
+        fail branchline.remote.Failure.new("The captured branch revisions are incomplete. Refresh to retry.")
+    }
+    let base = match row.merge_base_hash {
+        .Some(b) => b.clone()
+        .None => branchline.remote.Bitbucket.merge_base(account, row.repository, head, target)?
+    }
+    out.row.merge_base_hash = .Some(base.clone())
+    if out.pr.take() is .Some(p) {
+        let captured = move p
+        captured.target_hash = target.clone()
+        captured.merge_base_hash = .Some(base.clone())
+        out.pr = .Some(move captured)
+    }
+    out.repo.base_commit = base.clone()
+    out.repo.head_commit = head.clone()
+    let list = wanted(branchline.remote.Bitbucket.changes(account, row.repository, base, head)?)?
+    let reads = std.tasks.for_n_bounded(list.len(), FILES_AT_ONCE, { i => read_file(account, row.repository, base, head, list[i], stop) })
+    if stop.load(.Acquire) { fail branchline.remote.Failure.new("Loading was stopped.") }
+    let missing = false
+    for r in move reads {
+        let Read { file, pointer } = move r
+        if move pointer is .Some(p) { out.repo.pointers.push(move p) }
+        if move file is .Some(f) {
+            if f.unavailable.len() > 0 { missing = true }
+            out.files.push(move f)
+        }
+    }
+    out.files.sort_by { a, b => a.id.cmp(b.id) }
+    out.row.error = .None
+    if missing {
+        out.repo.error = "Some remote file versions could not be loaded. Review is incomplete."
+        out.row.error = .Some(out.repo.error.clone())
+        out.warnings.push("${out.repo.folder}: ${out.repo.error}")
+    }
+    out.row.status = if out.pr is .Some(_) { .PullRequest } else if list.len() > 0 || base != head { .Changes } else { .NoChanges }
+}
+
+// ---- The window's snapshot ----
+
+/// Starts a refresh of `folders`: every one counts as loading, and the files shown so far stay
+/// until [[put]] replaces them.
+pub fn begin(mut snap: branchline.remote.RemoteSnapshot, folders: Vec<str>) {
+    snap.files.retain { f => folders.contains(f.folder) }
+    let old = std.mem.replace(mut snap.repos, [])
+    for folder in folders {
+        let kept = branchline.remote.RemoteRepo { folder: folder.clone(), error: LOADING }
+        for r in old { if r.folder == folder { kept.base_commit = r.base_commit.clone(); kept.head_commit = r.head_commit.clone(); kept.pointers = r.pointers.clone() } }
+        snap.repos.push(move kept)
+    }
+    snap.warnings = []
+    seal(mut snap)
+}
+
+/// Shows a repository that has loaded.
+pub fn put(mut snap: branchline.remote.RemoteSnapshot, move part: Loaded) {
+    let Loaded { row: _, pr: _, repo, files, warnings } = move part
+    snap.files.retain { f => f.folder != repo.folder }
+    snap.files.append_move(move files)
+    snap.files.sort_by { a, b => a.id.cmp(b.id) }
+    snap.warnings.append_move(move warnings)
+    let at = snap.repos.find_index({ r => r.folder == repo.folder }) ?? snap.repos.len()
+    if at < snap.repos.len() { snap.repos[at] = move repo } else { snap.repos.push(move repo) }
+    seal(mut snap)
+}
+
+/// Ends a refresh that couldn't finish: what never loaded says why.
+pub fn give_up(mut snap: branchline.remote.RemoteSnapshot, reason: str) {
+    for r in mut snap.repos { if r.error == LOADING { r.error = reason.clone() } }
+    snap.warnings.push(reason.clone())
+    seal(mut snap)
+}
+
+pub fn is_loading(snap: branchline.remote.RemoteSnapshot) -> bool { snap.repos.any { r => r.error == LOADING } }
+
+priv fn seal(mut snap: branchline.remote.RemoteSnapshot) {
+    let parts: Vec<Vec<str>> = [[f.id.clone(), f.fingerprint.clone(), f.unavailable.clone()] for f in snap.files]
+    for r in snap.repos { parts.push([r.folder.clone(), r.base_commit.clone(), r.head_commit.clone(), r.error.clone()]) }
+    parts.push(snap.warnings.clone())
+    snap.fingerprint = digest(std.json.encode(parts))
+}
+
+/// Which files and repositories a refresh has settled, for `store.reconcile`: ticks go only when
+/// their file really changed, never because a repository is loading or unreadable.
+pub fn marks(snap: branchline.remote.RemoteSnapshot) -> (Vec<branchline.store.FileMark>, Vec<branchline.store.RepoRead>) {
+    let files = [branchline.store.FileMark { file_id: f.id.clone(), fingerprint: f.fingerprint.clone() } for f in snap.files]
+    let repos = [branchline.store.RepoRead { path: r.folder.clone(), unread: r.error.len() > 0 } for r in snap.repos]
+    (move files, move repos)
+}
