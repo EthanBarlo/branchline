@@ -53,11 +53,11 @@ pub fn check<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: st
     })
     let words = ink(mut v, 12.5, ui.FACE_REGULAR, k.text_default)
     v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: row }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(on)
         v.row("tick", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: tick }) { mut v => if on { v.text("mark", "\u{2713}", ink(mut v, 11.0, ui.FACE_BOLD, k.inset)) } }
         v.text("label", label, words)
     }
-    v.on_click(move msg)
-    v.describe_switch(on)
 }
 
 /// A dialog in the middle of the window. Escape and a press outside both send `close`.
@@ -74,6 +74,8 @@ pub fn dialog<M: std.Clone>(mut v: ui.View<M>, k: branchline.theme.Look, key: st
                 if title.len() > 0 { v.text("title", title, head) }
                 body(mut v)
             }
+            // A press on the card itself isn't a press outside.
+            v.on_input { move e => match e.kind { .Down { .. } => .Take, _ => .Pass } }
         }
     }
 }
@@ -89,6 +91,8 @@ pub fn popup<M: std.Clone>(mut v: ui.View<M>, k: branchline.theme.Look, key: str
         v.on_click(close.clone())
         v.col("place", ui.Box { w: .Fill, h: .Hug, style: at }) { mut v =>
             v.col("panel", ui.Box { w: .Fixed(wide), gap: 1.0, style: card }) { mut v => body(mut v) }
+            // A press between two lines of the list isn't a press outside.
+            v.on_input { move e => match e.kind { .Down { .. } => .Take, _ => .Pass } }
         }
     }
 }
@@ -99,10 +103,10 @@ pub fn item<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: str
     let words = ink(mut v, 12.5, ui.FACE_REGULAR, if danger { k.danger_text } else if on { k.text_strong } else { k.text_secondary })
     let quiet = ink(mut v, 11.0, ui.FACE_REGULAR, k.text_faint)
     v.row(key, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
         v.text_box("label", label, .Fill, .Fixed(17.0), words)
         if hint.len() > 0 { v.text("hint", hint, quiet) }
     }
-    v.on_click(move msg)
 }
 
 /// A Mac system symbol, such as `gearshape`.
@@ -114,19 +118,19 @@ pub fn symbol<M>(mut v: ui.View<M>, key: str, name: str, size: f32, color: ui.Co
 pub fn icon_button<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, name: str, label: str, on: bool, move msg: M) {
     let st = v.style(ui.Style { radius: 6.0, bg: if on { .Some(k.interactive) } else { .None }, hover_bg: .Some(k.interactive), pressed_bg: .Some(k.hover) })
     v.row(key, ui.Box { w: .Fixed(28.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0u8, label)
         symbol(mut v, "symbol", name, 13.0, if on { k.text_strong } else { k.text_muted })
     }
-    v.on_click(move msg)
-    v.describe(0u8, label)
 }
 
 /// A labelled box that opens a list when pressed.
 pub fn chooser<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: str, wide: ui.Sizing, mono: bool, ready: bool, move msg: M) {
     let st = v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(9.0, 0.0), bg: .Some(k.surface), hover_bg: if ready { .Some(k.interactive) } else { .None }, border_w: 1.0, border: .Some(k.interactive), clip_children: true })
     v.row(key, ui.Box { w: wide, h: .Fixed(26.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+        if ready { v.on_click(move msg) }
         let words = ink(mut v, 12.0, if mono { ui.FACE_MONO } else { ui.FACE_MEDIUM }, if ready { k.text_default } else { k.text_faint })
         if wide is .Hug { v.text("label", label, words) } else { v.text_box("label", label, .Fill, .Fixed(17.0), words) }
         symbol(mut v, "more", "chevron.down", 8.0, k.text_faint)
     }
-    if ready { v.on_click(move msg) }
 }

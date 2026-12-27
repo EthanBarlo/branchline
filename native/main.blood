@@ -17,12 +17,7 @@ priv enum Answer {
     Branches { path: str, names: Vec<str>, head: str }
     Failed { text: str, seq: u64 }
     Unsaved
-    GitStatus { root: str, snap: gitops.Snapshot }
-    Commits { root: str, page: Vec<gitops.Commit>, more: bool, first: bool }
-    Planned { root: str, plan: gitops.Preview }
-    Step { root: str, step: gitops.Progress }
-    Ended { root: str, outcome: gitops.Outcome }
-    GitFailed { root: str, text: str }
+    Git { project: str, news: gitstore.News }
     Cloud { answer: cloud.Answer }
     /// A change to the accounts ended, with why it failed or nothing.
     Account { problem: str }
@@ -41,12 +36,10 @@ priv struct Read { want: desk.Want, seq: u64, host: u64 }
 /// `then` is Bitbucket work that may only start once the comments it is about are on disk.
 priv struct Save { data: store.Snapshot, host: u64, last: bool = false, then: Vec<cloud.Ask> = [] }
 /// A question for the Git tab's own thread.
-priv struct GitJob { ask: gittab.Ask, root: str, host: u64 }
+priv struct GitJob { ask: gitstore.Ask, project: str, seq: u64, host: u64 }
 
 /// Work for Atlassian's servers that doesn't touch a review's saved state.
 priv enum Quick { Cloud(cloud.Ask), Account(settings.Ask), Ticket(ticket.Ask) }
-
-const PAGE: u64 = 200
 
 /// Saves review state, notes that it changed and wakes the window to show it.
 priv layer Keeping(details: integrations.Integrations, news: std.sync.Atomic<bool>, host: std.sync.Atomic<u64>): remote.Keeper needs { std.sys.Fs, Wake } {
@@ -54,33 +47,6 @@ priv layer Keeping(details: integrations.Integrations, news: std.sync.Atomic<boo
         details.set_review(review, state)?
         news.store(true, .Release)
         let _ = Wake.post_event(host.load(.Acquire), EV_READY, 0, 0, 0)
-    }
-}
-
-/// Answers one Git tab question. `history` keeps the open history between pages.
-priv fn answer(ask: gittab.Ask, env: gitops.Env, root: str, mut history: Option<gitops.History>, halt: () -> bool, tell: gitops.Progress -> ()) -> Answer needs { std.sys.Fs, std.sys.Process } {
-    match ask {
-        .Status => .GitStatus { root: root.clone(), snap: gitops.status(env, root, halt) }
-        .Preview(request) => .Planned { root: root.clone(), plan: gitops.preview(env, root, request, halt, tell) }
-        .Run(plan) => .Ended { root: root.clone(), outcome: gitops.run(env, plan, halt, tell) }
-        .History { directory, branch, remote } => {
-            try {
-                let h = gitops.History.open(directory, branch, remote)?
-                let page = h.next(PAGE)?
-                let more = h.more()
-                history = .Some(move h)
-                .Commits { root: root.clone(), page: move page, more, first: true }
-            } catch { _ => .GitFailed { root: root.clone(), text: "The history couldn't be read" } }
-        }
-        .More => {
-            let .Some(h) = std.mem.replace(mut history, .None) else { return .Commits { root: root.clone(), page: [], more: false, first: false } }
-            try {
-                let page = h.next(PAGE)?
-                let more = h.more()
-                history = .Some(move h)
-                .Commits { root: root.clone(), page: move page, more, first: false }
-            } catch { _ => .GitFailed { root: root.clone(), text: "The rest of the history couldn't be read" } }
-        }
     }
 }
 
@@ -144,33 +110,17 @@ priv fn update_work(dir: str, jobs: std.sync.Channel<updates.Job>, answers: std.
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
 
-/// Puts a Git tab answer on screen, unless another project has been opened since. An action that
-/// ran may have changed the review.
-priv fn take_git(mut s: desk.State, move got: Answer) {
-    let at = s.path()
-    match move got {
-        .GitStatus { root, snap } => if root == at { s.git.problem = ""; s.git.show(snap.clone()) }
-        .Commits { root, page, more, first } => if root == at { s.git.add_commits(page.clone(), more, first) }
-        .Planned { root, plan } => if root == at { s.git.planned(plan.clone()) }
-        .Step { root, step } => if root == at { s.git.step(step) }
-        .Ended { root, outcome } => if root == at { s.git.ended(outcome.clone()); s.ask(true) }
-        .GitFailed { root, text } => if root == at { s.git.problem = text.clone(); s.git.reading = false }
-        _ => ()
-    }
-}
-
-/// Runs the Git tab's work on its own thread, so a slow remote never delays reading or saving.
-priv fn git_work(env: gitops.Env, jobs: std.sync.Channel<GitJob>, answers: std.sync.Channel<Answer>, halt: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Process, Wake } {
-    let history: Option<gitops.History> = .None
+/// Runs the Git tab's work on its own thread, so a slow remote never delays reading or saving. Work
+/// numbered up to `stop` makes way when it can; the largest number stops everything, for leaving.
+priv fn git_work(env: gitops.Env, dir: str, jobs: std.sync.Channel<GitJob>, answers: std.sync.Channel<Answer>, stop: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Wake } {
+    let d = gitstore.Desk.open(env, dir)
     loop {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
-        let (host, root) = (job.host, job.root.clone())
-        let got = answer(job.ask, env, root, mut history, { => halt.load(.Acquire) }, { p =>
-            let _ = answers.send(.Step { root: root.clone(), step: p.clone() })
-            let _ = Wake.post_event(host, EV_READY, 0, 0, 0)
+        let yields = job.ask.yields()
+        d.answer(job.ask, { => let n = stop.load(.Acquire); n == std.u64.MAX || (yields && n >= job.seq) }, { news =>
+            let _ = answers.send(.Git { project: job.project.clone(), news: news.clone() })
+            let _ = Wake.post_event(job.host, EV_READY, 0, 0, 0)
         })
-        let _ = answers.send(move got)
-        let _ = Wake.post_event(host, EV_READY, 0, 0, 0)
     }
 }
 
@@ -222,7 +172,9 @@ priv fn take(mut s: desk.State, move got: Answer, seq: u64) {
         .Same { seq: n } => if n == seq { s.loading = false; s.problem = "" }
         .Failed { text, seq: n } => if n == seq { s.loading = false; s.problem = move text }
         .Unsaved => { s.problem = "Your last change couldn't be saved. It will be tried again."; s.view.dirty = true }
-        other => take_git(mut s, other.clone())
+        // An action that ran may have changed the review.
+        .Git { project, news } => { let ran = news is .Ended(_); s.git.take(project, news.clone()); if ran && project == s.project { s.ask(true) } }
+        _ => ()
     }
 }
 
@@ -239,7 +191,7 @@ priv fn supply(mut s: desk.State) needs { std.sys.Random, std.sys.Clock } {
 priv fn root_of(path: str) -> str needs { std.sys.Fs } { try { git.discover(path)?.root } catch { _ => "" } }
 
 /// Does everything the window is waiting for on this thread, for the offscreen modes.
-priv fn settle(mut s: desk.State, env: gitops.Env, mut history: Option<gitops.History>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+priv fn settle(mut s: desk.State, mut d: gitstore.Desk) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     supply(mut s)
     while s.wants.len() > 0 {
         for w in std.mem.replace(mut s.wants, []) {
@@ -247,9 +199,9 @@ priv fn settle(mut s: desk.State, env: gitops.Env, mut history: Option<gitops.Hi
             take(mut s, read_one(w, 0), 0)
         }
     }
-    while s.git.asks.len() > 0 {
-        let root = s.path()
-        for a in std.mem.replace(mut s.git.asks, []) { take_git(mut s, answer(a, env, root, mut history, { => false }, { _p => () })) }
+    while s.git.work.len() > 0 {
+        let project = s.project.clone()
+        for a in std.mem.replace(mut s.git.work, []) { d.answer(a, { => false }, { news => s.git.take(project, news.clone()) }) }
     }
 }
 
@@ -390,8 +342,7 @@ priv fn cues(script: str) -> Vec<Option<desk.Msg>> {
 /// Plays a comma-separated script offscreen. `word*N` repeats a word on N frames. Saves the last
 /// frame at `out`, or every frame in that folder when `film` is set, and answers how many.
 priv fn play(move state: desk.State, out: str, script: str, film: bool) -> u64 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
-    let env = gitops.Env.read()
-    let history: Option<gitops.History> = .None
+    let d = gitstore.Desk.open(gitops.Env.read(), std.sys.Env.var("BRANCHLINE_DATA") ?? "")
     let r = ui.app.Runner.open_headless<ui.app.Main, desk.Msg>()
     defer r.close()
     let s = move state
@@ -406,7 +357,7 @@ priv fn play(move state: desk.State, out: str, script: str, film: bool) -> u64 n
             let _ = r.with_window(ui.app.MAIN, { mut sh => let _ = sh.screenshot(file) })
         }
         if last { r.request_quit() } else if queue[n] is .Some(m) { let _ = r.send(mut s, ui.app.MAIN, m.clone(), desk.on) }
-        settle(mut s, env, mut history)
+        settle(mut s, mut d)
         r.invalidate(ui.app.MAIN)
         n += 1
         r.wake_now()
@@ -423,19 +374,18 @@ priv fn play(move state: desk.State, out: str, script: str, film: bool) -> u64 n
 /// `--frames`: scrolls through the diff offscreen and prints how long each turn took, from the
 /// scroll message to the finished frame.
 priv fn frames(move state: desk.State, count: u64, script: str) -> str needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
-    let env = gitops.Env.read()
-    let history: Option<gitops.History> = .None
+    let d = gitstore.Desk.open(gitops.Env.read(), std.sys.Env.var("BRANCHLINE_DATA") ?? "")
     let r = ui.app.Runner.open_headless<ui.app.Main, desk.Msg>()
     defer r.close()
     let s = move state
-    settle(mut s, env, mut history)
+    settle(mut s, mut d)
     let times: Vec<u64> = []
     let turns: u64 = 0
     let from = std.perf.now_ns()
     while r.next(mut s, { _s, mut sh => sh.window(ui.app.MAIN, "Branchline", W, H) }, { _w, s, mut v => desk.draw(s, mut v) }, desk.on) {
         if turns < 1 {
             let _ = r.with_window(ui.app.MAIN, { mut sh => measure(mut s, sh) })
-            for w in script.split(",") { if action(w) is .Some(m) { let _ = r.send(mut s, ui.app.MAIN, move m, desk.on); settle(mut s, env, mut history) } }
+            for w in script.split(",") { if action(w) is .Some(m) { let _ = r.send(mut s, ui.app.MAIN, move m, desk.on); settle(mut s, mut d) } }
         }
         if turns > 10 { times.push(std.perf.now_ns() - from) }
         turns += 1
@@ -528,7 +478,8 @@ priv fn window(dir: str, extra: str, log: str, reel: Option<Reel>) needs { ui.Wi
     let saves = std.sync.Channel.new<Save>(0)
     let answers = std.sync.Channel.new<Answer>(0)
     let git_jobs = std.sync.Channel.new<GitJob>(0)
-    let halt = std.sync.Atomic.new(false)
+    let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let git_seq: u64 = 0
     let update_jobs = std.sync.Channel.new<updates.Job>(0)
     let stop_update = std.sync.Atomic.new(false)
     let host_now: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
@@ -545,7 +496,7 @@ priv fn window(dir: str, extra: str, log: str, reel: Option<Reel>) needs { ui.Wi
         let reader = fork { read_work(reads, answers) }
         let second = fork { read_work(reads, answers) }
         let saver = fork { save_work(saves, cloud_jobs, answers) }
-        let git_worker = fork { git_work(env, git_jobs, answers, halt) }
+        let git_worker = fork { git_work(env, dir, git_jobs, answers, stop) }
         let r = if live { ui.app.Runner.open<ui.app.Main, desk.Msg>() } else { ui.app.Runner.open_headless<ui.app.Main, desk.Msg>() }
         let queue: Vec<Option<desk.Msg>> = if reel is .Some(film) { cues(film.script) } else { [] }
         let turns: u64 = 0
@@ -617,7 +568,7 @@ priv fn window(dir: str, extra: str, log: str, reel: Option<Reel>) needs { ui.Wi
                     .Reopen => if shell.look(host).closed { shown = false } else { shell.forward(host) }
                     .Appearance => { s.dark = shell.look(host).dark; s.dress() }
                     .Moved => if shell.place(host) is .Some(at) { let _ = shell.remember(dir, at) }
-                    .Returned => s.settings.updates.tick(now_ms())
+                    .Returned => { s.settings.updates.tick(now_ms()); s.git.tick(std.perf.now_ns(), true) }
                     .Updates => s.settings.updates.check(now_ms())
                     .Link { url } => { let _ = shell.open_link(url) }
                     // Page, Cleared and Kept belong to the Jira dialog.
@@ -705,13 +656,12 @@ priv fn window(dir: str, extra: str, log: str, reel: Option<Reel>) needs { ui.Wi
                 busy = true
                 let _ = reads.send(Read { want: w.clone(), seq, host })
             }
-            if s.git.asks.len() > 0 {
-                // A new question starts unstopped; Stop applies to whatever is running.
-                halt.store(false, .Release)
-                let root = s.path()
-                for a in std.mem.replace(mut s.git.asks, []) { let _ = git_jobs.send(GitJob { ask: a.clone(), root: root.clone(), host }) }
+            // Stop, or something new the user is waiting for, cuts short what is running now.
+            if s.git.stopping || std.mem.replace(mut s.git.hurry, false) { stop.store(git_seq, .Release) }
+            for a in std.mem.replace(mut s.git.work, []) {
+                git_seq += 1
+                let _ = git_jobs.send(GitJob { ask: a.clone(), project: s.git.project.clone(), seq: git_seq, host })
             }
-            if s.git.stopping { halt.store(true, .Release) }
             while answers.try_recv() is .Ok(got) {
                 let done = match got { .Loaded { seq: n, .. } | .Same { seq: n } | .Failed { seq: n, .. } => n == seq, _ => false }
                 if done { busy = false }
@@ -730,6 +680,7 @@ priv fn window(dir: str, extra: str, log: str, reel: Option<Reel>) needs { ui.Wi
                 r.invalidate(ui.app.MAIN)
                 r.wake_now()
             }
+            if std.mem.replace(mut s.git.copy, .None) is .Some(text) { s.view.copy = .Some(text.clone()) }
             if std.mem.replace(mut s.view.copy, .None) is .Some(text) {
                 let ok = false
                 let _ = r.with_window(ui.app.MAIN, { mut sh => ok = sh.clipboard_write(text) })
@@ -751,7 +702,7 @@ priv fn window(dir: str, extra: str, log: str, reel: Option<Reel>) needs { ui.Wi
         r.close()
         std.sync.Channel.close(reads)
         std.sync.Channel.close(saves)
-        halt.store(true, .Release)
+        stop.store(std.u64.MAX, .Release)
         std.sync.Channel.close(git_jobs)
         stop_update.store(true, .Release)
         stop_cloud.store(true, .Release)

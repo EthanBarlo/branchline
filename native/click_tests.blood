@@ -1,0 +1,129 @@
+/// Presses real spots on the drawn window. A control has to answer across its whole area, not only
+/// on its words, and a press inside a dialog must not close it.
+namespace branchline.click_tests
+
+const W: f32 = 1280.0
+const H: f32 = 820.0
+
+priv struct Rig { scene: ui.Scene<branchline.desk.Msg>, state: branchline.desk.State }
+
+priv fn draw(s: branchline.desk.State, mut v: ui.View<branchline.desk.Msg>) { branchline.desk.draw(s, mut v) }
+priv fn react(mut s: branchline.desk.State, move m: branchline.desk.Msg, move cmds: ui.Cmds<branchline.desk.Msg>) -> ui.Cmds<branchline.desk.Msg> {
+    branchline.desk.on(mut s, move m, mut cmds)
+    cmds
+}
+
+priv fn paint(mut r: Rig) {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    r.scene.invalidate()
+    let _ = r.scene.step_with(r.state, mut sh, text, draw)
+    let _ = r.scene.step_with(r.state, mut sh, text, draw)
+}
+
+priv fn rig() -> Rig {
+    let s = branchline.desk.State.new(W, H)
+    s.ids = ["00000001-1111-4111-8111-111111111111", "00000002-1111-4111-8111-111111111111", "00000003-1111-4111-8111-111111111111"]
+    s.view.next_id = "99999999-1111-4111-8111-111111111111"
+    s.view.now = "2026-12-27T00:00:00.000Z"
+    let cmds = ui.Cmds.new<branchline.desk.Msg>()
+    branchline.desk.on(mut s, .Added("/tmp/one"), mut cmds)
+    s.branches = ["main", "topic", "other"]
+    s.known = true
+    let id = s.project.clone()
+    try { let _ = branchline.store.set_target(mut s.view.data, id, "main")? } catch { _ => () }
+    let file = branchline.code.File.new("src/a.ts", .Added, branchline.engine.build([], std.bytes.of_str("one\ntwo\nthree\n")))
+    let _ = s.found(branchline.desk.Found { review: s.view.review.clone(), base: "main", feature: "topic", files: [move file] })
+    let w = ui.Scene.open<branchline.desk.Msg>(64, W, H)
+    w.prefer(.Instant)
+    let r = Rig { scene: move w, state: move s }
+    paint(mut r)
+    r
+}
+
+priv fn press(mut r: Rig, x: f32, y: f32) {
+    r.scene.input_with(mut r.state, .Move { x, y }, draw, react)
+    r.scene.input_with(mut r.state, .Down { x, y }, draw, react)
+    r.scene.input_with(mut r.state, .Up { x, y }, draw, react)
+    paint(mut r)
+}
+
+/// Presses a control three points in from its left and right edges, one after the other.
+priv fn edge(mut r: Rig, id: ui.Id, right: bool) -> bool {
+    let .Some(at) = r.scene.rect_of(id) else { return false }
+    press(mut r, if right { at.x + at.w - 3.0 } else { at.x + 3.0 }, at.y + 3.0)
+    true
+}
+
+const ROOT: str = "root"
+priv fn main() -> ui.Id { ui.key(ROOT).child("main") }
+
+test "toolbar icons and lists answer at their edges" {
+    let r = rig()
+    let bar = main().child("bar")
+    assert edge(mut r, bar.child("files"), false)
+    assert !r.state.view.side_open
+    assert edge(mut r, bar.child("files"), true)
+    assert r.state.view.side_open
+    assert edge(mut r, bar.child("review"), true)
+    assert r.state.picker is .Some(p) && p.what == .Review
+    press(mut r, 1000.0, 600.0)
+    assert r.state.picker is .None
+    assert edge(mut r, bar.child("more"), true)
+    assert r.state.sheet is .Menu
+}
+
+test "a menu line answers across its width" {
+    let r = rig()
+    assert edge(mut r, main().child("bar").child("more"), false)
+    assert edge(mut r, ui.key(ROOT).child("menu").child("place").child("panel").child("help"), true)
+    assert r.state.sheet is .Help
+}
+
+test "a press inside a dialog keeps it open, and one outside closes it" {
+    let r = rig()
+    assert edge(mut r, main().child("bar").child("new"), false)
+    assert r.state.sheet is .New(_)
+    let panel = ui.key(ROOT).child("new").child("place").child("panel")
+    let .Some(at) = r.scene.rect_of(panel) else { assert false; return }
+    press(mut r, at.x + 4.0, at.y + 4.0)
+    assert r.state.sheet is .New(_)
+    // The tick box, its gap and its words are one control.
+    assert edge(mut r, panel.child("working"), false)
+    assert r.state.sheet is .New(n) && n.working
+    assert edge(mut r, panel.child("working"), true)
+    assert r.state.sheet is .New(m) && !m.working
+    press(mut r, 20.0, H - 20.0)
+    assert r.state.sheet is .None
+}
+
+test "tabs, page switches and the settings list answer at their edges" {
+    let r = rig()
+    let tabs = main().child("tabs")
+    assert edge(mut r, tabs.child("settings"), true)
+    assert r.state.page == .Settings
+    let list = main().child("page").child("settings").child("settings").child("sections")
+    assert edge(mut r, list.index(2), true)
+    assert r.state.settings.section == .Bitbucket
+    assert edge(mut r, tabs.child("to-git"), true)
+    assert r.state.page == .Git
+}
+
+test "a press on a line number opens a comment there, and one on the code doesn't" {
+    let r = rig()
+    let .Some(pane) = r.scene.rect_of(main().child("body").child("view").child("pane")) else { assert false; return }
+    press(mut r, pane.x + 10.0, pane.y + 36.0 + 30.0)
+    assert r.state.view.draft is .Some(d) && d.first == 2 && d.line == 2
+    press(mut r, pane.x + 300.0, pane.y + 36.0 + 10.0)
+    assert r.state.view.draft is .None
+    press(mut r, pane.x + 300.0, pane.y + 36.0 + 10.0)
+    assert r.state.view.draft is .None
+}
+
+test "files and folders answer at the left edge of the list" {
+    let r = rig()
+    let .Some(tree) = r.scene.rect_of(main().child("body").child("view").child("side").child("tree")) else { assert false; return }
+    assert r.state.view.rows.len() == 2
+    press(mut r, tree.x + 2.0, tree.y + 5.0)
+    assert r.state.view.rows.len() == 1
+}

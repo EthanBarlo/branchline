@@ -1435,12 +1435,6 @@ pub fn History.page(mut h: History, count: u64, halt: () -> bool) -> Vec<Commit>
 }
 
 // The main loop as it was before `gitstore.Desk` calls these two. Remove them with it.
-pub fn History.open(directory: str, branch: str, remote: str) -> History needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let h = History.across([directory.clone()], branch, remote)
-    if !h.problems[0].is_empty() { fail git.Error.RefNotFound }
-    h
-}
-pub fn History.next(mut h: History, count: u64) -> Vec<Commit> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } { h.page(count, never) }
 
 priv fn History.read_ahead(mut h: History, i: u64, count: u64) needs { std.sys.Fs } {
     let .Some(s) = std.mem.replace(mut h.streams[i], .None) else { return }

@@ -18,33 +18,8 @@ const MAX_LANES: u64 = 10
 const SEEK: u64 = 5_000
 const NONE: u64 = std.u64.MAX
 
-// ---- Bridge ----
-// The main loop as it was before `gitstore.Desk`: one repository's history, and nothing remembered.
-// It is used while no project has been opened with `State.open`. Remove this section, `asks`, and
-// `History.open` and `History.next` in `gitops`, once the main loop uses a desk.
-pub enum Ask {
-    Status
-    History { directory: str, branch: str, remote: str }
-    More
-    Preview(branchline.gitops.Request)
-    Run(branchline.gitops.Preview)
-}
-
 /// Hands work to the Git thread.
-priv fn send(mut s: State, move ask: branchline.gitstore.Ask) {
-    if !s.project.is_empty() { s.work.push(move ask); return }
-    match move ask {
-        .Status => s.asks.push(.Status)
-        .Fetch => { s.request = branchline.gitops.Request { action: .Fetch }; s.stage = .Preparing; s.asks.push(.Preview(s.request.clone())) }
-        .History { folders, branch, remote, .. } => if folders.len() > 0 { s.asks.push(.History { directory: folders[0].clone(), branch: branch.clone(), remote: remote.clone() }) }
-        .More { .. } => s.asks.push(.More)
-        .Preview(r) => s.asks.push(.Preview(r.clone()))
-        .Run(p) => s.asks.push(.Run(p.clone()))
-        _ => ()
-    }
-}
-
-// ---- End of the bridge ----
+priv fn send(mut s: State, move ask: branchline.gitstore.Ask) { if !s.project.is_empty() { s.work.push(move ask) } }
 
 @derive(Copy, Eq)
 pub enum Kind { Section, Folder, Branch }
@@ -117,7 +92,6 @@ pub struct State {
     pub work: Vec<branchline.gitstore.Ask> = []
     /// Set when the user is waiting, so what is running should make way if it can.
     pub hurry: bool = false
-    pub asks: Vec<Ask> = []
     pub snap: Option<branchline.gitops.Snapshot> = .None
     /// Git has been read in this run; until then the last known state is shown.
     pub live: bool = false
@@ -864,7 +838,6 @@ pub fn State.ended(mut s: State, move o: branchline.gitops.Outcome) {
         }
     }
     s.outcome = .Some(move o)
-    if s.project.is_empty() { s.loading = false; s.fetching = false; s.asks.push(.Status) }
 }
 
 priv fn fetch_result(s: State) -> Toast {

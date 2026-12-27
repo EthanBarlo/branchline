@@ -1137,10 +1137,10 @@ priv fn comment(mut v: ui.View<Msg>, s: State, n: Note, row: u64) {
         let chip = v.style(ui.Style { radius: 5.0, hover_bg: .Some(k.raised), pad: ui.Insets.xy(8.0, 0.0), clip_children: true })
         v.col_ix(row, ui.Box { h: .Fixed(CHIP_H), style: outer }) { mut v =>
             v.row("card", ui.Box { w: .Fixed(s.card_w()), h: .Fill, gap: 8.0, align: .Center, style: chip }) { mut v =>
+                v.on_click(.Toggle(n.id.clone()))
                 v.text("tick", "\u{2713} ${n.label}", small)
                 v.text_box("body", n.body[n.lines[0].start..n.lines[0].end], .Fill, .Fixed(16.0), branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_faint))
             }
-            v.on_click(.Toggle(n.id.clone()))
         }
         return
     }

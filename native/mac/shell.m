@@ -277,6 +277,23 @@ void branchline_shell_prepare(void) {
     class_addMethod(c, @selector(application:openURLs:), (IMP)on_open, "v@:@@");
 }
 
+/* Blood's window host passes on left presses only. This hands it right presses on its own drawing;
+ * those on Jira's page stay with the page. */
+static void pass_right_clicks(void) {
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown | NSEventMaskRightMouseUp handler:^NSEvent *(NSEvent *e) {
+        NSWindow *w = g_host ? (__bridge NSWindow *)blood_mac_nswindow(g_host) : nil;
+        if (!w || e.window != w || w.attachedSheet) return e;
+        NSView *root = w.contentView, *hit = [root hitTest:[root.superview convertPoint:e.locationInWindow fromView:nil]];
+        if (![NSStringFromClass(hit.class) isEqualToString:@"UiMetalView"]) return e;
+        NSPoint at = [root convertPoint:e.locationInWindow fromView:nil];
+        double y = root.isFlipped ? at.y : root.bounds.size.height - at.y;
+        NSEventModifierFlags f = e.modifierFlags;
+        uint64_t mods = (f & NSEventModifierFlagCommand ? 1u : 0) | (f & NSEventModifierFlagShift ? 2u : 0) | (f & NSEventModifierFlagOption ? 4u : 0) | (f & NSEventModifierFlagControl ? 8u : 0) | (1u << 16);
+        blood_ui_post_event(g_host, e.type == NSEventTypeRightMouseDown ? 4 : 5, mods, lround(at.x * 16), lround(y * 16));
+        return nil;
+    }];
+}
+
 uint32_t branchline_shell_attach(uint64_t host) {
     static uint64_t attached;
     if (!host) return 0;
@@ -285,6 +302,7 @@ uint32_t branchline_shell_attach(uint64_t host) {
     if (!w || !NSApp) return 0;
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     if (!attached) {
+        pass_right_clicks();
         [NSApp addObserver:shell() forKeyPath:@"effectiveAppearance" options:0 context:NULL];
         [nc addObserver:shell() selector:@selector(returned:) name:NSApplicationDidBecomeActiveNotification object:NSApp];
     }

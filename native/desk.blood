@@ -238,9 +238,11 @@ pub fn State.open_project(mut s: State, id: str, review: str) {
         s.head = ""
         let git = branchline.gittab.State.new(std.num.max(s.h - TABS_H - BAR_H, 0.0))
         git.look = s.look
+        git.wide = s.git.wide
+        git.top = TABS_H
         s.git = move git
-        s.git.asks.push(.Status)
-        s.git.loading = true
+        let (name, path) = match branchline.store.project(s.view.data, id) { .Some(p) => (p.name.clone(), p.repo_path.clone()), .None => ("", "") }
+        s.git.open(id, name, path)
     }
     s.turn(if review.len() > 0 { review } else { branchline.store.current_id(id) })
 }
@@ -272,8 +274,7 @@ priv fn State.travel(mut s: State, forward: bool) {
 }
 
 priv fn State.enter_git(mut s: State) {
-    s.git.loading = s.git.snap is .None
-    s.git.asks.push(.Status)
+    s.git.refresh()
 }
 
 priv fn State.go(mut s: State, page: Page) {
@@ -532,7 +533,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.view.resize(w, body)
             s.git.resize(body)
         }
-        .Tick => s.ask(true)
+        .Tick => { s.ask(true); s.git.tick(std.perf.now_ns(), true) }
         .Refresh => if s.page == .Git { s.enter_git() } else if s.view.remote { s.view.finish(); s.cloud.refresh(s.view) } else { s.view.finish(); s.ask(false) }
         .Go(page) => s.go(page)
         .Back => s.travel(false)
@@ -965,7 +966,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 v.scope("view", { move m: branchline.app.Msg => .View(move m) }, { mut v => branchline.app.draw(s.view, mut v) })
             }
         }
-        if s.page == .Git { v.scope("git", { move m: branchline.gittab.Msg => .Git(move m) }, { mut v => branchline.gittab.overlay(s.git, mut v) }) }
+        if s.page != .Settings { v.scope("git", { move m: branchline.gittab.Msg => .Git(move m) }, { mut v => branchline.gittab.overlay(s.git, mut v) }) }
         if s.page == .Review { v.scope("view", { move m: branchline.app.Msg => .View(move m) }, { mut v => branchline.app.overlay(s.view, mut v) }) }
         if s.page != .Settings { v.scope("cloud", { move m: branchline.cloud.Msg => .Cloud(move m) }, { mut v => branchline.cloud.overlay(s.cloud, mut v) }) }
         if s.page == .Review { v.scope("ticket", { move m: branchline.ticket.Msg => .Ticket(move m) }, { mut v => branchline.ticket.overlay(s.ticket, mut v) }) }
