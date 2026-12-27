@@ -963,6 +963,11 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     return
                 }
                 if current && feature.len() == 0 && s.known { message(mut v, s, "No branch is checked out", "Check one out to use Current, or review another branch.") { mut v => branchline.kit.button(mut v, k, "new", "Review another branch", .Plain, true, .NewReview) }; return }
+                if s.view.remote && s.view.files.len() == 0 && (s.cloud.doing == "load" || !s.cloud.loaded) {
+                    let failed = s.cloud.failed.len() > 0
+                    message(mut v, s, if failed { "This review couldn't be loaded" } else { "Loading from Bitbucket" }, if failed { s.cloud.failed } else { "Each repository's files appear as soon as they arrive." }) { mut v => if failed { branchline.kit.button(mut v, k, "again", "Try again", .Primary, true, .Refresh) } }
+                    return
+                }
                 if s.loading && s.view.files.len() == 0 { message(mut v, s, if s.slow { "Reading changes" } else { "" }, "") { _v => () }; return }
                 v.scope("view", { move m: branchline.app.Msg => .View(move m) }, { mut v => branchline.app.draw(s.view, mut v) })
             }
