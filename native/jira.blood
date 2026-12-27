@@ -1,0 +1,183 @@
+/// Jira Cloud: a ticket's text, and ticket suggestions. From `getIssue` and `getIssueSuggestions` in
+/// `electron/integrations/connection-manager.ts` and `JiraDescription` in `JiraIssuePanel.tsx`.
+namespace branchline.jira
+
+/// A description longer than this many parts, or nested deeper than this, is cut off.
+priv const MAX_PARTS: u64 = 2500
+priv const MAX_DEPTH: u64 = 24
+
+priv fn refuse(message: str) -> branchline.remote.Failure { branchline.remote.Failure.new(message) }
+
+/// The account's details, if it is for Jira. A missing token is found out by the request itself.
+priv fn site(account: str) -> branchline.remote.Connection needs { branchline.accounts.Accounts } fails { branchline.remote.Failure } {
+    for c in branchline.accounts.Accounts.list() {
+        if c.id != account { continue }
+        if c.kind != .Jira { fail refuse("Choose a Jira connection.") }
+        return c.clone()
+    }
+    fail refuse("Reconnect this account. Its API token is not available in this session.")
+}
+
+priv fn get(c: branchline.remote.Connection, path: str) -> std.json.Value needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics } fails { branchline.remote.Failure } {
+    branchline.accounts.Accounts.call(c.id, branchline.net.Call { path: "/ex/jira/${c.cloud_id.clone() ?? ""}/rest/api/3/$path" })?.json()?
+}
+
+pub layer branchline.remote.Jira.Live: branchline.remote.Jira needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics } {
+    fn issue(account: str, key: str) -> branchline.remote.Issue fails { branchline.remote.Failure } {
+        if !branchline.tickets.is_key(key) { fail refuse("Enter a Jira ticket key such as APP-123.") }
+        let c = site(account)?
+        let v = get(c, "issue/${std.text.ascii_upper_str(key)}?fields=summary,description")?
+        let found = branchline.net.word(v, "key")
+        let title = branchline.net.text(v, "fields.summary")
+        // Jira may answer with another key when the ticket has moved.
+        if !branchline.tickets.is_key(found) || found != std.text.ascii_upper_str(found) || title is .None { fail refuse("Jira returned an incomplete ticket.") }
+        branchline.remote.Issue {
+            key: found, title: title ?? "", url: "${c.site_url.clone() ?? ""}/browse/$found"
+            description: if branchline.net.dig(v, "fields.description") is .Some(d) { blocks(d) } else { [] }
+        }
+    }
+
+    fn suggest(account: str, query: str) -> branchline.remote.Suggestions fails { branchline.remote.Failure } {
+        let length: u64 = 0
+        for c in query.chars() {
+            length += 1
+            if c < 0x20 || (c >= 0x7F && c <= 0x9F) || length > 200 { fail refuse("Search using up to 200 characters without control characters.") }
+        }
+        let text = query.trim()
+        let path = "issue/picker?query="
+        std.url.encode_component(mut path, text)
+        path.push("&showSubTasks=true&showSubTaskParent=true")
+        if text.len() > 0 { path.push("&currentJQL=project%20is%20not%20EMPTY") }
+        branchline.tickets.suggestions(get(site(account)?, path)?, text.len() > 0)?
+    }
+}
+
+// ---- Descriptions ----
+
+/// Collects blocks. `left` runs out on a description too long to show.
+priv struct Page { out: Vec<branchline.remote.Block> = [], left: u64 = MAX_PARTS }
+
+/// How the text being read is shown. A list item's first text carries the bullet; the rest of the
+/// item is indented under it, and `inner` is how much further in a list inside it sits.
+@derive(Copy)
+priv struct Style { kind: branchline.remote.BlockKind = .Paragraph, depth: u64 = 0, number: u64 = 0, inner: u64 = 0 }
+
+/// Jira's rich text as plain blocks. Nothing in it is trusted: no markup is kept, nothing is
+/// fetched, and only `https` addresses are shown.
+pub fn blocks(v: std.json.Value) -> Vec<branchline.remote.Block> {
+    let p = Page {}
+    if v.as_str() is .Some(text) { put(mut p, Style {}, text) } else { walk(v, mut Style {}, mut p, 0) }
+    p.out
+}
+
+priv fn put(mut p: Page, s: Style, text: str) {
+    if text.trim().len() > 0 { p.out.push(branchline.remote.Block { kind: s.kind, text: text.clone(), depth: s.depth, number: s.number }) }
+}
+
+/// Puts `text` and leaves the style for what follows in the same item.
+priv fn put_first(mut p: Page, mut s: Style, text: str) {
+    if text.trim().len() == 0 { return }
+    put(mut p, s, text)
+    if s.kind == .Bullet || s.kind == .Numbered { s.kind = .Paragraph; s.number = 0 }
+}
+
+priv fn is_inline(kind: str) -> bool { kind == "text" || kind == "hardBreak" || kind == "mention" || kind == "status" || kind == "emoji" || kind == "inlineCard" }
+
+/// Reads one part and everything in it into `p`.
+priv fn walk(v: std.json.Value, mut s: Style, mut p: Page, depth: u64) {
+    if p.left == 0 || depth > MAX_DEPTH || !v.is_object() { return }
+    p.left -= 1
+    let kind = branchline.net.word(v, "type")
+    match kind {
+        "paragraph" => put_first(mut p, mut s, inline(v, mut p, depth))
+        "heading" => { let text = inline(v, mut p, depth); put(mut p, Style { kind: .Heading, depth: s.depth }, text) }
+        "codeBlock" => { let text = inline(v, mut p, depth); put(mut p, Style { kind: .Code, depth: s.depth }, text) }
+        "rule" => p.out.push(branchline.remote.Block { kind: .Rule, text: "", depth: s.depth })
+        "media" => put_first(mut p, mut s, "[Attachment — view in Jira]")
+        "blockquote" => children(v, mut Style { kind: .Quote, depth: s.depth }, mut p, depth)
+        "bulletList" | "taskList" | "decisionList" => list(v, false, s, mut p, depth)
+        "orderedList" => list(v, true, s, mut p, depth)
+        "tableRow" => {
+            let cells: Vec<str> = []
+            if v.get_view("content") is .Some(c) { for i in 0..c.len() { if c.at_view(i) is .Some(cell) { cells.push(cell_text(cell, mut p, depth + 1)) } } }
+            put(mut p, Style { depth: s.depth }, std.text.join(cells, " | "))
+        }
+        _ => children(v, mut s, mut p, depth)
+    }
+}
+
+/// Reads what `v` holds, joining loose text into one block.
+priv fn children(v: std.json.Value, mut s: Style, mut p: Page, depth: u64) {
+    let .Some(content) = v.get_view("content") else { return }
+    let loose = ""
+    for i in 0..content.len() {
+        let .Some(part) = content.at_view(i) else { continue }
+        if is_inline(branchline.net.word(part, "type")) { loose.push(inline_part(part, mut p, depth + 1)); continue }
+        put_first(mut p, mut s, loose)
+        loose = ""
+        if is_list(branchline.net.word(part, "type")) { walk(part, mut Style { depth: s.depth + s.inner }, mut p, depth + 1) } else { walk(part, mut s, mut p, depth + 1) }
+    }
+    put_first(mut p, mut s, loose)
+}
+
+priv fn is_list(kind: str) -> bool { kind == "bulletList" || kind == "orderedList" || kind == "taskList" || kind == "decisionList" }
+
+priv fn list(v: std.json.Value, numbered: bool, s: Style, mut p: Page, depth: u64) {
+    let .Some(content) = v.get_view("content") else { return }
+    let number = branchline.net.number(v, "attrs.order") ?? 1
+    for i in 0..content.len() {
+        let .Some(item) = content.at_view(i) else { continue }
+        // Task lists hold an inner list directly instead of inside an item.
+        if is_list(branchline.net.word(item, "type")) { walk(item, mut Style { depth: s.depth + 1 }, mut p, depth + 1); continue }
+        if p.left == 0 { return }
+        p.left -= 1
+        let style = if numbered { Style { kind: .Numbered, depth: s.depth, number, inner: 1 } } else { Style { kind: .Bullet, depth: s.depth, inner: 1 } }
+        children(item, mut style, mut p, depth + 1)
+        number += 1
+    }
+}
+
+/// The text of a table cell on one line.
+priv fn cell_text(v: std.json.Value, mut p: Page, depth: u64) -> str {
+    let inner = Page { left: p.left }
+    children(v, mut Style {}, mut inner, depth)
+    p.left = inner.left
+    std.text.join([b.text.replace("\n", " ") for b in inner.out], " ")
+}
+
+/// The text of `v`'s parts, run together.
+priv fn inline(v: std.json.Value, mut p: Page, depth: u64) -> str {
+    let out = ""
+    if v.get_view("content") is .Some(content) {
+        for i in 0..content.len() { if content.at_view(i) is .Some(part) { out.push(inline_part(part, mut p, depth + 1)) } }
+    }
+    out
+}
+
+priv fn inline_part(v: std.json.Value, mut p: Page, depth: u64) -> str {
+    if p.left == 0 || depth > MAX_DEPTH || !v.is_object() { return "" }
+    p.left -= 1
+    match branchline.net.word(v, "type") {
+        "text" => {
+            let text = branchline.net.word(v, "text")
+            let link = link_of(v)
+            // The address is shown unless the words already are the address.
+            if link.len() == 0 || link == text || link == "$text/" { text } else { "$text ($link)" }
+        }
+        "hardBreak" => "\n"
+        "mention" | "status" => branchline.net.word(v, "attrs.text")
+        "emoji" => branchline.net.text(v, "attrs.text") ?? branchline.net.word(v, "attrs.shortName")
+        "inlineCard" => branchline.net.safe_link(branchline.net.word(v, "attrs.url")) ?? ""
+        "media" => "[Attachment — view in Jira]"
+        _ => inline(v, mut p, depth)
+    }
+}
+
+/// Where a piece of text links to, or empty.
+priv fn link_of(v: std.json.Value) -> str {
+    let .Some(marks) = v.get_view("marks") else { return "" }
+    for i in 0..marks.len() {
+        if marks.at_view(i) is .Some(m) && branchline.net.word(m, "type") == "link" { return branchline.net.safe_link(branchline.net.word(m, "attrs.href")) ?? "" }
+    }
+    ""
+}

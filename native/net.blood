@@ -1,0 +1,432 @@
+/// Requests to Bitbucket and Jira. macOS carries them (`mac/net.m`): Blood's own TLS isn't used.
+/// [[Net]] sends one request; [[fetch]] adds what every provider call needs: the account's login,
+/// its rate limit, a log line, and words for the user. A request is sent once and never repeated.
+namespace branchline.net
+
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Post, Put, Delete }
+
+pub fn Method.text(m: Method) -> str { match m { .Get => "GET", .Post => "POST", .Put => "PUT", .Delete => "DELETE" } }
+
+/// The most a JSON answer may weigh.
+pub const JSON_LIMIT: u64 = 16_777_216
+pub const TIMEOUT_MS: u64 = 30_000
+
+@derive(Eq)
+pub struct Request {
+    pub method: Method = .Get
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+    /// The most bytes of answer to accept. The download stops as soon as it goes over.
+    pub limit: u64 = JSON_LIMIT
+    /// For the whole request, from the first byte sent to the last received.
+    pub timeout_ms: u64 = TIMEOUT_MS
+    /// What [[Net.stop]] ends this request by: the account's id.
+    pub group: str = ""
+}
+
+@derive(Eq)
+pub struct Response {
+    pub status: u64
+    /// Names are lowercase.
+    pub headers: Map<str, str> = Map.new()
+    /// Empty for a status of 300 or more, and when `too_large`.
+    pub body: Vec<u8> = []
+    pub too_large: bool = false
+}
+
+pub fn Response.header(r: Response, name: str) -> str { r.headers.get_cloned(name) ?? "" }
+
+/// Why there is no whole answer. `status` is there when the answer had started.
+@derive(Copy, Eq, Show)
+pub enum Broken {
+    /// The address isn't one this layer may call. Nothing was sent.
+    Refused
+    NoAnswer
+    TimedOut
+    Cancelled
+    CutOff { status: u64 }
+}
+
+/// Sends requests. Every call blocks, may run on any worker thread, and follows no redirect.
+pub shareable service Net {
+    /// Ends early when the calling task's scope is cancelled or [[Net.stop]] is called.
+    fn send(request: Request) -> Response fails { Broken }
+    /// Ends the running requests of one group, or all of them. Returns at once, from any thread.
+    fn stop(group: Option<str>)
+}
+
+// ---- macOS ----
+
+/// `mac/net.m`. A root provides it beside [[Net.Live]]: `provide { net.Native, net.Net.Live }`.
+pub shareable extern service Native {
+    priv fn start(method: [u8], url: [u8], headers: [u8], body: [u8], limit: u64, timeout_ms: u64, loopback: u8) -> u64 = "branchline_net_start"
+    priv fn signal(id: u64) -> i32 = "branchline_net_signal"
+    priv fn wait(id: u64, ms: u64) -> i32 = "branchline_net_wait"
+    priv fn cancel(id: u64) = "branchline_net_cancel"
+    priv fn finish(id: u64, mut out: [u64]) = "branchline_net_finish"
+    priv fn copy(token: u64, mut out: [u8]) -> u64 = "branchline_result_copy"
+    priv fn free(token: u64) = "branchline_result_free"
+}
+
+/// How often a waiting request looks at its deadline. An answer or a cancel ends the wait at once.
+priv const SLICE_MS: u64 = 200
+
+priv fn end_queue(mut queue: std.sys.Poller) needs { std.sys.Poll } { let _ = try std.sys.Poll.close(mut queue) }
+
+/// Waits for a request to end. Waiting in C would keep a place other work could run in, so this
+/// waits for the request's pipe the way Blood's own sockets do.
+priv fn await_end(id: u64) needs { Native, std.sys.Poll } fails { std.sys.IoError } {
+    let queue = std.sys.Poll.open()?
+    defer end_queue(mut queue)
+    std.sys.Poll.register(mut queue, Native.signal(id), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    while Native.wait(id, 0) == 0 {
+        if std.tasks.scope_cancelled() { Native.cancel(id) }
+        let _ = std.sys.Poll.wait(mut queue, mut events, .Some(SLICE_MS * 1_000_000))?
+    }
+}
+
+priv fn held(token: u64, len: u64) -> Vec<u8> needs { Native } {
+    let out: Vec<u8> = Vec.filled(len, 0)
+    if len > 0 { let _ = Native.copy(token, mut out) }
+    Native.free(token)
+    out
+}
+
+/// A header line can't carry a line break, so it can't start another header.
+priv fn header_lines(headers: Vec<(str, str)>) -> Option<str> {
+    let out: str = ""
+    for h in headers {
+        if h.0.contains("\n") || h.1.contains("\n") || h.1.contains("\r") { return .None }
+        out.push("${h.0}: ${h.1}\n")
+    }
+    .Some(out)
+}
+
+priv fn carry(r: Request, loopback: bool, running: std.sync.Shared<std.sync.Mutex<Map<u64, str>>>) -> Response needs { Native, std.sys.Poll } fails { Broken } {
+    // A write that never left is certain not to have happened.
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let .Some(lines) = header_lines(r.headers) else { fail .Refused }
+    let id = Native.start(r.method.text(), r.url, lines, r.body, r.limit, r.timeout_ms, if loopback { 1 } else { 0 })
+    if id == 0 { fail .Refused }
+    std.sync.Shared.with_mutex(running, { mut m => m.insert(id, r.group.clone()) })
+    try { await_end(id)? } catch {
+        // Out of descriptors, or the scope was cancelled.
+        std.sys.IoError { .. } => while Native.wait(id, SLICE_MS) == 0 { if std.tasks.scope_cancelled() { Native.cancel(id) } }
+    }
+    std.sync.Shared.with_mutex(running, { mut m => let _ = m.remove(id) })
+    let end: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    Native.finish(id, mut end)
+    let head = std.text.from_utf8_lossy(held(end[2], end[3]))
+    let body = held(end[4], end[5])
+    if end[0] == 4 && end[1] == 0 { fail .TimedOut }
+    if end[0] == 5 { fail .Cancelled }
+    if end[1] == 0 { fail .NoAnswer }
+    if end[0] != 1 && end[0] != 2 { fail .CutOff { status: end[1] } }
+    let out = Response { status: end[1], body: move body, too_large: end[0] == 2 }
+    for line in head.split("\n") {
+        let cut = line.find(": ") ?? continue
+        out.headers.insert(line[0..cut].clone(), line[cut + 2..line.len()].clone())
+    }
+    out
+}
+
+priv fn halt(group: Option<str>, running: std.sync.Shared<std.sync.Mutex<Map<u64, str>>>) needs { Native } {
+    let ids: Vec<u64> = []
+    std.sync.Shared.with_mutex(running, { mut m => m.for_each { id, of => if group is .Some(g) { if g == of { ids.push(id) } } else { ids.push(id) } } })
+    for id in ids { Native.cancel(id) }
+}
+
+/// The real network: https only.
+pub layer Net.Live: Net needs { Native, std.sys.Poll } {
+    let running: std.sync.Shared<std.sync.Mutex<Map<u64, str>>> = std.sync.Shared.new_mutex(Map.new())
+    fn send(request: Request) -> Response fails { Broken } { carry(request, false, running)? }
+    fn stop(group: Option<str>) { halt(group, running) }
+}
+
+/// For tests only: [[Net.Live]] that may also call http://127.0.0.1.
+pub layer Net.Loopback: Net needs { Native, std.sys.Poll } {
+    let running: std.sync.Shared<std.sync.Mutex<Map<u64, str>>> = std.sync.Shared.new_mutex(Map.new())
+    fn send(request: Request) -> Response fails { Broken } { carry(request, true, running)? }
+    fn stop(group: Option<str>) { halt(group, running) }
+}
+
+// ---- A scripted network for tests ----
+
+/// What [[Net.Scripted]] answers to requests matching `when`, a method and address in which `*`
+/// stands for anything: `GET */pullrequests/3`.
+pub struct Route {
+    pub when: str
+    pub status: u64 = 200
+    pub body: str = "{}"
+    pub headers: Vec<(str, str)> = []
+    pub broken: Option<Broken> = .None
+    /// Answers one request, then steps aside for the next matching route.
+    pub once: bool = false
+    pub wait_ms: u64 = 0
+}
+
+pub fn Route.new(when: str, body: str) -> Route { Route { when: when.clone(), body: body.clone() } }
+pub fn Route.refuses(when: str, status: u64) -> Route { Route { when: when.clone(), status } }
+
+pub shareable service Script {
+    /// Every request so far, oldest first.
+    fn sent() -> Vec<Request>
+    /// Adds a route that wins over all earlier ones.
+    fn on(route: Route)
+    /// The most requests that were under way at once.
+    fn peak() -> u64
+}
+
+priv struct Play { routes: Vec<Route>, sent: Vec<Request>, active: u64 = 0, peak: u64 = 0 }
+
+priv fn new_play(move routes: Vec<Route>) -> std.sync.Shared<std.sync.Mutex<Play>> { std.sync.Shared.new_mutex(Play { routes: move routes, sent: [] }) }
+
+priv fn fits(pattern: str, text: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == text }
+    if !text.starts_with(parts[0]) { return false }
+    let at = parts[0].len()
+    for i in 1..parts.len() - 1 { at = (text.find_from(parts[i], at) ?? return false) + parts[i].len() }
+    let last: view str = parts[parts.len() - 1]
+    text.len() >= at + last.len() && text.ends_with(last)
+}
+
+/// Answers from `routes`, first match first. A request nothing matches gets no answer.
+pub layer Net.Scripted(move routes: Vec<Route>): Net, Script needs { std.sys.Clock } {
+    let play: std.sync.Shared<std.sync.Mutex<Play>> = new_play(move routes)
+
+    fn send(request: Request) -> Response fails { Broken } {
+        let line = "${request.method.text()} ${request.url}"
+        let found: Option<Route> = std.sync.Shared.with_mutex(play, { mut p =>
+            p.sent.push(request.clone())
+            p.active += 1
+            p.peak = std.num.max(p.peak, p.active)
+            let i = p.routes.find_index({ r => fits(r.when, line) })
+            match i {
+                .Some(at) => if p.routes[at].once { (try p.routes.remove(at)).ok() } else { p.routes.get_cloned(at) }
+                .None => .None
+            }
+        })
+        if found is .Some(r) && r.wait_ms > 0 { std.sys.Clock.sleep(std.time.millis(r.wait_ms.to_i64())) }
+        std.sync.Shared.with_mutex(play, { mut p => p.active -= 1 })
+        let .Some(r) = found else { fail .NoAnswer }
+        if r.broken is .Some(b) { fail b }
+        let out = Response { status: r.status }
+        for h in r.headers { out.headers.insert(std.text.ascii_lower_str(h.0), h.1.clone()) }
+        if r.status < 300 {
+            out.too_large = r.body.len() > request.limit
+            if !out.too_large { out.body = std.bytes.of_str(r.body) }
+        }
+        out
+    }
+    fn stop(group: Option<str>) { let _ = group }
+    fn sent() -> Vec<Request> { std.sync.Shared.with_mutex(play, { mut p => p.sent.clone() }) }
+    fn on(route: Route) { std.sync.Shared.with_mutex(play, { mut p => p.routes.insert(0, route.clone()) ?? () }) }
+    fn peak() -> u64 { std.sync.Shared.with_mutex(play, { mut p => p.peak }) }
+}
+
+// ---- Calling a provider ----
+
+/// Where one account's requests go, and its login. Has no `Show`, so it can't be printed.
+pub struct Site {
+    /// `https://api.bitbucket.org`, without a trailing slash.
+    pub origin: str
+    /// The `Authorization` header; empty sends none.
+    pub authorization: str = ""
+    pub group: str = ""
+}
+
+/// The `Authorization` header for an account's email and token.
+pub fn basic(email: str, token: str) -> str { "Basic ${std.enc.base64_str("$email:$token", .Standard)}" }
+
+/// How many requests one account runs at once, and until when its provider wants none.
+pub struct Gate { priv slots: std.sync.Semaphore, priv retry_at: std.sync.Atomic<u64> }
+
+pub fn Gate.new(slots: u64) -> Gate { Gate { slots: std.sync.Semaphore.new(slots), retry_at: std.sync.Atomic.new(0) } }
+
+pub struct Call {
+    pub method: Method = .Get
+    /// From the site's root, or a whole address on the same site, as in a list's next page.
+    pub path: str
+    /// JSON to send.
+    pub body: str = ""
+    /// What to ask for: JSON, or `*/*` for a file.
+    pub accept: str = "application/json"
+    pub limit: u64 = JSON_LIMIT
+}
+
+/// What the log says about one request.
+pub struct About {
+    priv provider: Option<branchline.remote.Provider>
+    priv id: str
+    priv method: Method
+    priv endpoint: branchline.diagnostics.Endpoint
+}
+
+/// A provider's answer: a success or a redirect. Anything else has already failed.
+pub struct Answer {
+    pub response: Response
+    priv about: About
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// Whether a request that got `status` was clearly turned down. A read has nothing to undo; a write
+/// may have gone through behind a server error, a timeout or a redirect.
+priv fn is_refusal(method: Method, status: u64) -> bool {
+    method == .Get && status >= 300 || status >= 400 && status < 500 && status != 408
+}
+
+/// Logs how a request ended and words it for the user. A success that can't be read says nothing
+/// about a write, so its failure carries no status.
+priv fn failure(a: About, outcome: branchline.diagnostics.Outcome, status: u64, provider_id: str, ms: Option<u64>, detail: str) -> branchline.remote.Failure needs { branchline.diagnostics.Diagnostics } {
+    branchline.diagnostics.Diagnostics.record(.Http { provider: a.provider, id: a.id.clone(), method: a.method.text(), endpoint: a.endpoint.clone(), outcome, status, ms, provider_id: provider_id.clone() })
+    let who = match a.provider { .Some(p) => if p == .Jira { "Jira" } else { "Bitbucket" }, .None => "The provider" }
+    let how = if status > 0 { "returned HTTP $status" } else { "failed" }
+    branchline.remote.Failure {
+        message: "$who ${a.method.text()} ${a.endpoint.text()} $how. $detail Diagnostic request: ${a.id}."
+        status: if is_refusal(a.method, status) { .Some(status) } else { .None }
+        diagnostic: a.id.clone()
+    }
+}
+
+priv fn advice(status: u64) -> str {
+    if status == 401 { "Reconnect with a valid API token." }
+    else if status == 403 { "The connected account or token does not have permission for this action. Check the token scopes in Settings and the account permissions in the provider." }
+    else if status == 404 { "The requested item was not found or is not accessible to this account. Check the project repository mapping or Jira connection." }
+    else if status == 409 { "The provider rejected this action because the remote state changed or merge requirements are not met." }
+    else if status >= 500 { "The provider could not complete the request. Try again later." }
+    else { "The provider rejected the request. Open Settings → Diagnostics for the request details." }
+}
+
+/// Milliseconds since 1970 for a date such as `Wed, 21 Oct 2026 07:28:00 GMT`.
+priv fn http_date(s: str) -> Option<u64> {
+    let p = s.trim().split(" ")
+    if p.len() != 6 || p[1].len() != 2 || p[5] != "GMT" { return .None }
+    let months = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let at = months.find(p[2]) ?? return .None
+    let month = "${101 + at / 3}"
+    let t = std.time.parse_rfc3339("${p[3]}-${month[1..3]}-${p[1]}T${p[4]}Z") ?? return .None
+    if t.ns < 0 { .None } else { .Some((t.ns / 1_000_000).to_u64()) }
+}
+
+/// When a provider that answered 429 may be asked again: between a second and an hour from now.
+priv fn retry_time(header: str, now: u64) -> u64 {
+    let seconds: Option<u64> = try std.num.parse_u64(header)
+    let ms: u64 = if seconds is .Some(s) { std.num.min(s, 3600) * 1000 }
+        else if http_date(header) is .Some(at) { if at > now { at - now } else { 0 } }
+        else { 60_000 }
+    now + std.num.clamp(ms, 1000, 3_600_000)
+}
+
+/// `14:05:09` here, for a time in milliseconds since 1970.
+priv fn clock_text(ms: u64) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }
+    let local = std.time.Timestamp { ns: t.ns + (std.sys.Clock.zone_offset(t) ?? 0) * 1_000_000_000 }
+    std.time.format_rfc3339(local)[11..19].clone()
+}
+
+/// Sends one request to a provider and answers a success or a redirect. Waits its turn while the
+/// account has too much under way. Never sends to another site, and never sends anything twice.
+pub fn fetch(site: Site, gate: Gate, call: Call) -> Answer needs { Net, branchline.diagnostics.Diagnostics, std.sys.Clock, std.sys.Random } fails { branchline.remote.Failure } {
+    let url = try { std.url.resolve("${site.origin}/", call.path)? } catch { std.Malformed { .. } => fail branchline.remote.Failure.new("The provider returned an unsafe request URL.") }
+    if url.origin() != site.origin || url.scheme != "https" || url.userinfo.len() > 0 || url.fragment.is_some() {
+        fail branchline.remote.Failure.new("The provider returned an unsafe request URL.")
+    }
+    let about = About {
+        provider: branchline.diagnostics.provider_at(site.origin), id: branchline.store.new_id() ?? "unknown", method: call.method
+        endpoint: branchline.diagnostics.endpoint(site.origin, url.path)
+    }
+    let headers: Vec<(str, str)> = [("Accept", call.accept.clone())]
+    if call.body.len() > 0 { headers.push(("Content-Type", "application/json")) }
+    if site.authorization.len() > 0 { headers.push(("Authorization", site.authorization.clone())) }
+    let request = Request { method: call.method, url: url.href(), headers, body: call.body.clone(), limit: call.limit, group: site.group.clone() }
+
+    gate.slots.acquire(1)
+    defer gate.slots.release(1)
+    let started = now_ms()
+    let until = gate.retry_at.load(.Acquire)
+    if started < until {
+        let e = failure(about, .RateLimited, 429, "", .None, "The provider is rate limited. Try again after ${clock_text(until)}.")
+        e.retry_at = .Some(until)
+        fail e
+    }
+    let result = try Net.send(request)
+    let ms: Option<u64> = .Some(std.u64.saturating_sub(now_ms(), started))
+    let response = match move result {
+        .Ok(r) => move r
+        .Err(b) => match b {
+            .Refused => fail branchline.remote.Failure.new("The provider returned an unsafe request URL.")
+            .TimedOut => fail failure(about, .Timeout, 0, "", ms, "The request timed out. Check your connection and retry.")
+            .Cancelled => fail failure(about, .Cancelled, 0, "", ms, "The request was cancelled.")
+            .NoAnswer => fail failure(about, .NetworkError, 0, "", ms, "The network request could not be completed. Check your connection, proxy or firewall settings.")
+            .CutOff { status } => fail failure(about, .BodyError, status, "", ms, "The response download was interrupted. Check your connection and retry.")
+        }
+    }
+    let provider_id: str = ""
+    for name in ["x-b3-traceid", "atl-traceid", "x-request-id"] { if response.headers.contains(name) { provider_id = response.header(name) } }
+    let status = response.status
+    if status == 429 {
+        let at = retry_time(response.header("retry-after"), now_ms())
+        gate.retry_at.store(at, .Release)
+        let e = failure(about, .RateLimited, 429, provider_id, ms, "The provider request limit was reached. Wait before refreshing again.")
+        e.retry_at = .Some(at)
+        fail e
+    }
+    if status < 200 || status >= 400 { fail failure(about, .Response, status, provider_id, ms, advice(status)) }
+    branchline.diagnostics.Diagnostics.record(.Http { provider: about.provider, id: about.id.clone(), method: about.method.text(), endpoint: about.endpoint.clone(), outcome: .Response, status, ms, provider_id })
+    Answer { response: move response, about: move about }
+}
+
+/// The answer as JSON; `Null` when a success has no content.
+pub fn Answer.json(a: Answer) -> std.json.Value needs { branchline.diagnostics.Diagnostics } fails { branchline.remote.Failure } {
+    let r = a.response
+    if r.status >= 300 { fail failure(a.about, .Redirect, r.status, "", .None, "The provider redirected an authenticated request. Reconnect using the supported Cloud endpoint.") }
+    if r.status == 204 { return .Null }
+    if r.too_large { fail failure(a.about, .ResponseTooLarge, r.status, "", .None, "The provider response is too large to read safely.") }
+    try { std.json.Value.parse_bytes(r.body)? } catch {
+        std.json.Bad { .. } => fail failure(a.about, .InvalidJson, r.status, "", .None, "The provider returned an invalid JSON response. Check whether a proxy or sign-in page is intercepting the connection.")
+    }
+}
+
+// ---- Reading answers ----
+
+/// What `v` holds at `path`, names joined by dots, such as `source.commit.hash`.
+pub fn dig(v: std.json.Value, path: str) -> Option<view std.json.Value> from { v } {
+    let at: u64 = 0
+    let here: view std.json.Value = v
+    while at <= path.len() {
+        let end = path.find_from(".", at) ?? path.len()
+        let key: view str = path[at..end]
+        let .Some(next) = here.get_view(key) else { return .None }
+        here = next
+        at = end + 1
+    }
+    .Some(here)
+}
+
+/// The text at `path`, or `.None` when there is none or it is something else.
+pub fn text(v: std.json.Value, path: str) -> Option<str> { if dig(v, path) is .Some(x) { x.as_str() } else { .None } }
+
+/// The text at `path`, or empty.
+pub fn word(v: std.json.Value, path: str) -> str { text(v, path) ?? "" }
+
+/// The whole number at `path`, as far as JavaScript keeps one exact.
+pub fn number(v: std.json.Value, path: str) -> Option<u64> {
+    let .Some(x) = dig(v, path) else { return .None }
+    let .Some(n) = x.as_u64() else { return .None }
+    if n <= 9_007_199_254_740_991 { .Some(n) } else { .None }
+}
+
+/// Whether `path` holds `true`.
+pub fn flag(v: std.json.Value, path: str) -> bool { if dig(v, path) is .Some(x) { x.as_bool() == .Some(true) } else { false } }
+
+/// An `https` address with no login in it, spelled out in full, or `.None`.
+pub fn safe_link(address: str) -> Option<str> {
+    if address.len() > 8192 { return .None }
+    let url = try { std.url.parse(address)? } catch { std.Malformed { .. } => return .None }
+    if url.scheme == "https" && url.userinfo.len() == 0 && url.host.len() > 0 { .Some(url.href()) } else { .None }
+}

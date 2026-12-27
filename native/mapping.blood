@@ -1,0 +1,230 @@
+/// Which Bitbucket repository each folder of a checkout belongs to: checking mappings, reading Git
+/// remote addresses, and finding the repositories of a checkout and its submodules.
+/// The rules are those of `electron/integrations/repository-mapping.ts`.
+namespace branchline.mapping
+
+priv const MAX_MAPPINGS: u64 = 200
+priv const MAX_NESTING: u64 = 24
+priv const MAX_CONFIG: u64 = 4_194_304
+priv const GITLINK: u32 = 0xE000
+
+priv fn refuse(message: str) -> branchline.remote.Failure { branchline.remote.Failure.new(message) }
+
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+/// Letters, digits, and `-` or `_` after the first character. `dots` also allows `.` there.
+priv fn is_name(s: str, max: u64, dots: bool) -> bool {
+    if s.len() == 0 || s.len() > max || !std.text.is_ascii_alnum(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && !(dots && c == '.') { return false }
+    }
+    true
+}
+
+/// A repository's id: 36 hexadecimal digits and dashes, with or without braces.
+priv fn is_uuid(s: str) -> bool {
+    let from: u64 = if s.starts_with("{") { 1 } else { 0 }
+    let to: u64 = if s.ends_with("}") { s.len() - 1 } else { s.len() }
+    if to < from || to - from != 36 { return false }
+    for i in from..to { if !is_hex(s.byte(i)) && s.byte(i) != '-' { return false } }
+    true
+}
+
+/// The folder of a submodule at `path` inside the repository at `parent`.
+pub fn child_folder(parent: str, path: str) -> str { if parent == "." { path.clone() } else { "$parent/$path" } }
+
+/// Whether two mappings name the same Bitbucket repository.
+pub fn same_repository(a: branchline.remote.Mapping, b: branchline.remote.Mapping) -> bool {
+    std.text.eq_ignore_ascii_case(a.workspace, b.workspace) && std.text.eq_ignore_ascii_case(a.repo_slug, b.repo_slug)
+}
+
+/// Fails unless `m` is safe to build a request from.
+pub fn check(m: branchline.remote.Mapping) fails { branchline.remote.Failure } {
+    if !branchline.remote.valid_path(m.relative_path, true) || !is_name(m.workspace, 100, false) || !is_name(m.repo_slug, 200, true) {
+        fail refuse("Each repository needs a safe relative path, workspace, and repository slug.")
+    }
+    if m.uuid is .Some(id) && !is_uuid(id) { fail refuse("The repository UUID is invalid.") }
+    if m.parent_relative_path.is_none() && m.submodule_path.is_none() { return }
+    let parent = m.parent_relative_path.clone() ?? ""
+    let path = m.submodule_path.clone() ?? ""
+    if !branchline.remote.valid_path(parent, true) || !branchline.remote.valid_path(path, false) || child_folder(parent, path) != m.relative_path {
+        fail refuse("The submodule parent mapping does not match its relative path.")
+    }
+}
+
+/// Fails unless every mapping is safe and no folder or repository appears twice.
+pub fn validate(mappings: Vec<branchline.remote.Mapping>) fails { branchline.remote.Failure } {
+    if mappings.len() > MAX_MAPPINGS { fail refuse("Choose at most 200 repository mappings.") }
+    let folders: Set<str> = Set.new()
+    let repositories: Set<str> = Set.new()
+    for m in mappings {
+        check(m)?
+        if !folders.insert(m.relative_path.clone()) || !repositories.insert(std.text.ascii_lower_str("${m.workspace}/${m.repo_slug}")) {
+            fail refuse("Each repository and local repository path can only be mapped once.")
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct Home { pub workspace: str, pub repo_slug: str }
+
+/// The Bitbucket Cloud repository a Git remote address names, over HTTPS or SSH. `.None` for any
+/// other host. Credentials inside the address are ignored.
+pub fn parse_remote(address: str) -> Option<Home> {
+    for i in 0..address.len() { if address.byte(i) <= ' ' || address.byte(i) == 127 { return .None } }
+    let path: str = ""
+    let lower = std.text.ascii_lower_str(address)
+    // `git@bitbucket.org:workspace/repository.git`
+    let at = lower.find("bitbucket.org:") ?? address.len()
+    let user: view str = address[0..at]
+    if at < address.len() && (at == 0 || (at > 1 && user.ends_with("@") && !user[0..at - 1].contains("@") && !user.contains("/") && !user.contains(":"))) {
+        path = address[at + 14..address.len()].clone()
+        if path.contains("?") || path.contains("#") { return .None }
+    } else {
+        let url = try { std.url.parse(address)? } catch { std.Malformed { .. } => return .None }
+        if url.scheme != "https" && url.scheme != "ssh" { return .None }
+        if std.text.ascii_lower_str(url.host) != "bitbucket.org" || url.query.is_some() || url.fragment.is_some() { return .None }
+        if url.port is .Some(p) && !(url.scheme == "ssh" && p == 22) { return .None }
+        path = url.path[1..url.path.len()].clone()
+    }
+    if path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if std.text.ascii_lower_str(path).ends_with(".git") { path = path[0..path.len() - 4].clone() }
+    let parts = path.split("/")
+    if parts.len() != 2 || !is_name(parts[0], 100, false) || !is_name(parts[1], 200, true) { return .None }
+    .Some(Home { workspace: parts[0].clone(), repo_slug: parts[1].clone() })
+}
+
+// ---- Reading a checkout ----
+
+@derive(Eq, Show)
+priv struct Remote { name: str, url: str }
+
+/// A setting's value without quotes, escapes and comments, as Git reads it.
+priv fn setting(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    // Spaces count only when something follows them.
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c == '"' { quoted = !quoted; kept = out.len(); continue }
+        if !quoted && (c == '#' || c == ';') { break }
+        if c == '\\' && i < text.len() {
+            let e = text.byte(i)
+            i += 1
+            out.push_byte(if e == 'n' { '\n' } else if e == 't' { '\t' } else { e })
+        } else { out.push_byte(c) }
+        if quoted || (c != ' ' && c != '\t') { kept = out.len() }
+    }
+    out.truncate(kept)
+    out.to_str() ?? ""
+}
+
+/// The name in a `[remote "name"]` line and where the header ends. `.None` for other sections.
+priv fn remote_section(line: str) -> Option<(str, u64)> {
+    let open = line.find("\"") ?? return .None
+    if !std.text.eq_ignore_ascii_case(line[1..open].trim(), "remote") { return .None }
+    let name = std.bytes.Bytes.new()
+    let i = open + 1
+    while i < line.len() && line.byte(i) != '"' {
+        if line.byte(i) == '\\' && i + 1 < line.len() { i += 1 }
+        name.push_byte(line.byte(i))
+        i += 1
+    }
+    let end = line.find_from("]", i) ?? return .None
+    .Some((name.to_str() ?? "", end + 1))
+}
+
+/// Every `url` of every `[remote "name"]` section, in order.
+priv fn remotes(config: str) -> Vec<Remote> {
+    let out: Vec<Remote> = []
+    let name: Option<str> = .None
+    // A backslash at the end of a line joins the next one.
+    let text = config.replace("\r\n", "\n").replace("\\\n", "")
+    for raw in text.split("\n") {
+        let line: str = raw.trim().clone()
+        let from: u64 = 0
+        if line.starts_with("[") {
+            name = .None
+            if remote_section(line) is .Some(s) {
+                name = .Some(s.0.clone())
+                from = s.1
+            }
+        }
+        let eq = line.find_from("=", from) ?? continue
+        if name is .Some(n) && std.text.eq_ignore_ascii_case(line[from..eq].trim(), "url") {
+            out.push(Remote { name: n.clone(), url: setting(line[eq + 1..line.len()].trim()) })
+        }
+    }
+    out
+}
+
+/// The repository `origin` names, or the only remote on Bitbucket when `origin` isn't there.
+priv fn home_of(config: str) -> Option<Home> {
+    let found: Vec<Home> = []
+    for r in remotes(config) {
+        if parse_remote(r.url) is .Some(h) {
+            if r.name == "origin" { return .Some(h.clone()) }
+            found.push(h.clone())
+        }
+    }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+priv fn submodules(repo: git.Repo) -> Vec<str> needs { std.sys.Fs } fails { branchline.remote.Failure } {
+    let index = try { git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())? } catch {
+        // A new repository has no index yet.
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return []
+        git.index.Error.UnsupportedExtension { .. } => fail refuse("This repository uses a split or sparse Git index, which Branchline cannot read yet.")
+        _ => fail refuse("The Git index could not be read.")
+    }
+    let out: Vec<str> = []
+    if !index.has_gitlinks() { return out }
+    for i in 0..index.len() {
+        if index.entry(i) is .Some(e) && e.mode == GITLINK && e.stage0() {
+            let path = std.text.from_utf8_lossy(e.path(index))
+            if branchline.remote.valid_path(path, false) { out.push(path) }
+        }
+    }
+    out
+}
+
+priv struct Place { path: str, folder: str, depth: u64, parent: str, name: str }
+
+/// Finds the Bitbucket repository of the checkout at `path` and of each initialised submodule.
+/// It only reads files: it never fetches, runs `git` or changes anything.
+pub fn discover(path: str) -> Vec<branchline.remote.Mapping> needs { std.sys.Fs } fails { branchline.remote.Failure } {
+    let root = try { std.path.resolve(git.discover(path)?.root)? } catch { _ => fail refuse("Choose a valid repository path.") }
+    let out: Vec<branchline.remote.Mapping> = []
+    let seen: Set<str> = Set.new()
+    // A stack, so each repository is followed by its own submodules.
+    let pending: Vec<Place> = [Place { path: root.clone(), folder: ".", depth: 0, parent: "", name: "" }]
+    while (try pending.pop()).ok() is .Some(at) {
+        if at.depth > MAX_NESTING { fail refuse("The repository has too many nested submodules.") }
+        let real = try { std.path.resolve(at.path)? } catch { _ => continue }
+        if real != root && !real.starts_with("$root/") { fail refuse("A submodule resolves outside this project.") }
+        if !seen.insert(real.clone()) { continue }
+        let repo = try { git.discover(real)? } catch { _ => continue }
+        // An uninitialised submodule finds its parent instead.
+        if (std.path.resolve(repo.root) ?? "") != real { continue }
+        let config = try { std.sys.Fs.read_regular_bounded("${repo.common_dir}/config", MAX_CONFIG)? } catch { _ => std.bytes.Bytes.new() }
+        if home_of(std.text.from_utf8_lossy(config)) is .Some(h) {
+            let m = branchline.remote.Mapping { relative_path: at.folder.clone(), workspace: h.workspace.clone(), repo_slug: h.repo_slug.clone() }
+            if at.depth > 0 {
+                m.parent_relative_path = .Some(at.parent.clone())
+                m.submodule_path = .Some(at.name.clone())
+            }
+            out.push(move m)
+        }
+        let children = submodules(repo)?
+        children.reverse()
+        for c in children {
+            pending.push(Place { path: "$real/$c", folder: child_folder(at.folder, c), depth: at.depth + 1, parent: at.folder.clone(), name: c.clone() })
+        }
+    }
+    validate(out)?
+    out
+}

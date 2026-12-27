@@ -1,0 +1,219 @@
+/// What makes Branchline a Mac app: one copy per data folder, the menu bar, opened folders, the
+/// system's appearance and the window's place. `mac/shell.m` does the Mac's side of it.
+namespace branchline.shell
+
+/// Window thread only, apart from [[claim]] and [[release]], which run before and after it.
+pub extern service Native {
+    priv fn next(mut token: u64, mut len: u64) -> u32 = "branchline_shell_next"
+    priv fn claim(dir: [u8], path: [u8]) -> i32 = "branchline_shell_claim"
+    priv fn release() = "branchline_shell_release"
+    priv fn prepare() = "branchline_shell_prepare"
+    priv fn attach(host: u64) -> u32 = "branchline_shell_attach"
+    priv fn menu(bits: u32) = "branchline_shell_menu"
+    priv fn look(host: u64) -> u32 = "branchline_shell_look"
+    priv fn frame(host: u64, mut out: [f64]) -> u32 = "branchline_shell_frame"
+    priv fn forward(host: u64) = "branchline_shell_forward"
+}
+
+/// Text the Mac side holds until it is copied out. Any thread.
+pub shareable extern service Held {
+    priv fn copy(token: u64, mut out: [u8]) -> u64 = "branchline_result_copy"
+    priv fn free(token: u64) = "branchline_result_free"
+}
+
+/// Copies out a held text of `len` bytes and lets it go. Token 0 is no text.
+pub fn text(token: u64, len: u64) -> str needs { Held } {
+    if token == 0 { return "" }
+    let b = std.bytes.Bytes.zeroed(len)
+    let got = if len > 0 { Held.copy(token, mut b.slice_mut(0, len)) } else { 0 }
+    Held.free(token)
+    if got == len { b.to_str() ?? "" } else { "" }
+}
+
+// ---- What happened ----
+
+@derive(Eq, Show)
+pub enum Command {
+    /// A folder opened from the Finder, the Dock or a second launch. It may be inside a repository.
+    Open { path: str }
+    Settings
+    Updates
+    AddProject
+    NewReview
+    Reload
+    Back
+    Forward
+    Review
+    Git
+    Help
+    /// The Dock icon, or a second launch: show the window again if it was closed.
+    Reopen
+    /// The app came to the front.
+    Returned
+    /// [[look]] may answer differently.
+    Window
+    /// [[place]] may answer differently.
+    Moved
+    Appearance
+    /// Quit, as opposed to closing the window, which Blood reports the same way.
+    Quit
+    /// A link in the Jira page that belongs in the browser.
+    Link { url: str }
+    /// The Jira page changed: read it again.
+    Page
+    /// A connection's website sign-in was forgotten, or kept because of unsaved edits.
+    Cleared { store: str }
+    Kept { store: str }
+}
+
+/// Takes the oldest thing that happened. The window wakes for each, so ask on every turn until
+/// there is nothing.
+pub fn next() -> Option<Command> needs { Native, Held } {
+    let token: u64 = 0
+    let len: u64 = 0
+    let kind = Native.next(mut token, mut len)
+    let said = text(token, len)
+    match kind {
+        1 => .Some(.Open { path: said })
+        2 => .Some(.Settings)
+        3 => .Some(.Updates)
+        4 => .Some(.AddProject)
+        5 => .Some(.NewReview)
+        6 => .Some(.Reload)
+        7 => .Some(.Back)
+        8 => .Some(.Forward)
+        9 => .Some(.Review)
+        10 => .Some(.Git)
+        11 => .Some(.Help)
+        12 => .Some(.Reopen)
+        13 => .Some(.Returned)
+        14 => .Some(.Window)
+        15 => .Some(.Moved)
+        16 => .Some(.Appearance)
+        17 => .Some(.Quit)
+        18 => .Some(.Link { url: said })
+        19 => .Some(.Page)
+        20 => .Some(.Cleared { store: said })
+        21 => .Some(.Kept { store: said })
+        _ => .None
+    }
+}
+
+// ---- One copy per data folder ----
+
+@derive(Copy, Eq, Show)
+pub enum Claim {
+    /// The folder is ours until [[release]] or the end of the process.
+    Ours
+    /// Another copy has it, has been told, and is coming forward. This one should stop quietly.
+    HandedOver
+    /// Another copy has it but didn't answer.
+    Busy
+    Failed
+}
+
+/// Call before reading the data folder. `path` is the repository this copy was asked to open, or
+/// empty. It may wait a few seconds for the other copy, so it comes before the window.
+pub fn claim(dir: str, path: str) -> Claim needs { Native } {
+    match Native.claim(dir, path) { 1 => .Ours, 0 => .HandedOver, -1 => .Busy, _ => .Failed }
+}
+
+pub fn release() needs { Native } { Native.release() }
+
+// ---- The window ----
+
+/// Call before the window opens, so a folder the app was opened with isn't missed.
+pub fn prepare() needs { Native } { Native.prepare() }
+
+/// Adds the menus and starts listening. Cheap to call on every turn; it acts once per window.
+pub fn attach(host: u64) needs { Native } { let _ = Native.attach(host) }
+
+pub fn forward(host: u64) needs { Native } { Native.forward(host) }
+
+/// Which menu items can be pressed. Everything the app does is off while `updating`.
+@derive(Copy, Eq, Show)
+pub struct Menu { pub back: bool = false, pub forward: bool = false, pub reload: bool = true, pub git: bool = false, pub updating: bool = false }
+
+pub fn set_menu(m: Menu) needs { Native } {
+    Native.menu(flag(m.back, 1) + flag(m.forward, 2) + flag(m.reload, 4) + flag(m.git, 8) + flag(m.updating, 16))
+}
+
+priv fn flag(on: bool, n: u32) -> u32 { if on { n } else { 0 } }
+
+@derive(Copy, Eq, Show)
+pub struct Look { pub visible: bool, pub focused: bool, pub dark: bool, pub full_screen: bool, pub closed: bool }
+
+/// How things stand now. Works with a `host` of 0, for the system's appearance alone.
+pub fn look(host: u64) -> Look needs { Native } {
+    let b = Native.look(host)
+    Look { visible: b % 2 == 1, focused: b / 2 % 2 == 1, dark: b / 4 % 2 == 1, full_screen: b / 8 % 2 == 1, closed: b / 16 % 2 == 1 }
+}
+
+pub fn dark(theme: branchline.store.Theme, l: Look) -> bool {
+    match theme { .System => l.dark, .Light => false, .Dark => true }
+}
+
+/// Where the window was: its bottom left corner on screen and the size of its content, in points.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Place { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+pub const MIN_W: f32 = 900.0
+pub const MIN_H: f32 = 520.0
+
+/// `.None` while full screen or in the Dock, so those are never remembered.
+pub fn place(host: u64) -> Option<Place> needs { Native } {
+    let out: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    if Native.frame(host, mut out) == 0 { return .None }
+    .Some(Place { x: out[0], y: out[1], w: out[2], h: out[3] })
+}
+
+priv fn sane(p: Place) -> bool {
+    within(p.x) && within(p.y) && p.w >= 100.0 && p.h >= 100.0 && p.w <= 16384.0 && p.h <= 16384.0
+}
+
+priv fn within(v: f64) -> bool { v > -100000.0 && v < 100000.0 }
+
+/// The remembered place, or `.None` when there is none worth using.
+pub fn remembered(dir: str) -> Option<Place> needs { std.sys.Fs } {
+    try {
+        let p = std.json.decode<Place>(std.sys.Fs.read_text(std.path.join(dir, "window.json"))?)?
+        if sane(p) { .Some(p) } else { .None }
+    } catch { _ => .None }
+}
+
+/// Runs on a worker. Losing it costs nothing, so a failure is only answered.
+pub fn remember(dir: str, p: Place) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(std.path.join(dir, "window.json"), std.json.encode(p))?; true } catch { _ => false }
+}
+
+/// The app's window, where it was last time. `attach` brings it back if its display has gone.
+/// Closing it leaves the app running, as Mac apps do. To show it again after `Reopen` while
+/// `look(host).closed`, pass `visible: false` for one turn and then `true`.
+pub fn window(p: Option<Place>, w: f32, h: f32, dark: bool, visible: bool) -> ui.app.WindowSpec {
+    let size = ui.app.Size.new(w, h)
+    let at: Option<ui.app.Point> = .None
+    if p is .Some(was) {
+        size = ui.app.Size.new(was.w.to_f32(), was.h.to_f32())
+        at = .Some(ui.app.Point.new(was.x.to_f32(), was.y.to_f32()))
+    }
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: size, initial_origin: at, min: .Some(ui.app.Size.new(MIN_W, MIN_H)), close: .Hide, visible }
+        theme: if dark { .Dark } else { .Light }
+    }
+}
+
+// ---- Outside the app ----
+
+/// Opens a web page in the user's browser. Only https, and never one with a login in it.
+pub fn open_link(url: str) -> bool needs { ui.desktop.Host, branchline.jira_page.Rule } {
+    if !branchline.jira_page.allowed(url) { return false }
+    try { ui.desktop.open_url(url)?; true } catch { _ => false }
+}
+
+/// Asks for a repository's folder. `.None` when cancelled. The window waits meanwhile.
+pub fn pick_folder() -> Option<str> needs { ui.desktop.Host } {
+    let got: Option<Vec<str>> = try {
+        ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Add Project"), prompt: .Some("Add"), can_choose_files: false, can_choose_directories: true })?
+    } catch { _ => .None }
+    if got is .Some(paths) && paths.len() > 0 { .Some(paths[0].clone()) } else { .None }
+}

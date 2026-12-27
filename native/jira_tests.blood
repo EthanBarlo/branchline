@@ -1,0 +1,100 @@
+/// Ports the request side of `tests/jira-picker.test.ts`, the issue cases of
+/// `tests/providers.test.ts`, and the rendering rules of `JiraDescription`.
+namespace branchline.jira
+
+priv const API: str = "https://api.atlassian.com/ex/jira"
+
+priv fn accounts() -> Vec<branchline.remote.Connection> {
+    let one = branchline.remote.Connection { id: "one", kind: .Jira, label: "", email: "one@example.invalid", account_id: "1", display_name: "One", site_url: .Some("https://one.atlassian.net"), cloud_id: .Some("cloud-one") }
+    let two = branchline.remote.Connection { id: "two", kind: .Jira, label: "", email: "two@example.invalid", account_id: "2", display_name: "Two", site_url: .Some("https://two.atlassian.net"), cloud_id: .Some("cloud-two") }
+    [one, two, branchline.remote.Connection { id: "bb", kind: .Bitbucket, label: "", email: "bb@example.invalid", account_id: "3", display_name: "B" }]
+}
+
+priv fn on(when: str, body: str) needs { branchline.net.Script } { branchline.net.Script.on(branchline.net.Route.new(when, body)) }
+priv fn why<T>(r: Result<T, branchline.remote.Failure>) -> branchline.remote.Failure { match r { .Ok(_) => branchline.remote.Failure.new("nothing failed"), .Err(e) => e.clone() } }
+
+test "a ticket is read at its own site and an unusual key is never sent" {
+    provide { std.sys.Host, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(accounts()), branchline.remote.Jira.Live } {
+        on("GET $API/cloud-one/rest/api/3/issue/APP-123?fields=summary,description", "{\"key\":\"APP-123\",\"fields\":{\"summary\":\"Ticket title\",\"description\":null}}")
+        assert branchline.remote.Jira.issue("one", "app-123")? == (branchline.remote.Issue { key: "APP-123", title: "Ticket title", url: "https://one.atlassian.net/browse/APP-123" })
+        assert why(try branchline.remote.Jira.issue("one", "APP-123/../../myself")).message.contains("ticket key")
+        assert why(try branchline.remote.Jira.issue("bb", "APP-1")).message.contains("Choose a Jira connection") && why(try branchline.remote.Jira.issue("missing", "APP-1")).message.contains("Reconnect")
+        assert branchline.net.Script.sent().len() == 1
+        for body in ["{}", "{\"key\":\"APP-1\"}", "{\"key\":\"app-1\",\"fields\":{\"summary\":\"x\"}}", "{\"key\":\"APP-1\",\"fields\":{\"summary\":5}}", "null"] {
+            on("*", body)
+            assert why(try branchline.remote.Jira.issue("one", "APP-1")).message.contains("incomplete ticket")
+        }
+    }
+}
+
+test "suggestions send what was typed apart from the fixed search, and keep accounts apart" {
+    provide { std.sys.Host, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([branchline.net.Route.new("*", "{\"sections\":[]}")]), branchline.accounts.Accounts.Fixed(accounts()), branchline.remote.Jira.Live } {
+        let _ = branchline.remote.Jira.suggest("one", "  ")?
+        let _ = branchline.remote.Jira.suggest("two", " A & \"é\" # + currentJQL=project=SECRET ")?
+        let sent = branchline.net.Script.sent()
+        assert sent[0].url == "$API/cloud-one/rest/api/3/issue/picker?query=&showSubTasks=true&showSubTaskParent=true"
+        assert sent[1].url == "$API/cloud-two/rest/api/3/issue/picker?query=A%20%26%20%22%C3%A9%22%20%23%20%2B%20currentJQL%3Dproject%3DSECRET&showSubTasks=true&showSubTaskParent=true&currentJQL=project%20is%20not%20EMPTY"
+        assert sent[0].headers.contains(("Authorization", branchline.net.basic("one@example.invalid", "test-token"))) && sent[1].headers.contains(("Authorization", branchline.net.basic("two@example.invalid", "test-token")))
+        for q in ["x".repeat(201), "app\n123", "app\0123", "app\u{85}123"] { assert why(try branchline.remote.Jira.suggest("one", q)).message.contains("200 characters") }
+        assert (try branchline.remote.Jira.suggest("bb", "")) is .Err(_) && branchline.net.Script.sent().len() == 2
+    }
+}
+
+test "refusals keep their status, redirects aren't followed, and a rate limit covers every request" {
+    provide { std.sys.Host, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(accounts()), branchline.remote.Jira.Live } {
+        for status in [401u64, 403, 500] {
+            branchline.net.Script.on(branchline.net.Route.refuses("*", status))
+            assert why(try branchline.remote.Jira.suggest("one", "")).status == .Some(status)
+        }
+        branchline.net.Script.on(branchline.net.Route { when: "*", status: 302, headers: [("Location", "https://other.example.invalid")] })
+        assert why(try branchline.remote.Jira.suggest("one", "")).message.contains("redirected an authenticated request")
+        branchline.net.Script.on(branchline.net.Route { when: "*/cloud-one/*", status: 429, headers: [("Retry-After", "60")] })
+        let first = why(try branchline.remote.Jira.suggest("one", ""))
+        let next = why(try branchline.remote.Jira.issue("one", "APP-123"))
+        assert first.status == .Some(429) && first.retry_at is .Some(_) && next.message.contains("rate limited") && next.retry_at == first.retry_at
+        assert branchline.net.Script.sent().len() == 5
+        // The other account isn't held up.
+        on("*", "{\"sections\":[]}")
+        assert branchline.remote.Jira.suggest("two", "")? == (branchline.remote.Suggestions {})
+    }
+}
+
+/// Blocks as short lines: kind, depth, number and text.
+priv fn sketch(content: str) -> str fails { std.json.Bad } {
+    let lines: Vec<str> = []
+    for b in blocks(std.json.Value.parse("{\"type\":\"doc\",\"version\":1,\"content\":[$content]}")?) {
+        let mark = match b.kind { .Heading => "#", .Paragraph => "p", .Bullet => "*", .Numbered => "${b.number}.", .Quote => ">", .Code => "code", .Rule => "---" }
+        lines.push("$mark${b.depth} ${b.text}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn para(text: str) -> str { "{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}" }
+priv fn item(content: str) -> str { "{\"type\":\"listItem\",\"content\":[$content]}" }
+
+test "a description becomes plain blocks in order" {
+    assert sketch("{\"type\":\"heading\",\"attrs\":{\"level\":2},\"content\":[{\"type\":\"text\",\"text\":\"Why\"}]},${para("One")},{\"type\":\"rule\"},{\"type\":\"blockquote\",\"content\":[${para("Said")}]},{\"type\":\"codeBlock\",\"content\":[{\"type\":\"text\",\"text\":\"a\\n  b\"}]}")? == "#0 Why\np0 One\n---0 \n>0 Said\ncode0 a\n  b"
+    assert sketch("{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Hi \"},{\"type\":\"mention\",\"attrs\":{\"text\":\"@Sam\"}},{\"type\":\"hardBreak\"},{\"type\":\"emoji\",\"attrs\":{\"shortName\":\":ok:\"}},{\"type\":\"status\",\"attrs\":{\"text\":\"DONE\"}}]}")? == "p0 Hi @Sam\n:ok:DONE"
+    assert sketch("{\"type\":\"table\",\"content\":[{\"type\":\"tableRow\",\"content\":[{\"type\":\"tableHeader\",\"content\":[${para("A")}]},{\"type\":\"tableCell\",\"content\":[${para("B")},${para("C")}]}]}]}")? == "p0 A | B C"
+    assert sketch("{\"type\":\"panel\",\"content\":[${para("In a panel")}]},{\"type\":\"mediaSingle\",\"content\":[{\"type\":\"media\",\"attrs\":{\"url\":\"https://x\"}}]},${para(" ")}")? == "p0 In a panel\np0 [Attachment — view in Jira]"
+    assert blocks(.Null).len() == 0 && blocks(.Str { value: "Plain" }) == [branchline.remote.Block { kind: .Paragraph, text: "Plain" }]
+}
+
+test "lists keep their nesting and numbers" {
+    let inner = "{\"type\":\"orderedList\",\"attrs\":{\"order\":3},\"content\":[${item(para("x"))},${item(para("y"))}]}"
+    assert sketch("{\"type\":\"bulletList\",\"content\":[${item("${para("a")},${para("more")},$inner")},${item(para("b"))}]},${para("end")}")? == "*0 a\np0 more\n3.1 x\n4.1 y\n*0 b\np0 end"
+    assert sketch("{\"type\":\"taskList\",\"content\":[{\"type\":\"taskItem\",\"content\":[{\"type\":\"text\",\"text\":\"do\"}]},{\"type\":\"taskList\",\"content\":[{\"type\":\"taskItem\",\"content\":[{\"type\":\"text\",\"text\":\"sub\"}]}]}]}")? == "*0 do\n*1 sub"
+}
+
+test "only safe links are shown, and a huge or deep description is cut off" {
+    assert sketch(linked("the docs", "https://example.com/a"))? == "p0 the docs (https://example.com/a)"
+    assert sketch(linked("https://example.com", "https://example.com"))? == "p0 https://example.com"
+    for bad in ["javascript:alert(1)", "http://example.com", "https://me:x@example.com"] { assert sketch(linked("words", bad))? == "p0 words" }
+    assert sketch("{\"type\":\"paragraph\",\"content\":[{\"type\":\"inlineCard\",\"attrs\":{\"url\":\"https://example.com/b\"}},{\"type\":\"inlineCard\",\"attrs\":{\"url\":\"file:///x\"}}]}")? == "p0 https://example.com/b"
+    let many: Vec<str> = []
+    for _i in 0..3000 { many.push(para("x")) }
+    assert sketch(std.text.join(many, ","))?.split("\n").len() < 1300
+    assert sketch("${"{\"type\":\"panel\",\"content\":[".repeat(60)}${para("deep")}${"]}".repeat(60)}")? == ""
+}
+
+priv fn linked(text: str, href: str) -> str { "{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"$text\",\"marks\":[{\"type\":\"strong\"},{\"type\":\"link\",\"attrs\":{\"href\":\"$href\"}}]}]}" }

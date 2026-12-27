@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key><string>dev.branchline.native</string>
+	<key>CFBundleName</key><string>Branchline Native</string>
+	<key>CFBundleDisplayName</key><string>Branchline Native</string>
+	<key>CFBundleExecutable</key><string>branchline</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleIconFile</key><string>Branchline</string>
+	<!-- bundle.sh fills in both versions from package.blood. -->
+	<key>CFBundleShortVersionString</key><string>0</string>
+	<key>CFBundleVersion</key><string>0</string>
+	<key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+	<!-- The oldest macOS Blood builds for. -->
+	<key>LSMinimumSystemVersion</key><string>15.0</string>
+	<key>NSPrincipalClass</key><string>NSApplication</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSRequiresAquaSystemAppearance</key><false/>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key><string>Repository</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<!-- Offered for folders. The Finder stays the app that opens them. -->
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key><array><string>public.folder</string></array>
+		</dict>
+	</array>
+</dict>
+</plist>

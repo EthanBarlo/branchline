@@ -1,0 +1,242 @@
+/// The diagnostic log of provider requests, from `electron/integrations/integration-diagnostics.ts`.
+/// It says what was asked and how it went, and never holds a token, an account, a repository name,
+/// a branch, a file path, a query or an answer. Logging never fails anything else.
+namespace branchline.diagnostics
+
+pub const FILE: str = "integrations.log"
+pub const MAX_BYTES: u64 = 1_048_576
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Outcome { Response, NetworkError, Timeout, Cancelled, RateLimited, InvalidJson, ResponseTooLarge, BodyError, Redirect }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Reading { List, Detail, Merge }
+
+/// The parts of a pull request that Branchline relies on.
+@derive(Copy, Eq, Show)
+pub enum Field { Id, Title, SourceHash, SourceBranch, SourceRepository, SourceUuid, SourceName, TargetHash, TargetBranch, TargetRepository, TargetUuid, TargetName, MergeHash }
+
+pub fn Field.name(f: Field) -> str {
+    match f {
+        .Id => "id"
+        .Title => "title"
+        .SourceHash => "source.commit.hash"
+        .SourceBranch => "source.branch.name"
+        .SourceRepository => "source.repository"
+        .SourceUuid => "source.repository.uuid"
+        .SourceName => "source.repository.full_name"
+        .TargetHash => "destination.commit.hash"
+        .TargetBranch => "destination.branch.name"
+        .TargetRepository => "destination.repository"
+        .TargetUuid => "destination.repository.uuid"
+        .TargetName => "destination.repository.full_name"
+        .MergeHash => "merge_commit.hash"
+    }
+}
+
+/// What was wrong with a field: its shape, never its value.
+@derive(Eq, Show)
+pub struct Issue {
+    pub field: Field
+    /// `missing`, `null`, `string`, `number`, `boolean`, `object` or `array`.
+    pub kind: str
+    pub reason: Reason
+    /// The length of a text value.
+    pub length: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Reason { Missing, InvalidType, Empty, InvalidFormat, UnsupportedLength }
+
+/// A request's route with everything private replaced. Only [[endpoint]] makes one.
+@derive(Eq, Show)
+pub struct Endpoint { priv route: str }
+
+pub fn Endpoint.text(e: Endpoint) -> str { e.route.clone() }
+
+pub enum Event {
+    Started
+    Http {
+        provider: Option<branchline.remote.Provider>
+        id: str
+        method: str
+        endpoint: Endpoint
+        outcome: Outcome
+        /// `0` when there was no answer.
+        status: u64
+        ms: Option<u64>
+        /// The provider's own id for the request. Logged only if it looks like one.
+        provider_id: str
+    }
+    BadPullRequest { reading: Reading, id: Option<u64>, issues: Vec<Issue> }
+    CommitResolved { reading: Reading, id: u64, field: Field, length: u64 }
+}
+
+/// Which provider answers at `origin`, such as `https://api.bitbucket.org`.
+pub fn provider_at(origin: str) -> Option<branchline.remote.Provider> {
+    if origin == "https://api.bitbucket.org" { return .Some(.Bitbucket) }
+    if origin == "https://api.atlassian.com" { return .Some(.Jira) }
+    if origin.starts_with("https://") && origin.ends_with(".atlassian.net") { return .Some(.Jira) }
+    .None
+}
+
+priv fn is_id(s: str) -> bool {
+    if s.len() == 0 || s.len() > 15 || s.byte(0) == '0' { return false }
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+priv fn is_action(word: str) -> bool {
+    for known in ["approve", "merge", "comments", "diff", "diffstat", "commits", "activity", "request-changes"] { if word == known { return true } }
+    false
+}
+
+/// The template for `path`: its fixed words and the pull request number, with `:name` elsewhere.
+pub fn endpoint(origin: str, path: str) -> Endpoint {
+    let unknown = Endpoint { route: "/:unknown" }
+    let cut = std.num.min(path.find("?") ?? path.len(), path.find("#") ?? path.len())
+    let route: str = path[0..cut].clone()
+    let p = route.split("/")
+    let n = p.len()
+    let .Some(provider) = provider_at(origin) else { return unknown }
+    if provider == .Jira {
+        if n == 3 && p[1] == "_edge" && p[2] == "tenant_info" { return Endpoint { route: "/_edge/tenant_info" } }
+        if n < 8 || p[1] != "ex" || p[2] != "jira" || p[4] != "rest" || p[5] != "api" || p[6] != "3" { return unknown }
+        let base = "/ex/jira/:site/rest/api/3"
+        if n == 8 && p[7] == "myself" { return Endpoint { route: "$base/myself" } }
+        if n == 9 && p[7] == "issue" { return Endpoint { route: if p[8] == "picker" { "$base/issue/picker" } else { "$base/issue/:issue" } } }
+        return unknown
+    }
+    if n < 3 || p[1] != "2.0" { return unknown }
+    if n == 3 && (p[2] == "user" || p[2] == "repositories") { return Endpoint { route: "/2.0/${p[2]}" } }
+    if n == 7 && p[2] == "user" && p[3] == "workspaces" && p[5] == "permissions" && p[6] == "repositories" {
+        return Endpoint { route: "/2.0/user/workspaces/:workspace/permissions/repositories" }
+    }
+    if n < 5 || p[2] != "repositories" { return unknown }
+    let base = "/2.0/repositories/:workspace/:repository"
+    if n == 5 { return Endpoint { route: base } }
+    let kind = p[5].clone()
+    let tail: str = match kind {
+        "pullrequests" => {
+            if n == 6 { return Endpoint { route: "$base/pullrequests" } }
+            if !is_id(p[6]) { return unknown }
+            let pr = "/pullrequests/${p[6]}"
+            if n == 7 { pr }
+            else if n == 8 && is_action(p[7]) { "$pr/${p[7]}" }
+            else if n == 9 && p[7] == "comments" { "$pr/comments/:comment" }
+            else if n == 10 && p[7] == "comments" && p[9] == "resolve" { "$pr/comments/:comment/resolve" }
+            else if n == 10 && p[7] == "merge" && p[8] == "task-status" { "$pr/merge/task-status/:task" }
+            else { return unknown }
+        }
+        "refs" => if n > 7 && p[6] == "branches" { "/refs/branches/:branch" } else { return unknown }
+        "commit" => if n == 7 { "/commit/:revision" } else if n == 8 && p[7] == "statuses" { "/commit/:revision/statuses" } else { return unknown }
+        "merge-base" | "diffstat" | "diff" | "file-conflicts" => if n == 7 { "/$kind/:revision" } else { return unknown }
+        "src" => if n > 6 { "/src/:revision/:path" } else { return unknown }
+        _ => return unknown
+    }
+    Endpoint { route: "$base$tail" }
+}
+
+// ---- The log ----
+
+@derive(std.Json)
+priv struct IssueLine {
+    field: str
+    r#type: str
+    reason: Reason
+    @std.Json(omit_empty: true) length: Option<u64>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Line {
+    time: str
+    version: u64 = 1
+    event: str
+    @std.Json(omit_empty: true) provider: Option<str> = .None
+    @std.Json(omit_empty: true) request_id: Option<str> = .None
+    @std.Json(omit_empty: true) method: Option<str> = .None
+    @std.Json(omit_empty: true) endpoint: Option<str> = .None
+    @std.Json(omit_empty: true) outcome: Option<Outcome> = .None
+    @std.Json(omit_empty: true) status: Option<u64> = .None
+    @std.Json(omit_empty: true) duration_ms: Option<u64> = .None
+    @std.Json(omit_empty: true) provider_request_id: Option<str> = .None
+    @std.Json(omit_empty: true) operation: Option<Reading> = .None
+    @std.Json(omit_empty: true) pull_request_id: Option<u64> = .None
+    @std.Json(omit_empty: true) issues: Option<Vec<IssueLine>> = .None
+    @std.Json(omit_empty: true) field: Option<str> = .None
+    @std.Json(omit_empty: true) length: Option<u64> = .None
+}
+
+priv fn is_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    s.len() > 0
+}
+
+/// Whether `s` is only an opaque id: 16 to 64 hexadecimal digits, or a UUID.
+priv fn is_opaque(s: str) -> bool {
+    if s.len() >= 16 && s.len() <= 64 && is_hex(s) { return true }
+    let bare: str = if s.len() == 38 && s.starts_with("{") && s.ends_with("}") { s[1..37].clone() } else { s.clone() }
+    let parts = bare.split("-")
+    if parts.len() != 5 { return false }
+    let sizes: [u64; 5] = [8, 4, 4, 4, 12]
+    for i in 0..5 { if parts[i].len() != sizes[i] || !is_hex(parts[i]) { return false } }
+    true
+}
+
+priv fn line_of(e: Event, time: str) -> Line {
+    match e {
+        .Started => Line { time: time.clone(), event: "session_started" }
+        .Http { provider, id, method, endpoint, outcome, status, ms, provider_id } => Line {
+            time: time.clone(), event: "http"
+            provider: .Some(match provider { .Some(p) => if p == .Jira { "jira" } else { "bitbucket" }, .None => "unknown" })
+            request_id: .Some(id.clone()), method: .Some(method.clone()), endpoint: .Some(endpoint.route.clone()), outcome: .Some(outcome)
+            status: if status == 0 { .None } else { .Some(status) }, duration_ms: ms
+            provider_request_id: if is_opaque(provider_id) { .Some(provider_id.clone()) } else { .None }
+        }
+        .BadPullRequest { reading, id, issues } => Line {
+            time: time.clone(), event: "pull_request_invalid", operation: .Some(reading), pull_request_id: id
+            issues: .Some([IssueLine { field: i.field.name(), r#type: i.kind.clone(), reason: i.reason, length: i.length } for i in issues])
+        }
+        .CommitResolved { reading, id, field, length } => Line {
+            time: time.clone(), event: "pull_request_commit_resolved", operation: .Some(reading), pull_request_id: .Some(id)
+            field: .Some(field.name()), length: .Some(length)
+        }
+    }
+}
+
+pub shareable service Diagnostics {
+    /// Writes one line before it returns, so call it from a worker thread.
+    fn record(event: Event)
+}
+
+/// Appends to `path`, readable only by this user. At `max` bytes the file becomes `path.1`.
+pub layer Diagnostics.File(move path: str, max: u64): Diagnostics needs { std.sys.Fs, std.sys.Clock } {
+    let turn: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
+
+    fn record(event: Event) {
+        let text = "${std.json.encode(line_of(event, branchline.store.now()))}\n"
+        if text.len() > max { return }
+        std.sync.Shared.with_mutex(turn, { mut _ready => try { append(path, max, text)? } catch { std.sys.IoError { .. } => {} } })
+    }
+}
+
+/// Logs nothing.
+pub layer Diagnostics.Off: Diagnostics { fn record(event: Event) { let _ = event } }
+
+priv fn append(path: str, max: u64, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = try { std.sys.Fs.stat(path)?.len } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => { std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?; 0 }
+        _ => ?
+    }
+    if size + text.len() > max { std.sys.Fs.rename(path, "$path.1")? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}

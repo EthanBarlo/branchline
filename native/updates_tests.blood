@@ -1,0 +1,291 @@
+/// Ports `tests/updates.test.ts` and `tests/release-notes.test.ts`. Nothing here leaves the Mac.
+namespace branchline.updates
+
+priv fn me() -> Me { Me { path: "/Applications/Branchline Native.app", id: "dev.branchline.native", version: "0.10.0", team: "TEAM123456" } }
+
+priv fn asset(name: str, size: u64) -> str { "{\"name\":\"$name\",\"size\":$size,\"browser_download_url\":\"${FROM}v1/$name\"}" }
+priv fn entry(assets: str, extra: str) -> str { "{\"body\":\"Notes\",\"assets\":[$assets]$extra}" }
+priv fn offer(version: str) -> str { "[${entry(asset("Branchline-Native-$version-arm64.zip", 6), "")}]" }
+priv fn release() -> Release { Release { version: "0.11.0", url: "${FROM}v1/a.zip", size: 6 } }
+priv fn list(title: str, paragraphs: Vec<str>) -> Item { Item { title: title.clone(), paragraphs: paragraphs.clone() } }
+priv fn para(text: str) -> Note { .Paragraph { text: text.clone() } }
+priv fn html(s: str) -> Vec<Note> { parse_notes(notes_text(s)) }
+
+/// Records what was asked of the Mac. `trouble` makes one step fail.
+priv layer Fake(trouble: str, zip: str): Machine needs { std.sys.Fs } {
+    fn me() -> Me { me() }
+    fn folder(near: str) -> str { if near.is_empty() { "" } else { "/tmp-new" } }
+    fn unpack(zip_: str, into: str) -> bool {
+        if (std.sys.Fs.read_text(zip_) ?? "") != zip { return false }
+        try { std.sys.Fs.make_dir_all("$into/Branchline Native.app")?; true } catch { _ => false }
+    }
+    fn verify(bundle: str, me: Me, version: str) -> str { if trouble == "verify" && !bundle.is_empty() && !me.id.is_empty() && !version.is_empty() { "signature: no" } else { "" } }
+    fn swap(a: str, b: str) -> i32 {
+        let _ = try std.sys.write_text("/swaps", "${std.sys.Fs.read_text("/swaps") ?? ""}$a > $b\n")
+        match trouble { "denied" => 13, "read-only" => 30, "odd" => 5, _ => 0 }
+    }
+    fn relaunch(app: str, old: str, mark: str) -> bool {
+        let _ = try std.sys.write_text("/relaunch", std.sys.Fs.read_text(mark) ?? "")
+        trouble != "relaunch" && app != old
+    }
+}
+
+test "only newer stable versions can be offered" {
+    for v in ["0.9.9", "0.10.0", "0.11.0-beta.1", "v0.11.0", "00.11.0", "wat", "", "1.0", "1.0.0.0"] { assert !newer(v, "0.10.0") }
+    assert newer("0.11.0", "0.10.0") && newer("1.0.0", "0.99.99") && newer("0.10.99999999999999999999999", "0.10.9")
+    assert !newer("0.11.0", "")
+}
+
+test "only native builds are ever chosen" {
+    let electron = "${asset("Branchline-0.99.0-universal.zip", 9)},${asset("Branchline-0.99.0-universal.dmg", 9)},${asset("latest-mac.yml", 9)}"
+    assert choose("[${entry(electron, "")}]", "0.10.0")? is .None
+    assert choose("[]", "0.10.0")? is .None
+    let feed = "[${entry(electron, "")},${entry(asset("Branchline-Native-0.12.0-arm64.zip", 5), ",\"prerelease\":true")},${entry(asset("Branchline-Native-0.13.0-arm64.zip", 5), ",\"draft\":true")},${entry(asset("Branchline-Native-0.11.0-universal.zip", 9), "")},${entry(asset("Branchline-Native-0.9.0-arm64.zip", 5), "")}]"
+    let got = choose(feed, "0.10.0")? ?? release()
+    assert got.version == "0.11.0" && got.size == 9 && got.url.ends_with("Branchline-Native-0.11.0-universal.zip")
+    assert choose(feed, "0.11.0")? is .None
+    let both = choose("[${entry("${asset("Branchline-Native-0.11.0-universal.zip", 9)},${asset("Branchline-Native-0.11.0-arm64.zip", 5)}", "")}]", "0.10.0")? ?? release()
+    assert both.size == 5
+    let elsewhere = "[{\"assets\":[{\"name\":\"Branchline-Native-0.11.0-arm64.zip\",\"size\":5,\"browser_download_url\":\"https://example.test/a.zip\"}]}]"
+    assert choose(elsewhere, "0.10.0")? is .None
+    for bad in ["", "{\"message\":\"rate limited\"}", "nope"] { assert (try choose(bad, "0.10.0")).is_err() }
+}
+
+test "checks never download, downloads never install, and each step is explicit" {
+    let u = Updates.new(me(), 0)
+    u.check(5)
+    assert u.phase == .Checking && u.job is .Some(.Check { .. })
+    u.take(.Found { release: .Some(release()) })
+    assert u.phase == .Available
+    u.job = .None
+    u.install()
+    assert u.phase == .Available && u.job is .None
+    u.download()
+    assert u.phase == .Downloading && u.job is .Some(.Download { .. })
+    u.take(.Percent { done: 42 })
+    assert u.percent == 42
+    u.take(.Ready { bundle: "/new.app" })
+    assert u.phase == .Downloaded && u.percent == 100
+    u.job = .None
+    u.install()
+    // Nothing is swapped until everything is saved.
+    assert u.phase == .Preparing && u.busy() && u.job is .None
+    u.saved("")
+    assert u.phase == .Installing && u.job == .Some(.Install { bundle: "/new.app", version: "0.11.0" }) && !u.quit
+    u.take(.Installed)
+    assert u.quit
+}
+
+test "one job at a time, and answers to an old one are ignored" {
+    let u = Updates.new(me(), 0)
+    u.check(1)
+    u.job = .None
+    u.check(2)
+    u.download()
+    assert u.job is .None && u.checked_at == .Some(1)
+    u.take(.Ready { bundle: "/x.app" })
+    u.take(.Installed)
+    assert u.phase == .Checking && !u.quit
+    u.take(.Found { release: .None })
+    u.take(.Percent { done: 10 })
+    assert u.phase == .Idle && u.percent == 0
+}
+
+test "failures recover without becoming installable" {
+    let u = Updates.new(me(), 0)
+    u.check(1)
+    u.take(.Failed { action: .Check, why: .Offline })
+    assert u.phase == .Idle && (u.problem.clone() ?? Problem { action: .Install, message: "" }).message.starts_with("Could not check")
+    u.check(2)
+    assert u.problem is .None
+    u.take(.Found { release: .Some(release()) })
+    u.download()
+    u.take(.Failed { action: .Download, why: .Unverified })
+    assert u.phase == .Available && (u.problem.clone() ?? Problem { action: .Check, message: "" }).message.contains("could not be verified")
+    u.job = .None
+    u.take(.Ready { bundle: "/late.app" })
+    u.install()
+    assert u.phase == .Available && u.job is .None
+    u.download()
+    u.take(.Failed { action: .Download, why: .Stopped })
+    assert u.phase == .Available && u.problem is .None
+    u.download()
+    u.take(.Ready { bundle: "/new.app" })
+    // Saving fails: the restart is off and the download is kept.
+    u.install()
+    u.saved("Disk unavailable")
+    assert u.phase == .Downloaded && !u.busy() && (u.problem.clone() ?? Problem { action: .Check, message: "" }).message.contains("Disk unavailable")
+    u.install()
+    u.saved("")
+    u.take(.Failed { action: .Install, why: .Denied })
+    assert u.phase == .Downloaded && u.percent == 100 && (u.problem.clone() ?? Problem { action: .Check, message: "" }).message.contains("administrator account")
+    u.install()
+    u.saved("")
+    u.take(.Installed)
+    assert u.quit
+}
+
+test "automatic checks are throttled, and a development copy never makes one" {
+    let u = Updates.new(me(), 1000)
+    u.tick(10_999)
+    assert u.phase == .Idle
+    u.tick(11_000)
+    assert u.phase == .Checking
+    u.take(.Found { release: .None })
+    u.tick(11_000 + EVERY_MS - 1)
+    assert u.phase == .Idle
+    u.tick(11_000 + EVERY_MS)
+    assert u.phase == .Checking
+    for who in [Me {}, Me { path: "/Applications/Branchline Native.app", version: "0.1.0" }, Me { team: "TEAM123456" }] {
+        let off = Updates.new(who, 0)
+        off.tick(EVERY_MS)
+        off.check(1)
+        off.download()
+        off.install()
+        assert off.phase == .Disabled && off.job is .None && off.disabled.contains("Development builds")
+    }
+}
+
+test "a check asks once and says so when it can't" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake("", ""), branchline.net.Net.Scripted([branchline.net.Route.new("GET https://api.github.com/*", offer("0.11.0"))]) } {
+        let got = work(.Check { current: "0.10.0" }, "/data", { => false }, { _a => () })
+        assert got is .Found { release: .Some(_) }
+        assert branchline.net.Script.sent().len() == 1
+        branchline.net.Script.on(branchline.net.Route.new("GET https://api.github.com/*", "[]"))
+        assert work(.Check { current: "0.10.0" }, "/data", { => false }, { _a => () }) == .Found { release: .None }
+        branchline.net.Script.on(branchline.net.Route.refuses("GET https://api.github.com/*", 403))
+        assert work(.Check { current: "0.10.0" }, "/data", { => false }, { _a => () }) == .Failed { action: .Check, why: .Offline }
+    }
+}
+
+priv fn stored(when: str) -> branchline.net.Route { branchline.net.Route { when: when.clone(), status: 302, headers: [("Location", "https://release-assets.githubusercontent.com/x?sig=1")] } }
+priv fn piece(body: str, status: u64) -> branchline.net.Route { branchline.net.Route { when: "GET https://release-assets.githubusercontent.com/*", status, body: body.clone() } }
+const DATA_SHA: str = "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721"
+
+test "a download follows GitHub to its file store, checks the file and unpacks it" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake("", "abcdef"), branchline.net.Net.Scripted([stored("GET https://github.com/*"), piece("abcdef", 206)]) } {
+        std.sys.Fs.make_dir_all("/tmp-new")?
+        let r = release()
+        let told: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        r.sha256 = DATA_SHA
+        let got = work(.Download { release: r.clone() }, "/data", { => false }, { a => if a is .Percent { done } { told.store(done, .Release) } })
+        assert got == .Ready { bundle: "/tmp-new/Branchline Native.app" } && told.load(.Acquire) == 99
+        assert !std.sys.Fs.exists("/tmp-new/update.zip")?
+        r.sha256 = "00"
+        assert work(.Download { release: r.clone() }, "/data", { => false }, { _a => () }) == .Failed { action: .Download, why: .Unverified }
+        assert work(.Download { release: r.clone() }, "/data", { => true }, { _a => () }) == .Failed { action: .Download, why: .Stopped }
+        branchline.net.Script.on(piece("abc", 200))
+        assert work(.Download { release: r.clone() }, "/data", { => false }, { _a => () }) == .Failed { action: .Download, why: .Incomplete }
+        branchline.net.Script.on(branchline.net.Route { when: "GET https://github.com/*", status: 302, headers: [("location", "https://example.test/x")] })
+        assert work(.Download { release: r.clone() }, "/data", { => false }, { _a => () }) == .Failed { action: .Download, why: .Unverified }
+    }
+}
+
+test "a download that doesn't pass the signature check is thrown away" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake("verify", "abcdef"), branchline.net.Net.Scripted([stored("GET https://github.com/*"), piece("abcdef", 200)]) } {
+        std.sys.Fs.make_dir_all("/tmp-new")?
+        assert work(.Download { release: release() }, "/data", { => false }, { _a => () }) == .Failed { action: .Download, why: .Unverified }
+        assert !std.sys.Fs.exists("/tmp-new")?
+    }
+}
+
+priv const JOB_BUNDLE: str = "/tmp-new/Branchline Native.app"
+
+test "installing marks the swap, and every failure leaves no mark" {
+    for (trouble, why) in [("", Option<Why>.None), ("verify", Option<Why>.Some(.Unverified)), ("denied", Option<Why>.Some(.Denied)), ("read-only", Option<Why>.Some(.Misplaced))] {
+        provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake(trouble, ""), branchline.net.Net.Scripted([]) } {
+            std.sys.Fs.make_dir_all("/data")?
+            let got = work(.Install { bundle: JOB_BUNDLE, version: "0.11.0" }, "/data", { => false }, { _a => () })
+            match why {
+                .None => { assert got == .Installed && std.sys.Fs.read_text("/relaunch")?.contains("0.11.0") && std.sys.Fs.exists("/data/update.json")? }
+                .Some(w) => { assert got == .Failed { action: .Install, why: w.clone() } && !std.sys.Fs.exists("/data/update.json")? }
+            }
+        }
+    }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Fake("relaunch", ""), branchline.net.Net.Scripted([]) } {
+        std.sys.Fs.make_dir_all("/data")?
+        assert work(.Install { bundle: JOB_BUNDLE, version: "0.11.0" }, "/data", { => false }, { _a => () }) is .Failed { .. }
+        // Swapped, then swapped back.
+        assert std.sys.Fs.read_text("/swaps")?.lines().len() == 2 && !std.sys.Fs.exists("/data/update.json")?
+    }
+}
+
+test "disk images, quarantine copies and loose programs can't be replaced" {
+    for p in ["/Volumes/Branchline/Branchline.app", "/private/var/AppTranslocation/x/Branchline.app", "/usr/local/bin"] { assert !placed(p) }
+    assert placed("/Applications/Branchline Native.app") && placed("/Users/reviewer/Applications/Branchline Native.app")
+}
+
+test "the first good start clears up after an update" {
+    provide { std.sys.MemFs, Fake("", "") } {
+        std.sys.Fs.make_dir_all("/data")?
+        assert started("/data") == .Normally
+        std.sys.Fs.make_dir_all("/old/Branchline Native.app")?
+        std.sys.write_text("/data/update.json", "{\"version\":\"0.10.0\",\"old\":\"/old/Branchline Native.app\"}")?
+        assert started("/data") == .Updated { version: "0.10.0" }
+        assert !std.sys.Fs.exists("/old/Branchline Native.app")? && !std.sys.Fs.exists("/data/update.json")?
+        // A mark for a version that isn't running: the swap never happened.
+        std.sys.write_text("/data/update.json", "{\"version\":\"0.12.0\",\"old\":\"/old\"}")?
+        assert started("/data") == .Normally && std.sys.Fs.exists("/old")?
+        std.sys.write_text("/data/update.json.failed", "{}")?
+        assert started("/data") == .PutBack && started("/data") == .Normally
+    }
+}
+
+test "GitHub HTML release notes become readable plain text" {
+    assert notes_text("<h2>Fixes &amp; improvements</h2><ul><li>Save comments</li></ul><script>bad()</script>") == "Fixes & improvements\n\n• Save comments"
+    let loose = "<p>Review improvements.</p><ul>\n <li><p><strong>Clear completed reviews</strong></p>\n <p>Confirm each repository first.</p><p>Keep unpublished feedback.</p></li>\n <li><p><strong>Review folders</strong></p><p>Right-click a folder.</p></li>\n <li>Clearer diagnostics</li>\n</ul><p>Supports Intel and Apple Silicon.</p><p>More information below.</p>"
+    assert html(loose) == [
+        para("Review improvements.")
+        Note.List { items: [list("Clear completed reviews", ["Confirm each repository first.", "Keep unpublished feedback."]), list("Review folders", ["Right-click a folder."]), list("Clearer diagnostics", [])] }
+        para("Supports Intel and Apple Silicon."), para("More information below.")
+    ]
+    assert html("<ul><li><strong>Faster reviews</strong><br>Files load sooner.</li><li>Smaller download</li></ul>") == [Note.List { items: [list("Faster reviews", ["Files load sooner."]), list("Smaller download", [])] }]
+    assert html("<ul><li>  </li><li><p>One line</p><p> </p></li></ul><p>Outside the list.</p>") == [Note.List { items: [list("One line", [])] }, para("Outside the list.")]
+}
+
+test "bullets own only what is indented under them" {
+    assert parse_notes("Introduction.\n\n- **Review folders**\n\n  Right-click a folder\n  to review its files.\n\n  Works with subfolders too.\n\n• Faster checks\n\nClosing note.\n\nAnother paragraph.") == [
+        para("Introduction.")
+        Note.List { items: [list("**Review folders**", ["Right-click a folder to review its files.", "Works with subfolders too."]), list("Faster checks", [])] }
+        para("Closing note."), para("Another paragraph.")
+    ]
+}
+
+test "markup never runs, and entities are decoded once" {
+    let odd = "<p>Use &lt;Widget&gt; &amp; &#x2192; &#8226; &amp;lt;literal&amp;gt; &#1114112;</p><script>bad()</script><style>bad{}</style><img src=\"https://example.invalid/tracker\"><iframe src=\"https://example.invalid\">hidden</iframe>"
+    assert html(odd) == [para("Use <Widget> & → • &lt;literal&gt; \u{fffd}")]
+    assert notes_text("Before<script>unfinished") == "Before" && notes_text("Before<!-- unfinished") == "Before"
+    assert html("").is_empty() && notes_text("a & b < c; &unknown;") == "a & b < c; &unknown;"
+    let long = ""
+    for _i in 0..4000 { long.push("xxxxxxxxxx") }
+    assert notes_text(long).len() == 30_000
+}
+
+test "the API's Markdown reads as plain words" {
+    assert parse_notes(unmark("## New\n\n- **Review `folders`**\n- See [the guide](https://example.test/a) and [more](b)")) == [
+        para("New"), Note.List { items: [list("Review folders", []), list("See the guide and more", [])] }
+    ]
+}
+
+test "the Mac's side unpacks a zip, refuses an unsigned bundle and swaps two folders" {
+    provide { std.sys.Host } { provide { branchline.shell.Held, Native, Machine.Mac } {
+        assert Machine.me().team == "" && Machine.me().path == ""
+        let t = std.r#test.TempDir.with_prefix("branchline-updates")?
+        let at = t.path().clone()
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Fs.make_dir_all("$at/New App.app/Contents")?
+        std.sys.write_text("$at/New App.app/Contents/word", "new")?
+        let pack = std.sys.command("/usr/bin/ditto")
+        for a in ["-c", "-k", "--keepParent", "$at/New App.app", "$at/a.zip"] { pack.args.push(a.clone()) }
+        assert std.sys.run_bytes(pack, 65_536)?.status is .Code(0)
+        let dir = Machine.folder("$at/New App.app")
+        assert !dir.is_empty() && Machine.unpack("$at/a.zip", dir) && !Machine.unpack("$at/none.zip", dir)
+        let bundle = "$dir/New App.app"
+        assert std.sys.Fs.read_text("$bundle/Contents/word")? == "new"
+        assert Machine.verify(bundle, me(), "0.11.0").starts_with("signature")
+        std.sys.write_text("$at/New App.app/Contents/word", "old")?
+        assert Machine.swap(bundle, "$at/New App.app") == 0
+        assert std.sys.Fs.read_text("$at/New App.app/Contents/word")? == "new" && std.sys.Fs.read_text("$bundle/Contents/word")? == "old"
+        std.sys.Fs.remove_tree(dir)?
+    } }
+}

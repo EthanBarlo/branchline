@@ -1,0 +1,446 @@
+/// The saved Bitbucket and Jira accounts, from `electron/integrations/connection-manager.ts`.
+/// Account details live in `connections.json`. A token lives only in the macOS Keychain and in
+/// memory, or in memory alone when the Keychain refuses it.
+namespace branchline.accounts
+
+pub const FILE: str = "connections.json"
+/// The Keychain's name for this app's tokens. Each is filed under its account's id.
+pub const KEYCHAIN: str = "Branchline Native"
+/// Requests one account runs at once.
+pub const SLOTS: u64 = 20
+priv const MAX_TOKEN: u64 = 16_384
+
+// ---- Setting up an account ----
+
+pub const TOKEN_PAGE: str = "https://id.atlassian.com/manage-profile/security/api-tokens"
+
+@derive(Eq, Show)
+pub struct Scope { pub name: str, pub means: str }
+
+/// The words that explain which token to make.
+pub struct Guide {
+    pub provider: str
+    pub about: str
+    pub steps: str
+    pub heading: str
+    pub scopes: Vec<Scope>
+    pub note: str
+    pub docs: str
+}
+
+pub fn guide(kind: branchline.remote.Provider) -> Guide {
+    let name = if kind == .Jira { "Jira" } else { "Bitbucket" }
+    let steps = "Open Atlassian’s token settings and sign in with the email above. Choose Create API token with scopes, give it a name and expiry, then select $name."
+    match kind {
+        .Jira => Guide {
+            provider: name, steps, about: "Keep the ticket title and description beside your review."
+            heading: "Required permissions · Classic scopes"
+            scopes: [Scope { name: "read:jira-user", means: "View user profiles" }, Scope { name: "read:jira-work", means: "View Jira issue data" }]
+            note: "Choose these classic scopes within the scoped-token flow. Jira access stays limited to the issues your account can view."
+            docs: "https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/"
+        }
+        .Bitbucket => Guide {
+            provider: name, steps, about: "Review branches across repositories, create missing PRs, publish feedback and merge."
+            heading: "Required permissions"
+            scopes: [
+                Scope { name: "read:user:bitbucket", means: "User · Read" }
+                Scope { name: "read:repository:bitbucket", means: "Repositories · Read" }
+                Scope { name: "write:repository:bitbucket", means: "Repositories · Write" }
+                Scope { name: "read:pullrequest:bitbucket", means: "Pull requests · Read" }
+                Scope { name: "write:pullrequest:bitbucket", means: "Pull requests · Write" }
+            ]
+            note: "Repositories · Write lets Branchline delete matching empty branches after merging and optionally update submodule pointers. Repository permissions and merge checks still apply."
+            docs: "https://support.atlassian.com/bitbucket-cloud/docs/create-an-api-token/"
+        }
+    }
+}
+
+/// The scopes to copy, one per line.
+pub fn scopes_text(kind: branchline.remote.Provider) -> str { std.text.join([s.name.clone() for s in guide(kind).scopes], "\n") }
+
+// ---- Where tokens are kept ----
+
+@derive(Copy, Eq, Show)
+pub enum Locked { Missing, Refused }
+
+/// Tokens by account id. The Keychain may ask the user something, so call it from a worker thread.
+pub shareable service Vault {
+    fn get(id: str) -> str fails { Locked }
+    fn set(id: str, token: str) fails { Locked }
+    fn delete(id: str) fails { Locked }
+}
+
+/// Blood's Keychain code (`ui.desktop`) through `mac/net.m`, because its own service can't be used
+/// on worker threads.
+pub shareable extern service Keychain {
+    priv fn key_get(service: [u8], account: [u8], mut out: [u8], mut len: u64) -> i32 = "branchline_key_get"
+    priv fn key_set(service: [u8], account: [u8], secret: [u8]) -> i32 = "branchline_key_set"
+    priv fn key_delete(service: [u8], account: [u8]) -> i32 = "branchline_key_delete"
+}
+
+priv fn check(code: i32) fails { Locked } {
+    if code == -1 { fail .Missing }
+    if code != 0 { fail .Refused }
+}
+
+pub layer Vault.Live: Vault needs { Keychain } {
+    fn get(id: str) -> str fails { Locked } {
+        let out = std.bytes.Bytes.new()
+        out.resize(MAX_TOKEN, 0)
+        defer out.zeroize()
+        let len: u64 = 0
+        check(Keychain.key_get(KEYCHAIN, id, mut out.slice_mut(0, MAX_TOKEN), mut len))?
+        out.to_str_range(0, len) ?? fail .Refused
+    }
+    fn set(id: str, token: str) fails { Locked } { check(Keychain.key_set(KEYCHAIN, id, token))? }
+    fn delete(id: str) fails { Locked } { check(Keychain.key_delete(KEYCHAIN, id))? }
+}
+
+priv struct Safe { tokens: Map<str, str> = Map.new(), locked: bool = false }
+
+/// For tests: tokens in memory. [[VaultControl.lock]] makes it act like a Keychain that refuses.
+pub layer Vault.Memory: Vault, VaultControl {
+    let held: std.sync.Shared<std.sync.Mutex<Safe>> = std.sync.Shared.new_mutex(Safe {})
+    fn get(id: str) -> str fails { Locked } { std.sync.Shared.with_mutex(held, { mut b => Safe.get(b, id)? }) }
+    fn set(id: str, token: str) fails { Locked } {
+        std.sync.Shared.with_mutex(held, { mut b =>
+            if b.locked { fail .Refused }
+            b.tokens.insert(id.clone(), token.clone())
+        })
+    }
+    fn delete(id: str) fails { Locked } {
+        std.sync.Shared.with_mutex(held, { mut b =>
+            let _ = Safe.get(b, id)?
+            let _ = b.tokens.remove(id)
+        })
+    }
+    fn lock(on: bool) { std.sync.Shared.with_mutex(held, { mut b => b.locked = on }) }
+}
+
+priv fn Safe.get(b: Safe, id: str) -> str fails { Locked } {
+    if b.locked { fail .Refused }
+    if b.tokens.get_view_str(id) is .Some(t) { t.clone() } else { fail .Missing }
+}
+
+pub shareable service VaultControl { fn lock(on: bool) }
+
+// ---- Accounts ----
+
+/// What the user typed. `id` names the account to reconnect; an empty `token` keeps the one it has.
+pub struct Input {
+    pub id: Option<str> = .None
+    pub kind: branchline.remote.Provider
+    pub label: str = ""
+    pub email: str
+    pub token: str = ""
+    /// Jira only: `https://team.atlassian.net`.
+    pub site_url: str = ""
+}
+
+/// Every call may touch the disk, the Keychain or the network, so none may run on the window's
+/// thread. Each may run on any worker. The saved accounts are read at the first call.
+pub shareable service Accounts {
+    fn list() -> Vec<branchline.remote.Connection>
+    /// Why the saved accounts couldn't be read, for the user, or empty.
+    fn problem() -> str
+    /// Checks the account with its provider, then saves it: a new one, or `input.id` again. An
+    /// account keeps its identity, so reviews stay tied to the person who wrote them.
+    fn save(input: Input) -> branchline.remote.Connection fails { branchline.remote.Failure }
+    /// Fails unless the saved token still belongs to the saved person.
+    fn verify(id: str) -> branchline.remote.Connection fails { branchline.remote.Failure }
+    /// Forgets the token and stops its requests. The account stays, ready to reconnect.
+    fn disconnect(id: str) fails { branchline.remote.Failure }
+    /// The account and its token, for `git` over HTTPS.
+    fn login(id: str) -> branchline.remote.Login fails { branchline.remote.Failure }
+    /// Sends a request as the account, within its slots and its provider's rate limit.
+    fn call(id: str, call: branchline.net.Call) -> branchline.net.Answer fails { branchline.remote.Failure }
+}
+
+priv fn refuse(message: str) -> branchline.remote.Failure { branchline.remote.Failure.new(message) }
+
+/// One account. Has no `Show`, so a token can't be printed.
+priv struct Entry { info: branchline.remote.Connection, token: str, gate: u64 }
+
+priv struct Book { loaded: bool = false, entries: Vec<Entry> = [], problem: str = "", unreadable: bool = false }
+
+priv fn Book.find(b: Book, id: str) -> Option<u64> { b.entries.find_index({ e => e.info.id == id }) }
+
+@derive(std.Json)
+priv struct Saved { version: u64, connections: Vec<branchline.remote.Connection> }
+
+/// How many accounts get slots of their own. Any beyond that share.
+priv const GATES: u64 = 16
+
+priv fn gates() -> std.sync.Shared<Vec<branchline.net.Gate>> { std.sync.Shared.new([branchline.net.Gate.new(SLOTS) for _i in 0..GATES]) }
+
+priv fn is_cloud_id(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_alnum(s.byte(i)) && s.byte(i) != '-' { return false } }
+    s.len() > 0 && s.len() <= 100
+}
+
+/// `https://team.atlassian.net`, without anything after it.
+pub fn jira_site(typed: str) -> str fails { branchline.remote.Failure } {
+    let url = try { std.url.parse(typed.trim())? } catch { std.Malformed { .. } => fail refuse("Enter a Jira Cloud URL such as https://team.atlassian.net.") }
+    let team = std.text.strip_suffix(url.host, ".atlassian.net") ?? ""
+    let ok = url.scheme == "https" && url.port.is_none() && url.userinfo.len() == 0 && url.query.is_none() && url.fragment.is_none() && url.path == "/"
+    if !ok || team.len() == 0 || team.byte(0) == '-' || team.contains(".") || !is_cloud_id(team) {
+        fail refuse("Use your HTTPS Jira Cloud site URL, such as https://team.atlassian.net.")
+    }
+    "https://${url.host}"
+}
+
+/// Reads `connections.json`. Fails with what is wrong with it.
+priv fn parse(text: str) -> Vec<branchline.remote.Connection> fails { branchline.remote.Failure } {
+    let saved = try { std.json.decode<Saved>(text)? } catch { std.json.Bad { .. } => fail refuse("The saved connections have an unsupported format.") }
+    if saved.version != 1 { fail refuse("The saved connections have an unsupported format.") }
+    let seen: Set<str> = Set.new()
+    for c in saved.connections {
+        if c.id.len() == 0 || !seen.insert(c.id.clone()) || c.account_id.len() == 0 { fail refuse("A saved connection is invalid.") }
+        if c.kind == .Jira && (jira_site(c.site_url.clone() ?? "")? != (c.site_url.clone() ?? "") || !is_cloud_id(c.cloud_id.clone() ?? "")) { fail refuse("A saved Jira connection is invalid.") }
+    }
+    saved.connections.clone()
+}
+
+/// Fills an empty book from the disk and the Keychain, once.
+priv fn load(mut b: Book, dir: str) needs { std.sys.Fs, std.sys.Clock, Vault } {
+    if b.loaded { return }
+    b.loaded = true
+    let path = std.path.join(dir, FILE)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return
+        std.sys.IoError { .. } => { b.unreadable = true; b.problem = "The saved connections could not be read."; return }
+        std.Malformed { .. } => ""
+    }
+    let found = try { parse(text)? } catch {
+        e => {
+            // Kept under another name, so saving an account again can't destroy it.
+            let stamp = branchline.store.now().replace(":", "-")
+            let aside = std.path.join(dir, "connections.damaged-${stamp[0..19]}.json")
+            b.unreadable = (try std.sys.Fs.rename(path, aside)) is .Err(_)
+            b.problem = "${e.message} Connect your accounts again."
+            return
+        }
+    }
+    for c in found {
+        // A token kept for the session is gone, and an older one in the Keychain isn't its.
+        let token = if c.storage == .Secure { Vault.get(c.id) ?? "" } else { "" }
+        let info = c.clone()
+        info.connected = false
+        b.entries.push(Entry { info, token, gate: b.entries.len() % GATES })
+    }
+}
+
+priv fn write(b: Book, dir: str) needs { std.sys.Fs } fails { branchline.remote.Failure } {
+    if b.unreadable { fail refuse(b.problem) }
+    let text = std.json.encode_pretty(Saved { version: 1, connections: [e.info.clone() for e in b.entries] })
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let file = std.sys.AtomicFile.create(std.path.join(dir, FILE), 0o600)?
+        let failed: Option<std.sys.IoError> = try { std.sys.AtomicFile.write_all(file, text)?; .None } catch { e => .Some(e) }
+        if failed is .Some(e) { std.sys.AtomicFile.abort(move file); fail e.clone() }
+        std.sys.AtomicFile.commit_with(move file, .Some(.Ordered))?
+    } catch { std.sys.IoError { .. } => fail refuse("The account couldn't be saved to disk.") }
+}
+
+priv fn shown(e: Entry) -> branchline.remote.Connection {
+    let c = e.info.clone()
+    c.connected = e.token.len() > 0
+    c
+}
+
+/// The entry to send requests as.
+priv fn connected(b: Book, id: str) -> Entry fails { branchline.remote.Failure } {
+    if b.find(id) is .Some(i) && b.entries[i].token.len() > 0 { return b.entries[i].clone() }
+    fail refuse("Reconnect this account. Its API token is not available in this session.")
+}
+
+/// The account to reconnect, if any.
+priv fn previous_of(b: Book, id: Option<str>) -> Vec<Entry> fails { branchline.remote.Failure } {
+    let .Some(wanted) = id else { return [] }
+    let .Some(i) = b.find(wanted) else { fail refuse("The connection no longer exists.") }
+    [b.entries[i].clone()]
+}
+
+priv fn site_of(e: Entry) -> branchline.net.Site {
+    branchline.net.Site { origin: if e.info.kind == .Jira { "https://api.atlassian.com" } else { "https://api.bitbucket.org" }, authorization: branchline.net.basic(e.info.email, e.token), group: e.info.id.clone() }
+}
+
+/// Who the token belongs to.
+priv struct Person { id: str, name: str, active: bool }
+
+priv fn text_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+priv fn whoami(e: Entry, gate: branchline.net.Gate) -> Person needs { branchline.net.Net, branchline.diagnostics.Diagnostics, std.sys.Clock, std.sys.Random } fails { branchline.remote.Failure } {
+    let jira = e.info.kind == .Jira
+    let path = if jira { "/ex/jira/${e.info.cloud_id.clone() ?? ""}/rest/api/3/myself" } else { "/2.0/user" }
+    let v = branchline.net.fetch(site_of(e), gate, branchline.net.Call { path })?.json()?
+    let active = if v.get_view("active") is .Some(a) { a.as_bool() != .Some(false) } else { true }
+    if jira { return Person { id: text_at(v, "accountId"), name: text_at(v, "displayName"), active } }
+    let id = text_at(v, "uuid")
+    if id.len() == 0 { id = text_at(v, "account_id") }
+    Person { id, name: text_at(v, "display_name"), active }
+}
+
+priv fn is_email(s: str) -> bool {
+    let at = s.find("@") ?? return false
+    if at == 0 || at + 1 == s.len() || s.len() > 320 || s[at + 1..s.len()].contains("@") || s[0..at].contains(":") { return false }
+    for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn is_token(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) == 127 { return false } }
+    s.len() > 0 && s.len() <= MAX_TOKEN
+}
+
+/// Up to `max` bytes of `s`, never splitting a character.
+priv fn clipped(s: str, max: u64) -> str { if s.len() <= max { s.clone() } else { s[0..s.floor_char_boundary(max)].clone() } }
+
+/// Checks `input` with its provider and answers the entry to save. `previous` is the account it
+/// reconnects.
+priv fn vet(input: Input, previous: Option<Entry>, gate: branchline.net.Gate) -> Entry needs { branchline.net.Net, branchline.diagnostics.Diagnostics, std.sys.Clock, std.sys.Random } fails { branchline.remote.Failure } {
+    let email = input.email.trim().clone()
+    if !is_email(email) { fail refuse("Enter a valid account email and connection type.") }
+    if previous is .Some(p) && p.info.kind != input.kind { fail refuse("A connection cannot change provider.") }
+    let token = if input.token.len() > 0 { input.token.clone() } else if previous is .Some(p) { p.token.clone() } else { "" }
+    if !is_token(token) { fail refuse("Enter a valid API token.") }
+    let info = branchline.remote.Connection { id: "", kind: input.kind, label: clipped(input.label.trim(), 200), email, account_id: "", display_name: "" }
+    if input.kind == .Jira {
+        let url = jira_site(input.site_url)?
+        if previous is .Some(p) && p.info.site_url != .Some(url.clone()) {
+            fail refuse("Create a separate connection for a different Jira site. Existing project links must keep their original site.")
+        }
+        // The site is asked who it is without the login.
+        let tenant = branchline.net.fetch(branchline.net.Site { origin: url.clone() }, gate, branchline.net.Call { path: "/_edge/tenant_info" })?.json()?
+        let cloud = text_at(tenant, "cloudId")
+        if !is_cloud_id(cloud) { fail refuse("Jira did not return a valid Cloud site identifier.") }
+        if previous is .Some(p) && p.info.cloud_id != .Some(cloud.clone()) {
+            fail refuse("This Jira site now identifies a different Cloud environment. Create a separate connection.")
+        }
+        if info.label.len() == 0 { info.label = url[8..url.len()].clone() }
+        info.site_url = .Some(url)
+        info.cloud_id = .Some(cloud)
+    }
+    info.id = if previous is .Some(p) { p.info.id.clone() } else { branchline.store.new_id() ?? fail refuse("The account couldn't be saved. Try again.") }
+    let e = Entry { info, token, gate: 0 }
+    let who = whoami(e, gate)?
+    if who.id.len() == 0 || who.name.len() == 0 || !who.active { fail refuse("The provider did not return an active verified account.") }
+    if previous is .Some(p) && p.info.account_id != who.id {
+        fail refuse("This token belongs to a different account. Create a separate connection to keep existing reviews tied to their original author.")
+    }
+    if e.info.label.len() == 0 { e.info.label = who.name.clone() }
+    e.info.account_id = who.id.clone()
+    e.info.display_name = who.name.clone()
+    e
+}
+
+/// Puts a checked entry in the Keychain, the book and the file, or leaves all three as they were.
+priv fn keep(mut b: Book, move e: Entry, dir: str) -> branchline.remote.Connection needs { std.sys.Fs, Vault } fails { branchline.remote.Failure } {
+    let at = b.find(e.info.id)
+    let before: Option<Entry> = if at is .Some(i) { .Some(b.entries[i].clone()) } else { .None }
+    e.gate = if before is .Some(p) { p.gate } else { b.entries.len() % GATES }
+    e.info.storage = if (try Vault.set(e.info.id, e.token)) is .Ok(_) { .Secure } else { .Session }
+    let id = e.info.id.clone()
+    let out = shown(e)
+    if at is .Some(i) { b.entries[i] = move e } else { b.entries.push(move e) }
+    try { write(b, dir)? } catch {
+        f => {
+            match before {
+                .Some(p) => {
+                    if p.info.storage == .Secure && p.token.len() > 0 { let _ = try Vault.set(id, p.token) }
+                    if at is .Some(i) { b.entries[i] = p.clone() }
+                }
+                .None => { let _ = try Vault.delete(id); let _ = try b.entries.pop() }
+            }
+            fail f
+        }
+    }
+    // Whatever was wrong with the old file, there is a good one now.
+    b.problem = ""
+    // An older token the Keychain wouldn't replace is of no use to anyone.
+    if out.storage == .Session { let _ = try Vault.delete(id) }
+    out
+}
+
+/// The accounts kept in `dir`, the app's data folder.
+pub layer Accounts.Live(move dir: str): Accounts needs { branchline.net.Net, branchline.diagnostics.Diagnostics, Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex(Book {})
+    // Held for a whole save or disconnect, network included, so they happen one at a time.
+    let turn: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
+    let gate: std.sync.Shared<Vec<branchline.net.Gate>> = gates()
+
+    fn list() -> Vec<branchline.remote.Connection> { std.sync.Shared.with_mutex(book, { mut b => load(mut b, dir); [shown(e) for e in b.entries] }) }
+    fn problem() -> str { std.sync.Shared.with_mutex(book, { mut b => load(mut b, dir); b.problem.clone() }) }
+
+    fn save(input: Input) -> branchline.remote.Connection fails { branchline.remote.Failure } {
+        std.sync.Shared.with_mutex(turn, { mut _held =>
+            let previous: Vec<Entry> = std.sync.Shared.with_mutex(book, { mut b =>
+                load(mut b, dir)
+                previous_of(b, input.id)?
+            })
+            // Checking a new login must not wait behind the old one's requests.
+            let e = vet(input, previous.get_cloned(0), branchline.net.Gate.new(1))?
+            std.sync.Shared.with_mutex(book, { mut b => keep(mut b, move e, dir)? })
+        })
+    }
+
+    fn verify(id: str) -> branchline.remote.Connection fails { branchline.remote.Failure } {
+        let e = std.sync.Shared.with_mutex(book, { mut b => load(mut b, dir); connected(b, id)? })
+        let answer: Result<Person, branchline.remote.Failure> = gate.with({ g => try whoami(e, g[e.gate]) })
+        let who = match move answer { .Ok(p) => move p, .Err(f) => fail f }
+        if who.id != e.info.account_id || !who.active { fail refuse("The account identity changed. Reconnect this account.") }
+        shown(e)
+    }
+
+    fn disconnect(id: str) fails { branchline.remote.Failure } {
+        std.sync.Shared.with_mutex(turn, { mut _held =>
+            std.sync.Shared.with_mutex(book, { mut b =>
+                load(mut b, dir)
+                if b.find(id) is .Some(i) {
+                    if (try Vault.delete(id)) is .Err(.Refused) && b.entries[i].info.storage == .Secure {
+                        fail refuse("The token couldn't be removed from the Keychain. Unlock the Keychain and try again.")
+                    }
+                    b.entries[i].token = ""
+                }
+            })
+        })
+        branchline.net.Net.stop(.Some(id.clone()))
+    }
+
+    fn login(id: str) -> branchline.remote.Login fails { branchline.remote.Failure } {
+        let e = std.sync.Shared.with_mutex(book, { mut b => load(mut b, dir); connected(b, id)? })
+        branchline.remote.Login { email: e.info.email.clone(), token: e.token.clone() }
+    }
+
+    fn call(id: str, call: branchline.net.Call) -> branchline.net.Answer fails { branchline.remote.Failure } {
+        let e = std.sync.Shared.with_mutex(book, { mut b => load(mut b, dir); connected(b, id)? })
+        let answer: Result<branchline.net.Answer, branchline.remote.Failure> = gate.with({ g => try branchline.net.fetch(site_of(e), g[e.gate], call) })
+        match move answer { .Ok(a) => move a, .Err(f) => fail f }
+    }
+}
+
+/// For tests: these accounts, all connected, each with the token `test-token`.
+pub layer Accounts.Fixed(move connections: Vec<branchline.remote.Connection>): Accounts needs { branchline.net.Net, branchline.diagnostics.Diagnostics, std.sys.Clock, std.sys.Random } {
+    let gate: std.sync.Shared<Vec<branchline.net.Gate>> = gates()
+
+    fn list() -> Vec<branchline.remote.Connection> { [shown(e) for e in fixed(connections).entries] }
+    fn problem() -> str { "" }
+    fn save(input: Input) -> branchline.remote.Connection fails { branchline.remote.Failure } { fail refuse("These accounts are fixed.") }
+    fn verify(id: str) -> branchline.remote.Connection fails { branchline.remote.Failure } { shown(connected(fixed(connections), id)?) }
+    fn disconnect(id: str) fails { branchline.remote.Failure } { fail refuse("These accounts are fixed.") }
+    fn login(id: str) -> branchline.remote.Login fails { branchline.remote.Failure } {
+        let e = connected(fixed(connections), id)?
+        branchline.remote.Login { email: e.info.email.clone(), token: e.token.clone() }
+    }
+    fn call(id: str, call: branchline.net.Call) -> branchline.net.Answer fails { branchline.remote.Failure } {
+        let e = connected(fixed(connections), id)?
+        let answer: Result<branchline.net.Answer, branchline.remote.Failure> = gate.with({ g => try branchline.net.fetch(site_of(e), g[e.gate], call) })
+        match move answer { .Ok(a) => move a, .Err(f) => fail f }
+    }
+}
+
+priv fn fixed(connections: Vec<branchline.remote.Connection>) -> Book {
+    let b = Book { loaded: true }
+    for c in connections { b.entries.push(Entry { info: c.clone(), token: "test-token", gate: b.entries.len() % GATES }) }
+    b
+}

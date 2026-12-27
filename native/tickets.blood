@@ -1,0 +1,137 @@
+/// Rules for Jira tickets, without any I/O: keys in branch names, which ticket a review uses, links,
+/// and the suggestions Jira offers. From `shared/jira.ts` and `jira-ticket-service.ts`.
+namespace branchline.tickets
+
+priv fn refuse(message: str) -> branchline.remote.Failure { branchline.remote.Failure.new(message) }
+
+/// Where a key starting at `from` ends, or `.None` when there is none.
+priv fn key_end(s: str, from: u64) -> Option<u64> {
+    let i = from
+    if i >= s.len() || !std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) <= '9' { return .None }
+    while i < s.len() && std.text.is_ascii_alnum(s.byte(i)) { i += 1 }
+    if i + 1 >= s.len() || s.byte(i) != '-' || s.byte(i + 1) < '1' || s.byte(i + 1) > '9' { return .None }
+    i += 1
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    .Some(i)
+}
+
+/// Whether `s` is a whole key such as `APP-123`, in either case.
+pub fn is_key(s: str) -> bool { s.len() <= 128 && key_end(s, 0) == .Some(s.len()) }
+
+/// The first whole key in a branch name such as `feature/app-123-comments`, in capitals.
+pub fn key_in_branch(branch: str) -> Option<str> {
+    for i in 0..branch.len() { if branch.byte(i) <= ' ' || branch.byte(i) == 127 { return .None } }
+    for i in 0..branch.len() {
+        if i > 0 && !is_break(branch.byte(i - 1)) { continue }
+        if key_end(branch, i) is .Some(end) && (end == branch.len() || is_break(branch.byte(end))) { return .Some(std.text.ascii_upper_str(branch[i..end].clone())) }
+    }
+    .None
+}
+
+priv fn is_break(c: u8) -> bool { c == '/' || c == '_' || c == '-' }
+
+/// A ticket's page under a Jira address, which may have a path of its own.
+pub fn ticket_url(base_url: str, key: str) -> str fails { branchline.remote.Failure } {
+    let base = try { branchline.store.jira_base_url(base_url)? } catch { branchline.store.Refused { message } => fail refuse(message) }
+    if base.len() == 0 { fail refuse("Set your Jira base URL in Settings before opening a ticket.") }
+    if !is_key(key) { fail refuse("Choose a valid Jira ticket key.") }
+    "$base/browse/${std.text.ascii_upper_str(key)}"
+}
+
+// ---- Which ticket a review uses ----
+
+/// What the user typed as a review's ticket. Nothing goes back to the branch's own ticket.
+pub fn typed(text: str) -> branchline.integrations.Ticket fails { branchline.remote.Failure } {
+    let key = text.trim()
+    if key.len() == 0 { return .Detected }
+    if !is_key(key) { fail refuse("Enter a Jira issue key such as APP-123.") }
+    .Chosen { key: std.text.ascii_upper_str(key) }
+}
+
+/// What still holds of a choice made on Current once `branch` is checked out: a ticket chosen on
+/// one branch says nothing about another. Save the answer when it differs from `choice`.
+/// `last_branch` is the review's saved branch, for a choice that doesn't say where it was made.
+pub fn settle(choice: branchline.integrations.TicketChoice, branch: str, last_branch: str) -> branchline.integrations.TicketChoice {
+    if choice.ticket == .Detected || (choice.branch ?? last_branch) != branch { return branchline.integrations.TicketChoice {} }
+    branchline.integrations.TicketChoice { ticket: choice.ticket.clone(), branch: .Some(branch.clone()) }
+}
+
+/// The ticket of a review of `branch`: the chosen one, none if it was cleared, else the branch's.
+/// For Current, `branch` is what is checked out now and `ticket` has been through [[settle]].
+pub fn ticket_of(ticket: branchline.integrations.Ticket, branch: str) -> Option<str> {
+    match ticket {
+        .Detected => key_in_branch(branch)
+        .Cleared => .None
+        .Chosen { key } => .Some(std.text.ascii_upper_str(key))
+    }
+}
+
+@derive(Eq, Show)
+pub struct Link { pub key: str, pub url: str }
+
+/// Where a ticket opens: at the project's Jira account, or else at the address in Settings.
+/// `.None` when there is no ticket or no address. It needs no token.
+pub fn link(settings: branchline.remote.ProjectSettings, accounts: Vec<branchline.remote.Connection>, base_url: str, key: Option<str>) -> Option<Link> fails { branchline.remote.Failure } {
+    let base = base_url.clone()
+    if settings.jira_connection_id is .Some(id) {
+        base = ""
+        for a in accounts { if a.id == id && a.kind == .Jira { base = a.site_url.clone() ?? "" } }
+        if base.len() == 0 { fail refuse("The project’s Jira account is unavailable. Choose its Jira connection in Project integrations.") }
+    }
+    let .Some(k) = key else { return .None }
+    if base.trim().len() == 0 { return .None }
+    .Some(Link { key: std.text.ascii_upper_str(k), url: ticket_url(base, k)? })
+}
+
+// ---- Suggestions ----
+
+/// The most tickets shown in each group.
+priv const SHOWN: u64 = 20
+priv const MAX_TITLE: u64 = 1000
+
+/// Whether a search's first result should be picked already: yes for words, no for a typed key.
+pub fn picks_first(query: str) -> bool { let q = query.trim(); q.len() > 0 && !is_key(q) }
+
+priv fn has(tickets: Vec<branchline.remote.Ticket>, key: str) -> bool { tickets.any { t => t.key == key } }
+
+/// Reads what Jira's ticket picker answered. `searching` is false when nothing was typed, and then
+/// only recent tickets are wanted. An odd answer fails rather than looking empty.
+pub fn suggestions(v: std.json.Value, searching: bool) -> branchline.remote.Suggestions fails { branchline.remote.Failure } {
+    let odd = refuse("Jira returned an incomplete ticket suggestion list. Refresh and try again.")
+    let recent: Vec<branchline.remote.Ticket> = []
+    let matches: Vec<branchline.remote.Ticket> = []
+    let .Some(sections) = v.get_view("sections") else { fail odd }
+    if !sections.is_array() { fail odd }
+    for i in 0..sections.len() {
+        let .Some(section) = sections.at_view(i) else { fail odd }
+        let name = std.text.ascii_lower_str(branchline.net.word(section, "id"))
+        let is_recent = name == "hs" || name == "historysearch"
+        if !is_recent && name != "cs" && name != "currentsearch" { fail odd }
+        let .Some(issues) = section.get_view("issues") else { fail odd }
+        if !issues.is_array() { fail odd }
+        for j in 0..issues.len() {
+            let .Some(issue) = issues.at_view(j) else { fail odd }
+            let key = std.text.ascii_upper_str(branchline.net.word(issue, "key"))
+            if !is_key(key) { fail odd }
+            // Jira's other text fields carry its highlighting markup.
+            let title = ""
+            if issue.get_view("summaryText") is .Some(t) && !t.is_null() { title = t.as_str() ?? fail odd }
+            if title.trim().len() == 0 { title = key.clone() }
+            let ticket = branchline.remote.Ticket { key: key.clone(), title: clipped(title) }
+            if is_recent { if !has(recent, key) { recent.push(move ticket) } } else if !has(matches, key) { matches.push(move ticket) }
+        }
+    }
+    recent.truncate(SHOWN)
+    if !searching { matches.clear() }
+    matches.retain { t => !has(recent, t.key) }
+    matches.truncate(SHOWN)
+    branchline.remote.Suggestions { recent, matches }
+}
+
+/// The first `MAX_TITLE` characters.
+priv fn clipped(title: str) -> str {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < title.len() && n < MAX_TITLE { at += std.text.decode_char(title, at).len; n += 1 }
+    title[0..at].clone()
+}

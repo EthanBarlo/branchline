@@ -1,0 +1,47 @@
+/// The Mac side itself is tested by `mac/check.sh`; this covers what Blood makes of it.
+namespace branchline.shell
+
+test "the window's place is remembered, and nonsense isn't used" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        assert remembered("/data") is .None
+        let p = Place { x: -1200.0, y: 40.5, w: 1280.0, h: 820.0 }
+        assert remember("/data", p) && remembered("/data") == .Some(p)
+        for bad in ["", "{", "{\"x\":0,\"y\":0,\"w\":5,\"h\":820}", "{\"x\":1e300,\"y\":0,\"w\":1280,\"h\":820}", "{\"x\":0,\"y\":0,\"w\":1280,\"h\":99999}"] {
+            std.sys.write_text("/data/window.json", bad)?
+            assert remembered("/data") is .None
+        }
+        let spec = window(.Some(p), 1500.0, 980.0, false, true)
+        assert spec.theme is .Light && spec.kind is .Standard { initial_origin: .Some(_), .. }
+        assert window(.None, 1500.0, 980.0, true, false).theme is .Dark
+    }
+}
+
+test "the theme setting wins over the system's" {
+    let light = Look { visible: true, focused: true, dark: false, full_screen: false, closed: false }
+    let night = Look { dark: true, ..light }
+    assert dark(.System, night) && !dark(.System, light) && dark(.Dark, light) && !dark(.Light, night)
+}
+
+test "the Mac side answers with nothing to report and no window" {
+    provide { Native, Held } {
+        assert next() is .None && place(0) is .None
+        let l = look(0)
+        assert !l.visible && !l.focused && !l.full_screen && !l.closed
+        set_menu(Menu { back: true })
+        assert text(0, 5) == ""
+    }
+}
+
+test "one copy holds a data folder until it lets go" {
+    provide { std.sys.Host } { provide { Native } {
+        let t = std.r#test.TempDir.with_prefix("branchline-shell")?
+        let dir = "${t.path()}/data"
+        defer std.r#test.TempDir.close(move t)?
+        assert claim(dir, "") == .Ours
+        assert std.sys.Fs.exists(std.path.join(dir, "running.lock"))?
+        release()
+        assert claim(dir, "") == .Ours
+        release()
+    } }
+}

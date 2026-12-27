@@ -1,0 +1,99 @@
+/// Ports the mapping cases of `tests/providers.test.ts`.
+namespace branchline.mapping
+
+priv fn at(folder: str, slug: str) -> branchline.remote.Mapping {
+    branchline.remote.Mapping { relative_path: folder.clone(), workspace: "team", repo_slug: slug.clone() }
+}
+
+priv fn refusal(mappings: Vec<branchline.remote.Mapping>) -> str { try { validate(mappings)?; "" } catch { e => e.message.clone() } }
+
+test "Bitbucket addresses name a repository and every other host is ignored" {
+    let home: Option<Home> = .Some(Home { workspace: "team", repo_slug: "repo" })
+    for a in ["git@bitbucket.org:team/repo.git", "bitbucket.org:team/repo", "https://user:private@bitbucket.org/team/repo.git", "https://bitbucket.org/team/repo/", "ssh://git@bitbucket.org:22/team/repo.git", "GIT@Bitbucket.org:team/repo.git"] {
+        assert parse_remote(a) == home
+    }
+    for a in ["https://bitbucket.org.attacker.example/team/repo.git", "https://attacker.example/bitbucket.org:team/repo", "http://bitbucket.org/team/repo", "https://bitbucket.org:8443/team/repo", "https://bitbucket.org/team/repo?x=1", "https://bitbucket.org/team", "https://bitbucket.org/team/repo/more", "git@bitbucket.org:team/../repo", "git@github.com:team/repo.git", "/tmp/repo", "", "git@bitbucket.org:team/repo.git\n"] {
+        assert parse_remote(a) is .None
+    }
+}
+
+test "mappings refuse unsafe paths, duplicates and a parent that doesn't match" {
+    assert refusal([at(".", "repo"), at("packages/core", "core")]) == ""
+    assert refusal([at("../escape", "repo")]).contains("safe relative path")
+    assert refusal([at(".", "../repo")]).contains("safe relative path")
+    assert refusal([at(".", "repo"), at("child", "REPO")]).contains("only be mapped once")
+    assert refusal([at("child", "a"), at("child", "b")]).contains("only be mapped once")
+    let child = at("child", "repo")
+    child.parent_relative_path = .Some("other")
+    child.submodule_path = .Some("child")
+    assert refusal([child.clone()]).contains("parent mapping")
+    child.parent_relative_path = .Some(".")
+    assert refusal([child.clone()]) == ""
+    child.submodule_path = .None
+    assert refusal([child.clone()]).contains("parent mapping")
+    let named = at(".", "repo")
+    named.uuid = .Some("{11111111-1111-1111-1111-111111111111}")
+    assert refusal([named.clone()]) == ""
+    named.uuid = .Some("nonsense")
+    assert refusal([named.clone()]).contains("UUID")
+    let many: Vec<branchline.remote.Mapping> = []
+    for i in 0..201 { many.push(at("r$i", "r$i")) }
+    assert refusal(many).contains("at most 200")
+}
+
+test "remotes are read from Git config the way Git reads them" {
+    let text = "[core]\n\turl = no\n[remote \"origin\"]\n\tfetch = +refs/heads/*\n\tURL = \"git@bitbucket.org:team/repo.git\" ; note\n[Remote \"a \\\"b\\\"\"] url = https://bitbucket.org/team/\\\nother.git # x\n[branch \"main\"]\n\turl = no\n"
+    let found = remotes(text)
+    assert found.len() == 2 && found[0] == (Remote { name: "origin", url: "git@bitbucket.org:team/repo.git" })
+    assert found[1] == (Remote { name: "a \"b\"", url: "https://bitbucket.org/team/other.git" })
+    assert home_of(text) == .Some(Home { workspace: "team", repo_slug: "repo" })
+    // Without `origin`, one Bitbucket remote is a clear answer and two are not.
+    let one = "[remote \"up\"]\nurl = git@bitbucket.org:team/one.git\n[remote \"gh\"]\nurl = git@github.com:team/x.git\n"
+    assert home_of(one) == .Some(Home { workspace: "team", repo_slug: "one" })
+    assert home_of("$one[remote \"b\"]\nurl = git@bitbucket.org:team/two.git\n") is .None
+}
+
+priv fn run(dir: str, words: Vec<str>) needs { std.test.Asserts, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = dir.clone()
+    for w in ["-c", "protocol.file.allow=always", "-c", "user.name=Test", "-c", "user.email=test@example.com"] { cmd.args.push(w.clone()) }
+    for w in words { cmd.args.push(w.clone()) }
+    cmd.env = .Some(["PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}", "HOME=$dir", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"])
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is .Code(0)
+}
+
+test "discovery reads the root and initialised submodules and changes nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mapping")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        for name in ["core", "leaf", "app"] {
+            std.sys.Fs.make_dir_all("$base/$name")?
+            run("$base/$name", ["init", "-q", "-b", "main"])?
+            std.sys.write_text("$base/$name/a.txt", "hello\n")?
+            run("$base/$name", ["add", "a.txt"])?
+            run("$base/$name", ["commit", "-qm", "first"])?
+        }
+        let app = "$base/app"
+        assert discover(app)?.len() == 0
+        run("$base/core", ["submodule", "add", "-q", "$base/leaf", "deep/leaf"])?
+        run("$base/core", ["commit", "-qam", "leaf"])?
+        run(app, ["submodule", "add", "-q", "$base/core", "packages/core"])?
+        run(app, ["submodule", "add", "-q", "$base/leaf", "gone"])?
+        run(app, ["submodule", "update", "-q", "--init", "--recursive"])?
+        run(app, ["submodule", "deinit", "-q", "-f", "gone"])?
+        run(app, ["remote", "add", "origin", "git@bitbucket.org:team/repo.git"])?
+        run("$app/packages/core", ["remote", "set-url", "origin", "https://bitbucket.org/team/core.git"])?
+        run("$app/packages/core/deep/leaf", ["remote", "set-url", "origin", "git@bitbucket.org:team/leaf.git"])?
+        let index = std.sys.Fs.read("$app/.git/index")?
+        let found = discover("$app/packages/..")?
+        assert found.len() == 3
+        assert found[0] == at(".", "repo")
+        assert found[1].relative_path == "packages/core" && found[1].repo_slug == "core"
+        assert found[1].parent_relative_path == .Some(".") && found[1].submodule_path == .Some("packages/core")
+        assert found[2].relative_path == "packages/core/deep/leaf" && found[2].submodule_path == .Some("deep/leaf")
+        assert std.sys.Fs.read("$app/.git/index")? == index
+        assert (try discover("/nowhere/at/all")) is .Err(_)
+    }
+}

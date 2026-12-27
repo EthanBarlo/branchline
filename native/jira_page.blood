@@ -1,0 +1,257 @@
+/// Jira's own website in a panel of the app's window, from `electron/integrations/jira/jira-browser*.ts`
+/// and `src/features/jira/browser`. `mac/web.m` holds the page; nothing in it can reach the app.
+/// The app draws the toolbar. All of this runs on the window's thread.
+namespace branchline.jira_page
+
+/// The one rule for which addresses may load, shared with the page itself. Any thread.
+pub shareable extern service Rule { priv fn allowed(url: [u8]) -> u32 = "branchline_web_allowed" }
+
+pub extern service Web {
+    priv fn open(host: u64, store: [u8], url: [u8]) -> u64 = "branchline_web_open"
+    priv fn place(page: u64, x: f64, y: f64, w: f64, h: f64, shown: u32) = "branchline_web_place"
+    priv fn act(page: u64, what: u32) = "branchline_web_act"
+    priv fn state(page: u64, mut len: u64) -> u64 = "branchline_web_state"
+    priv fn clear(store: [u8]) = "branchline_web_clear"
+}
+
+/// HTTPS without a login in the address. Sign-in may pass through any such site.
+pub fn allowed(url: str) -> bool needs { Rule } { Rule.allowed(url) == 1 }
+
+/// A ticket on a saved connection's site.
+@derive(Eq, Show)
+pub struct Target { pub account: str, pub site: str, pub url: str, pub key: str, pub label: str }
+
+/// The website's own store for a connection, as a UUID. The id itself never becomes a file name.
+pub fn store_of(account: str) -> str fails { branchline.remote.Failure } {
+    if account.trim().is_empty() || account.len() > 512 { fail branchline.remote.Failure.new("Choose a saved Jira connection before opening the Jira browser.") }
+    let h = std.crypto.sha256("branchline-jira-$account")
+    let out = ""
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        // The version and variant bits every UUID carries.
+        let b: u8 = if i == 6 { h[i] % 16 + 0x80 } else if i == 8 { h[i] % 64 + 0x80 } else { h[i] }
+        let two: Vec<u8> = [std.enc.hex_digit_lower((b / 16).to_u64()), std.enc.hex_digit_lower((b % 16).to_u64())]
+        out.push(std.text.from_utf8(two) ?? "")
+    }
+    out
+}
+
+/// `APP-123`. `loose` also takes the forms self-hosted sites use, as `jira-browser-policy.ts` does.
+pub fn valid_key(key: str, loose: bool) -> bool {
+    let dash = key.find("-") ?? return false
+    if dash == 0 || dash + 1 == key.len() { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        let letter = c >= 'A' && c <= 'Z' || loose && c >= 'a' && c <= 'z'
+        let digit = c >= '0' && c <= '9'
+        let fine = if i == 0 { letter } else if i < dash { letter || digit || loose && c == '_' } else if i == dash { true } else { digit }
+        if !fine { return false }
+    }
+    loose || key.byte(dash + 1) != '0'
+}
+
+/// The first address must be exactly the ticket's own page on the saved site.
+pub fn check(t: Target) needs { Rule } fails { branchline.remote.Failure } {
+    if !allowed(t.site) || !allowed(t.url) { fail branchline.remote.Failure.new("The Jira browser only opens HTTPS addresses without embedded credentials.") }
+    if !valid_key(t.key, true) { fail branchline.remote.Failure.new("The ticket must belong to the configured Jira site.") }
+    let end = t.site.len()
+    while end > 0 && t.site.byte(end - 1) == '/' { end -= 1 }
+    if t.url != "${t.site[0..end]}/browse/${t.key}" { fail branchline.remote.Failure.new("The Jira browser requires the ticket link from the saved connection.") }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Phase { Open, Closing, Closed }
+
+/// The page as it is now.
+@derive(Eq, Show, std.Json)
+pub struct Page {
+    pub phase: Phase = .Closed
+    pub url: str = ""
+    /// `https://site`, for the toolbar. Empty before the first page answers.
+    pub origin: str = ""
+    pub title: str = ""
+    pub loading: bool = false
+    /// Of 100.
+    pub progress: u64 = 0
+    pub back: bool = false
+    pub forward: bool = false
+    pub focused: bool = false
+    pub error: str = ""
+    pub message: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Act {
+    Back
+    Forward
+    Reload
+    FocusPage
+    FocusApp
+    /// Asks first when the page has unsaved edits, so it may stay open.
+    Close
+    /// Closes without asking, for when the window goes away.
+    CloseNow
+    /// Asks, forgets the website's sign-in, and opens the ticket again.
+    ResetSignIn
+}
+
+pub fn act(page: u64, what: Act) needs { Web } {
+    let n: u32 = match what { .Back => 1, .Forward => 2, .Reload => 3, .FocusPage => 4, .FocusApp => 5, .Close => 6, .CloseNow => 7, .ResetSignIn => 8 }
+    Web.act(page, n)
+}
+
+/// Opens a ticket over the window and answers the page's id. It stays hidden until [[place]].
+pub fn open(host: u64, t: Target) -> u64 needs { Web, Rule } fails { branchline.remote.Failure } {
+    check(t)?
+    let page = Web.open(host, store_of(t.account)?, t.url)
+    if page == 0 { fail branchline.remote.Failure.new("The Jira viewer is not visible. Close it and try again.") }
+    page
+}
+
+/// Moves the page over a rectangle, in points from the window's top left. Call it every turn: it
+/// does nothing when nothing changed. Hide the page while the app draws anything over it.
+pub fn place(page: u64, x: f32, y: f32, w: f32, h: f32, shown: bool) needs { Web } {
+    Web.place(page, x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64(), if shown { 1 } else { 0 })
+}
+
+pub fn read(page: u64) -> Page needs { Web, branchline.shell.Held } {
+    let len: u64 = 0
+    let token = Web.state(page, mut len)
+    std.json.decode<Page>(branchline.shell.text(token, len)) ?? Page {}
+}
+
+/// Forgets a removed connection's website sign-in, closing its page. The answer comes later as
+/// `Cleared` or `Kept` from [[branchline.shell.next]], with [[store_of]] the account.
+pub fn clear(account: str) needs { Web } fails { branchline.remote.Failure } { Web.clear(store_of(account)?) }
+
+// ---- The dialog around the page ----
+
+@derive(Eq, Show)
+pub enum Next { Close, Details, Ticket { key: Option<str> } }
+
+/// What the app must do for the dialog. [[Session.run]] does the first two.
+@derive(Eq, Show)
+pub enum Ask {
+    Open
+    Close
+    /// Save the review's ticket, for the branch the dialog was opened on, then call [[Session.saved]].
+    Save { key: Option<str>, branch: str }
+    /// The dialog is finished. `details` shows the ticket's summary instead.
+    Done { details: bool }
+}
+
+pub struct Session {
+    pub ticket: Option<str>
+    /// The ticket field's text.
+    pub typed: str
+    pub ticket_problem: str = ""
+    /// Why the page couldn't open.
+    pub problem: str = ""
+    pub saving: bool = false
+    pub id: u64 = 0
+    pub page: Page = Page {}
+    pub asks: Vec<Ask> = []
+    priv next: Option<Next> = .None
+    priv opened_on: str
+    priv branch: str
+}
+
+pub fn Session.new(ticket: Option<str>, branch: str) -> Session {
+    let s = Session { ticket: ticket.clone(), typed: ticket.clone() ?? "", opened_on: branch.clone(), branch: branch.clone() }
+    if ticket is .Some(_) { s.asks.push(.Open) }
+    s
+}
+
+pub fn Session.closing(s: Session) -> bool { s.next is .Some(_) }
+
+/// Closes the page if it is open, asking about unsaved edits, and then does `next`.
+priv fn go(mut s: Session, move next: Next) {
+    if s.saving || s.next is .Some(_) { return }
+    s.next = .Some(move next)
+    if s.id == 0 { arrive(mut s) } else { s.asks.push(.Close) }
+}
+
+/// The page is gone, so whatever waited for that can happen.
+priv fn arrive(mut s: Session) {
+    s.id = 0
+    s.page = Page {}
+    let next: Next = std.mem.replace(mut s.next, .None) ?? .Close
+    match move next {
+        .Close => s.asks.push(.Done { details: false })
+        .Details => s.asks.push(.Done { details: true })
+        .Ticket { key } => {
+            if s.branch != s.opened_on { s.asks.push(.Done { details: false }); return }
+            s.saving = true
+            s.asks.push(.Save { key: move key, branch: s.opened_on.clone() })
+        }
+    }
+}
+
+pub fn Session.close(mut s: Session, details: bool) { go(mut s, if details { .Details } else { .Close }) }
+
+/// Links the review to the typed ticket, or to none.
+pub fn Session.set_ticket(mut s: Session, key: Option<str>) {
+    if s.branch != s.opened_on { go(mut s, .Close); return }
+    let want = std.text.ascii_upper_str((key ?? "").trim())
+    if !want.is_empty() && !valid_key(want, false) { s.ticket_problem = "Enter a Jira issue key such as APP-123."; return }
+    s.ticket_problem = ""
+    go(mut s, .Ticket { key: if want.is_empty() { .None } else { .Some(want) } })
+}
+
+/// Answers `Ask.Save`. On failure the old ticket's page comes back.
+pub fn Session.saved(mut s: Session, ticket: Option<str>, problem: str) {
+    s.saving = false
+    s.ticket_problem = problem.clone()
+    if problem.is_empty() { s.ticket = ticket.clone(); s.typed = ticket.clone() ?? "" }
+    if s.branch != s.opened_on { s.asks.push(.Done { details: false }) } else if s.ticket is .Some(_) { s.asks.push(.Open) }
+}
+
+/// The review's branch moved on, so this ticket may be the wrong one: close, once. A user who
+/// chose to stay isn't asked again.
+pub fn Session.on_branch(mut s: Session, branch: str) {
+    if s.branch == branch { return }
+    s.branch = branch.clone()
+    go(mut s, .Close)
+}
+
+pub fn Session.opened(mut s: Session, id: u64) { s.id = id; s.problem = "" }
+pub fn Session.failed(mut s: Session, why: str) { s.problem = why.clone() }
+
+/// Takes the page's latest state.
+pub fn Session.saw(mut s: Session, move page: Page) {
+    if s.id == 0 { return }
+    let was = s.page.phase
+    if page.phase == .Closed { arrive(mut s); return }
+    // They chose to stay.
+    if was == .Closing && page.phase == .Open { s.next = .None }
+    s.page = move page
+}
+
+/// Opens and closes the page as asked, leaving `Save` and `Done` for the app. Call every turn.
+pub fn Session.run(mut s: Session, host: u64, target: Option<Target>) needs { Web, Rule, branchline.shell.Held } {
+    let left: Vec<Ask> = []
+    for a in std.mem.replace(mut s.asks, []) {
+        match a {
+            .Open => if target is .Some(t) {
+                match move (try open(host, t)) {
+                    .Ok(id) => s.opened(id)
+                    .Err(e) => s.failed(e.message)
+                }
+            } else { left.push(.Open) }
+            .Close => act(s.id, .Close)
+            _ => left.push(a.clone())
+        }
+    }
+    for a in s.asks { left.push(a.clone()) }
+    s.asks = move left
+    if s.id != 0 { s.saw(read(s.id)) }
+}
+
+/// The words in the empty panel while there is no page to show.
+pub fn Session.words(s: Session) -> str {
+    if !s.problem.is_empty() { return s.problem.clone() }
+    if s.saving { return "Updating ticket…" }
+    if s.next is .Some(_) { return "Closing Jira…" }
+    if s.ticket is .Some(k) { "Opening $k…" } else { "Choose a Jira ticket" }
+}

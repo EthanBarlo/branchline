@@ -1,0 +1,64 @@
+/// Ports `tests/integration-diagnostics.test.ts`. The request side of it is in `net_tests.blood`.
+namespace branchline.diagnostics
+
+priv const SECRET: str = "private-token-do-not-log"
+priv const ID: str = "12345678-1234-1234-1234-123456789012"
+
+test "endpoint templates hide accounts, repositories, branches, files and queries" {
+    let bb = "https://api.bitbucket.org"
+    let root = "/2.0/repositories/$SECRET/$SECRET"
+    let base = "/2.0/repositories/:workspace/:repository"
+    assert endpoint(bb, "$root/pullrequests?token=$SECRET").text() == "$base/pullrequests"
+    assert endpoint(bb, "$root/pullrequests/17/comments/$SECRET").text() == "$base/pullrequests/17/comments/:comment"
+    assert endpoint(bb, "$root/refs/branches/private/branch").text() == "$base/refs/branches/:branch"
+    assert endpoint(bb, "$root/src/$SECRET/private/file.ts").text() == "$base/src/:revision/:path"
+    assert endpoint(bb, "$root/pullrequests/17/merge/task-status/$SECRET").text() == "$base/pullrequests/17/merge/task-status/:task"
+    assert endpoint(bb, "$root/file-conflicts/$SECRET?x").text() == "$base/file-conflicts/:revision"
+    assert endpoint(bb, "/2.0/user").text() == "/2.0/user"
+    assert endpoint(bb, "/private/$SECRET").text() == "/:unknown" && endpoint(bb, "$root/pullrequests/$SECRET").text() == "/:unknown"
+    let jira = "https://api.atlassian.com"
+    assert endpoint(jira, "/ex/jira/$SECRET/rest/api/3/issue/SECRET-123?fields=$SECRET").text() == "/ex/jira/:site/rest/api/3/issue/:issue"
+    assert endpoint(jira, "/ex/jira/$SECRET/rest/api/3/issue/picker?query=$SECRET").text() == "/ex/jira/:site/rest/api/3/issue/picker"
+    assert endpoint("https://$SECRET.atlassian.net", "/_edge/tenant_info").text() == "/_edge/tenant_info"
+    assert endpoint("https://attacker.example", "/2.0/user").text() == "/:unknown"
+}
+
+test "each event is one line, and an id that isn't opaque is left out" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("diagnostics")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("logs/$FILE")?
+        provide { Diagnostics.File(path.clone(), MAX_BYTES) } {
+            for id in [SECRET, ID] {
+                Diagnostics.record(.Http { provider: .Some(.Bitbucket), id: ID, method: "GET", endpoint: endpoint("https://api.bitbucket.org", "/private/$SECRET"), outcome: .RateLimited, status: 429, ms: .Some(12), provider_id: id.clone() })
+            }
+            Diagnostics.record(.BadPullRequest { reading: .List, id: .Some(3), issues: [Issue { field: .SourceHash, kind: "string", reason: .UnsupportedLength, length: .Some(12) }] })
+            Diagnostics.record(.CommitResolved { reading: .Detail, id: 3, field: .SourceHash, length: 12 })
+        }
+        let text = std.sys.Fs.read_text(path)?
+        assert !text.contains(SECRET)
+        let lines = text.trim().split("\n")
+        assert lines.len() == 4 && lines[0].contains("\"event\":\"http\",\"provider\":\"bitbucket\",\"requestId\":\"$ID\",\"method\":\"GET\",\"endpoint\":\"/:unknown\",\"outcome\":\"rate_limited\",\"status\":429,\"durationMs\":12}")
+        assert lines[1].ends_with("\"providerRequestId\":\"$ID\"}")
+        assert lines[2].contains("\"operation\":\"list\",\"pullRequestId\":3,\"issues\":[{\"field\":\"source.commit.hash\",\"type\":\"string\",\"reason\":\"unsupported_length\",\"length\":12}]")
+        assert lines[3].contains("\"event\":\"pull_request_commit_resolved\",\"operation\":\"detail\",\"pullRequestId\":3,\"field\":\"source.commit.hash\",\"length\":12}")
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+    }
+}
+
+test "the log turns over at its limit and a log that can't be written harms nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("diagnostics")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join(FILE)?
+        provide { Diagnostics.File(path.clone(), 1024) } { for _i in 0..40 { Diagnostics.record(.Started) } }
+        for file in [path.clone(), "$path.1"] {
+            let st = std.sys.Fs.stat(file)?
+            assert st.len > 0 && st.len <= 1024 && st.mode & 0o777 == 0o600
+            for line in std.sys.Fs.read_text(file)?.trim().split("\n") { assert line.contains("\"event\":\"session_started\"") }
+        }
+        // The folder itself is in the way.
+        provide { Diagnostics.File(t.path().clone(), 1024) } { Diagnostics.record(.Started) }
+        assert std.sys.Fs.exists(path)?
+    }
+}

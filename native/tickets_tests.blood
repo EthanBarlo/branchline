@@ -1,0 +1,67 @@
+/// Ports `tests/jira.test.ts` and the rules in `tests/jira-ticket-service.test.ts` and
+/// `tests/jira-picker.test.ts`.
+namespace branchline.tickets
+
+test "keys are found in the usual branch names" {
+    let found: Vec<(str, str)> = [
+        ("APP-123", "APP-123"), ("feature/APP-123-add-comments", "APP-123"), ("feature/app-123-add-comments", "APP-123"), ("bugfix_APP-123_save-review", "APP-123")
+        ("feature-APP-123-save-review", "APP-123"), ("refs/heads/team/api2-42-review", "API2-42"), ("release/APP-123/implementation", "APP-123")
+        ("feature/app-123-related-OPS-456", "APP-123"), ("feature/7APP-123/APP-456x/OPS-789-fix", "OPS-789")
+    ]
+    for f in found { assert key_in_branch(f.0) == .Some(f.1.clone()) }
+    for b in ["", "main", "feature/no-ticket", "feature/123-456", "feature/7APP-123", "feature/APP-123x", "feature/APP-", "feature/APP-12x34", "feature/APP-0", "feature/APP-0123", "APP-123\n", "APP-123\u{2028}", "feature/APP-123\t-other"] { assert key_in_branch(b) is .None }
+}
+
+test "links keep the site's path and refuse a bad key or address" {
+    assert ticket_url("https://jira.example.com/", "APP-123")? == "https://jira.example.com/browse/APP-123"
+    assert ticket_url("https://jira.example.com/jira///", "api2-42")? == "https://jira.example.com/jira/browse/API2-42"
+    assert ticket_url("http://jira.example.com:8080/jira", "OPS-789")? == "http://jira.example.com:8080/jira/browse/OPS-789"
+    for key in ["", "feature/APP-123", "APP-123/more", "../APP-123", "APP-123?redirect=elsewhere", "APP-123#fragment", "APP-123x", "7APP-123", "APP-0", "APP-0123", "APP-123\n"] { assert (try ticket_url("https://jira.example.com", key)) is .Err(_) }
+    for base in ["", "   ", "jira.example.com", "javascript:alert(1)", "https://alice@jira.example.com", "https://jira.example.com?redirect=elsewhere"] { assert (try ticket_url(base, "APP-123")) is .Err(_) }
+}
+
+test "a chosen ticket wins, a cleared one stays cleared, and otherwise the branch decides" {
+    assert ticket_of(.Detected, "feature/app-1") == .Some("APP-1") && ticket_of(.Cleared, "feature/app-1") is .None && ticket_of(.Chosen { key: "OPS-2" }, "feature/app-1") == .Some("OPS-2")
+    assert typed(" app-7 ")? == .Chosen { key: "APP-7" } && typed("  ")? == .Detected && (try typed("APP")) is .Err(_)
+    let on_a = branchline.integrations.TicketChoice { ticket: .Chosen { key: "OPS-2" }, branch: .Some("a") }
+    assert settle(on_a, "a", "x") == on_a && settle(on_a, "b", "b") == (branchline.integrations.TicketChoice {})
+    // An older choice belongs to the branch the review was last saved with.
+    let older = branchline.integrations.TicketChoice { ticket: .Cleared }
+    assert settle(older, "a", "a") == (branchline.integrations.TicketChoice { ticket: .Cleared, branch: .Some("a") }) && settle(older, "b", "a").ticket == .Detected
+}
+
+test "a ticket opens at the project's account, or at the address in Settings" {
+    let site = branchline.remote.Connection { id: "j", kind: .Jira, label: "", email: "", account_id: "x", display_name: "", site_url: .Some("https://team.atlassian.net") }
+    let bound = branchline.remote.ProjectSettings { jira_connection_id: .Some("j") }
+    assert link(bound, [site.clone()], "https://other.example", .Some("app-1"))? == .Some(Link { key: "APP-1", url: "https://team.atlassian.net/browse/APP-1" })
+    assert (try link(bound, [], "https://other.example", .Some("APP-1"))) is .Err(_)
+    let free = branchline.remote.ProjectSettings {}
+    assert link(free, [site.clone()], "https://jira.example/team/", .Some("APP-1"))? == .Some(Link { key: "APP-1", url: "https://jira.example/team/browse/APP-1" })
+    assert link(free, [], "", .Some("APP-1"))? is .None && link(free, [], "https://jira.example", .None)? is .None
+}
+
+priv fn read(text: str, searching: bool) -> branchline.remote.Suggestions fails { branchline.remote.Failure, std.json.Bad } { suggestions(std.json.Value.parse(text)?, searching)? }
+
+priv fn keys(tickets: Vec<branchline.remote.Ticket>) -> str { std.text.join([t.key.clone() for t in tickets], " ") }
+
+test "suggestions are plain text, without repeats, and never more than twenty of each" {
+    let history = read("{\"sections\":[{\"id\":\"hs\",\"label\":\"Historique\",\"issues\":[{\"key\":\"APP-1\",\"summaryText\":\"Ticket 1\"}]},{\"id\":\"cs\",\"issues\":[{\"key\":\"APP-3\"}]}]}", false)?
+    assert history == (branchline.remote.Suggestions { recent: [branchline.remote.Ticket { key: "APP-1", title: "Ticket 1" }] })
+    let both = read("{\"sections\":[{\"id\":\"currentSearch\",\"issues\":[{\"key\":\"APP-1\"},{\"key\":\"app-2\",\"summaryText\":\"Use <input> & quotes\",\"summary\":\"<script>\"},{\"key\":\"APP-3\",\"summary\":\"<b>x</b>\"},{\"key\":\"APP-2\"}]},{\"id\":\"historySearch\",\"issues\":[{\"key\":\"APP-1\"},{\"key\":\"APP-1\"},{\"key\":\"APP-4\",\"summaryText\":\"  \"}]}]}", true)?
+    assert keys(both.recent) == "APP-1 APP-4" && both.recent[1].title == "APP-4" && keys(both.matches) == "APP-2 APP-3"
+    assert both.matches[0].title == "Use <input> & quotes" && both.matches[1].title == "APP-3"
+    let many: Vec<str> = []
+    for i in 1..101 { many.push("{\"key\":\"APP-$i\",\"summaryText\":\"${"é".repeat(1500)}\"}") }
+    let list = std.text.join(many, ",")
+    let full = read("{\"sections\":[{\"id\":\"hs\",\"issues\":[$list]},{\"id\":\"cs\",\"issues\":[$list]}]}", true)?
+    assert full.recent.len() == 20 && full.matches.len() == 20 && full.matches[0].key == "APP-21" && full.matches[0].title == "é".repeat(1000)
+    assert read("{\"sections\":[]}", true)? == (branchline.remote.Suggestions {})
+    assert picks_first("fix login") && !picks_first("app-12") && !picks_first(" ")
+}
+
+test "an odd answer never passes for no suggestions" {
+    for text in ["null", "{}", "{\"sections\":null}", "{\"sections\":[null]}", "{\"sections\":[{}]}", "{\"sections\":[{\"id\":\"hs\"}]}", "{\"sections\":[{\"id\":\"hs\",\"issues\":{}}]}", "{\"sections\":[{\"id\":\"new\",\"issues\":[]}]}"] { assert (try suggestions(std.json.Value.parse(text)?, true)) is .Err(_) }
+    for issue in ["null", "{}", "{\"key\":\"../APP-1\"}", "{\"key\":\"APP-0\"}", "{\"key\":\"APP-1\",\"summaryText\":{}}", "{\"key\":\"APP-1\",\"summaryText\":42}"] {
+        assert (try suggestions(std.json.Value.parse("{\"sections\":[{\"id\":\"hs\",\"issues\":[$issue]}]}")?, true)) is .Err(_)
+    }
+}

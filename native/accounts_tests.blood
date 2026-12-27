@@ -1,0 +1,218 @@
+/// Ports the account cases of `tests/providers.test.ts`. Nothing here touches the real Keychain.
+namespace branchline.accounts
+
+priv const TOKEN: str = "very-private-token"
+
+priv fn user(id: str) -> branchline.net.Route { branchline.net.Route.new("GET https://api.bitbucket.org/2.0/user", "{\"uuid\":\"$id\",\"display_name\":\"User\"}") }
+priv fn myself(id: str) -> branchline.net.Route { branchline.net.Route.new("GET https://api.atlassian.com/ex/jira/*/rest/api/3/myself", "{\"accountId\":\"$id\",\"displayName\":\"Jira User\",\"active\":true}") }
+priv fn tenant(cloud: str) -> branchline.net.Route { branchline.net.Route.new("GET https://team.atlassian.net/_edge/tenant_info", "{\"cloudId\":\"$cloud\"}") }
+
+priv fn bitbucket() -> Input { Input { kind: .Bitbucket, email: "user@example.com", token: TOKEN } }
+priv fn jira() -> Input { Input { kind: .Jira, email: "user@example.com", token: TOKEN, site_url: "https://team.atlassian.net/" } }
+
+priv fn refusal(input: Input) -> str needs { Accounts } { try { let _ = Accounts.save(input)?; "" } catch { e => e.message.clone() } }
+priv fn lost(id: str) -> bool needs { Accounts } { try { let _ = Accounts.login(id)?; false } catch { e => e.message.contains("Reconnect") } }
+
+test "an account is checked, kept without its token on disk, and comes back after a restart" {
+    provide { std.sys.Host, branchline.diagnostics.Diagnostics.Off, Vault.Memory, branchline.net.Net.Scripted([user("{user}")]) } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("data")?
+        let file = std.path.join(dir, FILE)
+        let id: str = ""
+        provide { Accounts.Live(dir.clone()) } {
+            assert Accounts.list().len() == 0 && Accounts.problem() == ""
+            let info = Accounts.save(bitbucket())?
+            id = info.id.clone()
+            assert info.account_id == "{user}" && info.label == "User" && info.storage == .Secure && info.connected
+            let text = std.sys.Fs.read_text(file)?
+            assert !text.contains(TOKEN) && text.contains("\"version\": 1") && std.sys.Fs.stat(file)?.mode & 0o777 == 0o600
+        }
+        provide { Accounts.Live(dir.clone()) } {
+            assert Accounts.login(id)?.token == TOKEN && Accounts.verify(id)?.id == id
+            Accounts.disconnect(id)?
+            assert Accounts.list().len() == 1 && !Accounts.list()[0].connected && lost(id)
+        }
+        provide { Accounts.Live(dir.clone()) } {
+            assert !Accounts.list()[0].connected
+            let again = bitbucket()
+            again.id = .Some(id.clone())
+            assert Accounts.save(again)?.id == id && Accounts.list().len() == 1 && Accounts.list()[0].connected
+        }
+        let sent = branchline.net.Script.sent()
+        assert sent.len() == 3
+        for r in sent { assert r.headers.contains(("Authorization", branchline.net.basic("user@example.com", TOKEN))) }
+    }
+}
+
+test "a Keychain that refuses keeps the token for the session only, and an old one never returns" {
+    provide { std.sys.Host, branchline.diagnostics.Diagnostics.Off, Vault.Memory, branchline.net.Net.Scripted([user("{user}")]) } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let id: str = ""
+        provide { Accounts.Live(dir.clone()) } { id = Accounts.save(bitbucket())?.id.clone() }
+        VaultControl.lock(true)
+        provide { Accounts.Live(dir.clone()) } {
+            assert Accounts.list()[0].id == id && !Accounts.list()[0].connected && lost(id)
+            let again = bitbucket()
+            again.id = .Some(id.clone())
+            again.token = "new-session-private-token"
+            let info = Accounts.save(again)?
+            assert info.connected && info.storage == .Session && Accounts.login(id)?.token == "new-session-private-token"
+            assert !std.sys.Fs.read_text(std.path.join(dir, FILE))?.contains("private-token")
+            Accounts.disconnect(id)?
+            assert lost(id)
+        }
+        VaultControl.lock(false)
+        provide { Accounts.Live(dir.clone()) } { assert Accounts.list()[0].id == id && lost(id) }
+    }
+}
+
+test "a token the Keychain won't give up keeps its account connected" {
+    provide { std.sys.Host, branchline.diagnostics.Diagnostics.Off, Vault.Memory, branchline.net.Net.Scripted([user("{user}")]) } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { Accounts.Live(t.path().clone()) } {
+            let id = Accounts.save(bitbucket())?.id.clone()
+            VaultControl.lock(true)
+            let said = try { Accounts.disconnect(id)?; "" } catch { e => e.message.clone() }
+            assert said.contains("Keychain") && Accounts.login(id)?.token == TOKEN
+        }
+    }
+}
+
+test "reconnecting can't switch the person, the site or the Cloud environment behind saved reviews" {
+    provide { std.sys.Host, branchline.diagnostics.Diagnostics.Off, Vault.Memory, branchline.net.Net.Scripted([tenant("cloud-one"), myself("original")]) } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { Accounts.Live(t.path().clone()) } {
+            let info = Accounts.save(jira())?
+            assert info.site_url == .Some("https://team.atlassian.net") && info.cloud_id == .Some("cloud-one") && info.label == "team.atlassian.net"
+            assert !(branchline.net.Script.sent()[0].headers.contains(("Authorization", branchline.net.basic("user@example.com", TOKEN))))
+            let again = jira()
+            again.id = .Some(info.id.clone())
+            again.token = "replacement-token"
+            branchline.net.Script.on(myself("someone-else"))
+            assert refusal(again).contains("different account") && Accounts.login(info.id)?.token == TOKEN
+            again.site_url = "https://other.atlassian.net"
+            assert refusal(again).contains("different Jira site")
+            again.site_url = "https://team.atlassian.net"
+            branchline.net.Script.on(myself("original"))
+            branchline.net.Script.on(tenant("cloud-two"))
+            assert refusal(again).contains("different Cloud environment")
+            again.kind = .Bitbucket
+            assert refusal(again).contains("cannot change provider")
+            again.id = .Some("missing")
+            assert refusal(again).contains("no longer exists")
+            assert Accounts.list().len() == 1 && Accounts.list()[0].cloud_id == .Some("cloud-one") && Accounts.login(info.id)?.token == TOKEN
+        }
+    }
+}
+
+test "what can't be an account is refused before anything is sent" {
+    provide { std.sys.Host, branchline.diagnostics.Diagnostics.Off, Vault.Memory, branchline.net.Net.Scripted([]) } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { Accounts.Live(t.path().clone()) } {
+            for email in ["", "user", "@example.com", "user@", "a:b@example.com", "a b@example.com", "a@b@c"] {
+                let i = bitbucket()
+                i.email = email.clone()
+                assert refusal(i).contains("valid account email")
+            }
+            for token in ["", "a b", "a\nb"] {
+                let i = bitbucket()
+                i.token = token.clone()
+                assert refusal(i).contains("valid API token")
+            }
+            for url in ["", "team", "http://team.atlassian.net", "https://team.atlassian.net.attacker.example", "https://a.b.atlassian.net", "https://team.atlassian.net/x", "https://team.atlassian.net:8443", "https://me@team.atlassian.net", "https://-team.atlassian.net", "https://atlassian.net"] {
+                let i = jira()
+                i.site_url = url.clone()
+                assert refusal(i).contains("team.atlassian.net")
+            }
+            assert branchline.net.Script.sent().len() == 0
+        }
+    }
+}
+
+test "an inactive or changed identity is not accepted" {
+    provide { std.sys.Host, branchline.diagnostics.Diagnostics.Off, Vault.Memory, branchline.net.Net.Scripted([user("{user}")]) } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { Accounts.Live(t.path().clone()) } {
+            let id = Accounts.save(bitbucket())?.id.clone()
+            branchline.net.Script.on(user("{other}"))
+            assert (try Accounts.verify(id)) is .Err(_)
+            branchline.net.Script.on(branchline.net.Route.new("*", "{\"uuid\":\"{user}\",\"display_name\":\"User\",\"active\":false}"))
+            assert (try Accounts.verify(id)) is .Err(_) && refusal(bitbucket()).contains("active verified account")
+            branchline.net.Script.on(branchline.net.Route.new("*", "[]"))
+            assert refusal(bitbucket()).contains("active verified account") && Accounts.list().len() == 1
+        }
+    }
+}
+
+test "a damaged file is moved aside, an unreadable one is never replaced, and a failed save changes nothing" {
+    provide { std.sys.Host, branchline.diagnostics.Diagnostics.Off, Vault.Memory, branchline.net.Net.Scripted([user("{user}")]) } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let file = std.path.join(dir, FILE)
+        std.sys.write_text(file, "{\"version\":2,\"connections\":[]}")?
+        provide { Accounts.Live(dir.clone()) } {
+            assert Accounts.problem().contains("unsupported format") && Accounts.list().len() == 0
+            let _ = Accounts.save(bitbucket())?
+            assert Accounts.problem() == ""
+        }
+        let kept: u64 = 0
+        for e in std.sys.Fs.list(dir)? { if e.name.starts_with("connections.damaged-") { kept += 1 } }
+        assert kept == 1
+        // A folder in the file's place can be neither read nor replaced.
+        let blocked = t.join("blocked")?
+        std.sys.Fs.make_dir_all(std.path.join(blocked, FILE))?
+        provide { Accounts.Live(blocked.clone()) } {
+            assert Accounts.problem().contains("could not be read") && refusal(bitbucket()).contains("could not be read") && Accounts.list().len() == 0
+        }
+    }
+}
+
+test "requests go out as the account, and disconnecting ends that" {
+    provide { std.sys.Host, branchline.diagnostics.Diagnostics.Off, Vault.Memory, branchline.net.Net.Scripted([user("{user}"), branchline.net.Route.new("GET https://api.bitbucket.org/2.0/x", "[1]")]) } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { Accounts.Live(t.path().clone()) } {
+            let id = Accounts.save(bitbucket())?.id.clone()
+            assert Accounts.call(id, branchline.net.Call { path: "/2.0/x" })?.json()?.len() == 1
+            Accounts.disconnect(id)?
+            assert (try Accounts.call(id, branchline.net.Call { path: "/2.0/x" })) is .Err(_)
+            assert branchline.net.Script.sent().len() == 2
+        }
+    }
+}
+
+test "the guide lists every scope to copy" {
+    assert scopes_text(.Jira) == "read:jira-user\nread:jira-work"
+    assert scopes_text(.Bitbucket).split("\n").len() == 5 && scopes_text(.Bitbucket).contains("write:pullrequest:bitbucket")
+}
+
+test "the live layers fit together and answer on a worker thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.net.Native, Keychain } {
+        let t = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        // Neither the network nor the Keychain is reached: there is no account, and an empty name is
+        // refused before macOS is asked.
+        provide { branchline.net.Net.Live, branchline.diagnostics.Diagnostics.File(std.path.join(dir, branchline.diagnostics.FILE), branchline.diagnostics.MAX_BYTES), Vault.Live, Accounts.Live(dir.clone()), branchline.remote.Bitbucket.Live, branchline.remote.Jira.Live } {
+            let repo = branchline.remote.Mapping { relative_path: ".", workspace: "team", repo_slug: "repo" }
+            let said: Vec<str> = []
+            scope {
+                let job = fork {
+                    let first = try { let _ = branchline.remote.Bitbucket.default_branch("bb", repo)?; "" } catch { e => e.message.clone() }
+                    let second = try { let _ = branchline.remote.Jira.issue("j", "APP-1")?; "" } catch { e => e.message.clone() }
+                    "$first $second ${Accounts.list().len()} ${(try Vault.get("")) is .Err(.Refused)}"
+                }
+                said.push(std.tasks.Task.join_ok(move job))
+            }
+            assert said[0] == "${"Reconnect this account. Its API token is not available in this session. ".repeat(2)}0 true"
+        }
+    }
+}

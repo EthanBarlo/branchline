@@ -1,0 +1,131 @@
+/// Ports `tests/jira-browser.test.ts` and the dialog's rules from `useJiraBrowserSession.ts`. The page
+/// itself is tested by `mac/check.sh`.
+namespace branchline.jira_page
+
+priv fn target() -> Target { Target { account: "jira-account-one", site: "https://jira.example.test", url: "https://jira.example.test/browse/APP-123", key: "APP-123", label: "Work account" } }
+priv fn at(phase: Phase) -> Page { Page { phase } }
+priv fn shown() -> Session {
+    let s = Session.new(.Some("APP-1"), "main")
+    s.asks = []
+    s.opened(7)
+    s.saw(at(.Open))
+    s
+}
+
+test "only HTTPS without a login may load" {
+    provide { Rule } {
+        for u in ["https://jira.example.test/browse/APP-123", "https://id.atlassian.com/login?continue=example", "https://login.microsoftonline.com/", "HTTPS://jira.example.test"] { assert allowed(u) }
+        for u in ["http://jira.example.test", "http://127.0.0.1:80/", "https://name:secret@jira.example.test", "https://name@jira.example.test", "file:///tmp/token", "javascript:alert(1)", "data:text/html,<h1>test</h1>", "custom-login:callback", "about:blank", "not a URL", "", "https://"] { assert !allowed(u) }
+    }
+}
+
+test "website sign-ins are kept apart by connection, under names a connection can't choose" {
+    let one = store_of("jira-account-one")?
+    assert one.len() == 36 && one == store_of("jira-account-one")? && one != store_of("another-account")?
+    assert !store_of("../../other-session")?.contains("/")
+    assert (try store_of(" ")).is_err()
+}
+
+test "the first page is exactly the saved site's ticket" {
+    provide { Rule } {
+        let t = target()
+        check(t)?
+        t.site = "https://jira.example.test/team/jira/"
+        t.url = "https://jira.example.test/team/jira/browse/APP-123"
+        check(t)?
+        for u in ["https://other.example.test/browse/APP-123", "https://jira.example.test/login", "https://jira.example.test/browse/APP-123?redirect=other", "https://jira.example.test/browse/APP-124"] {
+            assert (try check(Target { url: u.clone(), ..target() })).is_err()
+        }
+        assert (try check(Target { key: "../APP-123", ..target() })).is_err()
+        assert (try check(Target { site: "http://jira.example.test", ..target() })).is_err()
+    }
+}
+
+test "typed keys are checked before the page is touched" {
+    let s = shown()
+    for bad in ["app", "APP-0", "APP-", "-1", "A_B-1", "APP-1x", "1APP-1"] {
+        s.set_ticket(.Some(bad.clone()))
+        assert s.asks.is_empty() && s.ticket_problem.contains("APP-123")
+    }
+    s.set_ticket(.Some(" app-22 "))
+    assert s.ticket_problem.is_empty() && s.asks == [Ask.Close]
+}
+
+test "changing the ticket closes the page, saves, and opens the new one" {
+    let s = shown()
+    s.set_ticket(.Some("APP-2"))
+    s.asks = []
+    s.saw(at(.Closing))
+    assert s.words() == "Closing Jira…"
+    s.saw(at(.Closed))
+    assert s.saving && s.asks == [Ask.Save { key: .Some("APP-2"), branch: "main" }]
+    s.asks = []
+    s.close(false)
+    assert s.asks.is_empty()
+    s.saved(.Some("APP-2"), "")
+    assert s.typed == "APP-2" && s.asks == [Ask.Open] && s.words() == "Opening APP-2…"
+    s.asks = []
+    s.opened(8)
+    s.saw(at(.Open))
+    // Removing it leaves the picker, and a failed save brings the old ticket back.
+    s.set_ticket(.None)
+    s.saw(at(.Closed))
+    s.asks = []
+    s.saved(.None, "Disk full")
+    assert s.ticket == .Some("APP-2") && s.ticket_problem == "Disk full" && s.asks == [Ask.Open]
+}
+
+test "staying with unsaved edits calls off whatever was next" {
+    let s = shown()
+    s.close(true)
+    assert s.closing() && s.asks == [Ask.Close]
+    s.asks = []
+    s.saw(at(.Closing))
+    s.saw(at(.Open))
+    assert !s.closing() && s.asks.is_empty() && s.id == 7
+    s.close(true)
+    s.asks = []
+    s.saw(at(.Closed))
+    assert s.asks == [Ask.Done { details: true }] && s.id == 0
+}
+
+test "a branch change closes the page once" {
+    let s = shown()
+    s.on_branch("main")
+    assert s.asks.is_empty()
+    s.on_branch("other")
+    assert s.asks == [Ask.Close]
+    s.asks = []
+    s.saw(at(.Closing))
+    s.saw(at(.Open))
+    s.on_branch("other")
+    assert s.asks.is_empty()
+    // The ticket can't be saved onto a branch the dialog wasn't opened on.
+    s.set_ticket(.Some("APP-9"))
+    s.asks = []
+    s.saw(at(.Closed))
+    assert s.asks == [Ask.Done { details: false }]
+}
+
+test "a page that goes away by itself ends the dialog, and one that never opened closes at once" {
+    let s = shown()
+    s.saw(at(.Closed))
+    assert s.asks == [Ask.Done { details: false }]
+    let t = Session.new(.Some("APP-1"), "main")
+    t.asks = []
+    t.failed("No connection")
+    assert t.words() == "No connection"
+    t.close(false)
+    assert t.asks == [Ask.Done { details: false }]
+    assert Session.new(.None, "main").asks.is_empty()
+}
+
+test "a page needs a window" {
+    provide { Rule, Web, branchline.shell.Held } {
+        let s = Session.new(.Some("APP-123"), "main")
+        s.run(0, .Some(target()))
+        assert s.id == 0 && !s.problem.is_empty() && s.asks.is_empty()
+        assert read(99) == Page {}
+        act(99, .Close)
+    }
+}

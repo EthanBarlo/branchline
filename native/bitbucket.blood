@@ -1,0 +1,654 @@
+/// Bitbucket Cloud, from `electron/integrations/bitbucket/bitbucket-client.ts`. Everything an
+/// answer says is checked before it leaves here. A write goes out once; when its outcome is
+/// unclear its failure has no status.
+namespace branchline.bitbucket
+
+priv const ORIGIN: str = "https://api.bitbucket.org"
+priv const WEB: str = "https://bitbucket.org"
+priv const MAX_PAGES: u64 = 200
+priv const MAX_ITEMS: u64 = 20_000
+priv const MAX_FOLDERS: u64 = 2000
+/// Lookups one operation runs side by side. The account's own slots bound them all.
+priv const SIDE_BY_SIDE: u64 = 8
+priv const FORK: str = "Pull requests from forks are not supported yet. Review this pull request in Bitbucket."
+priv const ELSEWHERE: str = "This pull request belongs to a different repository. Update its mapping."
+
+priv fn refuse(message: str) -> branchline.remote.Failure { branchline.remote.Failure.new(message) }
+
+// ---- Checks ----
+
+priv fn is_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    s.len() > 0
+}
+
+/// A commit id Bitbucket shortened: 7 to 39 hexadecimal digits.
+priv fn is_short(hash: str) -> bool { hash.len() >= 7 && hash.len() < 40 && is_hex(hash) }
+
+/// Whether the full id `full` is the one `short` stands for.
+priv fn completes(full: str, short: str) -> bool { branchline.remote.valid_hash(full) && std.text.ascii_lower_str(full).starts_with(std.text.ascii_lower_str(short)) }
+
+pub fn valid_branch(name: str) -> bool {
+    if name.len() == 0 || name.len() > 1024 || name.contains("..") || name.contains("@{") || name.ends_with(".") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c <= ' ' || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' { return false }
+    }
+    for part in name.split("/") { if part.len() == 0 || part.starts_with(".") || part.ends_with(".lock") { return false } }
+    true
+}
+
+priv fn is_state(s: str) -> bool { s == "OPEN" || s == "MERGED" || s == "DECLINED" || s == "SUPERSEDED" }
+
+priv fn is_task(s: str) -> bool {
+    for i in 0..s.len() { let c = s.byte(i); if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != '{' && c != '}' { return false } }
+    s.len() > 0
+}
+
+priv fn encoded(text: str) -> str { let out: str = ""; std.url.encode_component(mut out, text); out }
+
+/// A path inside a repository, with its slashes kept.
+priv fn encoded_path(path: str) -> str { std.text.join([encoded(p) for p in path.split("/")], "/") }
+
+priv fn root(repo: branchline.remote.Mapping) -> str fails { branchline.remote.Failure } {
+    branchline.mapping.check(repo)?
+    "/2.0/repositories/${repo.workspace}/${repo.repo_slug}"
+}
+
+priv fn named(repo: branchline.remote.Mapping) -> str { "${repo.workspace}/${repo.repo_slug}" }
+
+priv fn pr_path(pr: branchline.remote.PullRequest) -> str fails { branchline.remote.Failure } {
+    if pr.id == 0 { fail refuse("The pull request ID is invalid.") }
+    "${root(pr.repository)?}/pullrequests/${pr.id}"
+}
+
+priv fn comment_path(pr: branchline.remote.PullRequest, id: u64) -> str fails { branchline.remote.Failure } {
+    if id == 0 { fail refuse("The comment ID is invalid.") }
+    "${pr_path(pr)?}/comments/$id"
+}
+
+/// A link to Bitbucket's own site, or empty.
+priv fn web_link(address: str) -> str {
+    let link = branchline.net.safe_link(address) ?? ""
+    if link.starts_with("$WEB/") { link } else { "" }
+}
+
+/// A person's lasting id.
+priv fn identity(v: std.json.Value, path: str) -> str { branchline.net.text(v, "$path.uuid") ?? branchline.net.word(v, "$path.account_id") }
+
+priv fn is_object(v: std.json.Value, path: str) -> bool { if branchline.net.dig(v, path) is .Some(x) { x.is_object() } else { false } }
+
+priv fn is_list(v: std.json.Value, path: str) -> bool { if branchline.net.dig(v, path) is .Some(x) { x.is_array() } else { false } }
+
+priv fn items(v: std.json.Value, path: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if branchline.net.dig(v, path) is .Some(list) && list.is_array() {
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    }
+    out
+}
+
+/// The texts in the list at `path`; anything else in it is left out.
+priv fn words(v: std.json.Value, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in items(v, path) { if x.as_str() is .Some(s) { out.push(s.clone()) } }
+    out
+}
+
+// ---- Requests ----
+
+priv fn get(account: str, path: str) -> std.json.Value needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics } fails { branchline.remote.Failure } {
+    branchline.accounts.Accounts.call(account, branchline.net.Call { path: path.clone() })?.json()?
+}
+
+priv fn write(account: str, method: branchline.net.Method, path: str, body: str) -> std.json.Value needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics } fails { branchline.remote.Failure } {
+    branchline.accounts.Accounts.call(account, branchline.net.Call { method, path: path.clone(), body: body.clone() })?.json()?
+}
+
+/// Every item of a list, across its pages. A list that may be missing something fails.
+priv fn pages(account: str, path: str) -> Vec<std.json.Value> needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics } fails { branchline.remote.Failure } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<std.json.Value> = []
+    let next = path.clone()
+    while next.len() > 0 {
+        if seen.len() >= MAX_PAGES || !seen.insert(next.clone()) { fail refuse("The provider pagination is incomplete or repeated.") }
+        let page = get(account, next)?
+        if !is_list(page, "values") || branchline.net.flag(page, "truncated") { fail refuse("The provider returned an incomplete list.") }
+        out.append_move(items(page, "values"))
+        if out.len() > MAX_ITEMS { fail refuse("The provider list exceeds the supported size.") }
+        next = ""
+        if branchline.net.dig(page, "next") is .Some(n) && !n.is_null() {
+            next = n.as_str() ?? ""
+            if next.len() == 0 { fail refuse("The provider returned an invalid next page.") }
+        }
+        if next.len() == 0 && (branchline.net.number(page, "size") ?? 0) > out.len() { fail refuse("The provider omitted part of this list. Refresh to retry.") }
+    }
+    out
+}
+
+/// Bitbucket did what was asked, and only reading about it afterwards failed.
+priv fn after_the_fact(e: branchline.remote.Failure, note: str) -> branchline.remote.Failure {
+    let out = e.clone()
+    out.status = .None
+    if e.diagnostic.len() > 0 { out.message = "${e.message} $note" }
+    out
+}
+
+// ---- Commits ----
+
+priv fn commit_path(repo: branchline.remote.Mapping, short: str) -> str fails { branchline.remote.Failure } { "${root(repo)?}/commit/${std.text.ascii_lower_str(short)}" }
+
+/// The full id of a commit a branch or a merge base was captured at.
+priv fn captured(account: str, repo: branchline.remote.Mapping, hash: str) -> str needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics } fails { branchline.remote.Failure } {
+    if branchline.remote.valid_hash(hash) { return hash.clone() }
+    if !is_short(hash) { fail refuse("Bitbucket returned an invalid captured commit for ${named(repo)}.") }
+    let full = branchline.net.word(get(account, commit_path(repo, hash)?)?, "hash")
+    if !completes(full, hash) { fail refuse("Bitbucket did not resolve the captured commit to a matching full hash for ${named(repo)}.") }
+    full
+}
+
+/// A shortened commit id, and where it was first seen, for messages.
+priv struct Lookup { short: str, field: branchline.diagnostics.Field, id: u64 }
+
+/// Looks up each shortened id once. Branches move, so only the ids themselves are asked for, and
+/// the answers are used for one operation only: a prefix can stop being unique.
+priv fn resolve(account: str, repo: branchline.remote.Mapping, values: Vec<std.json.Value>, reading: branchline.diagnostics.Reading) -> Map<str, str> needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let wanted: Vec<Lookup> = []
+    let seen: Set<str> = Set.new()
+    for v in values {
+        if is_fork(v) { continue }
+        for f in [branchline.diagnostics.Field.SourceHash, branchline.diagnostics.Field.TargetHash, branchline.diagnostics.Field.MergeHash] {
+            let hash = std.text.ascii_lower_str(branchline.net.word(v, f.name()))
+            if is_short(hash) && seen.insert(hash.clone()) { wanted.push(Lookup { short: hash, field: f, id: branchline.net.number(v, "id") ?? 0 }) }
+        }
+    }
+    let found = std.tasks.all_n(wanted.len(), SIDE_BY_SIDE, { i => try resolve_one(account, repo, wanted[i], reading) })
+    let out: Map<str, str> = Map.new()
+    match move found {
+        .Ok(full) => for i in 0..full.len() { out.insert(wanted[i].short.clone(), full[i].clone()) }
+        .Err(e) => fail e
+    }
+    out
+}
+
+priv fn resolve_one(account: str, repo: branchline.remote.Mapping, w: Lookup, reading: branchline.diagnostics.Reading) -> str needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics } fails { branchline.remote.Failure } {
+    let v = try { get(account, commit_path(repo, w.short)?)? } catch {
+        e => {
+            let out = e.clone()
+            out.message = "Could not resolve ${w.field.name()} for ${named(repo)} PR #${w.id}. ${e.message}"
+            fail out
+        }
+    }
+    let full = branchline.net.word(v, "hash")
+    if !completes(full, w.short) {
+        let issue = issue_at(v, "hash", w.field)
+        issue.reason = .InvalidFormat
+        fail invalid(repo, .Some(w.id), [issue], reading, " The commit endpoint must return a full hash matching the captured abbreviated ID.")
+    }
+    branchline.diagnostics.Diagnostics.record(.CommitResolved { reading, id: w.id, field: w.field, length: w.short.len() })
+    full
+}
+
+// ---- Pull requests ----
+
+/// Describes the shape of what `path` holds, never its value.
+priv fn issue_at(v: std.json.Value, path: str, field: branchline.diagnostics.Field) -> branchline.diagnostics.Issue {
+    let .Some(x) = branchline.net.dig(v, path) else { return branchline.diagnostics.Issue { field, kind: "missing", reason: .Missing } }
+    let kind = match x.kind() { .Null => "null", .Bool => "boolean", .Number => "number", .Str => "string", .Array => "array", .Object => "object" }
+    let length: Option<u64> = if x.as_str() is .Some(s) { .Some(s.len()) } else { .None }
+    branchline.diagnostics.Issue { field, kind, reason: if x.is_null() { .Missing } else { .InvalidType }, length }
+}
+
+priv fn reason_text(r: branchline.diagnostics.Reason) -> str {
+    match r { .Missing => "missing", .InvalidType => "invalid type", .Empty => "empty", .InvalidFormat => "invalid format", .UnsupportedLength => "unsupported length" }
+}
+
+/// Logs and words what is wrong with a pull request, without repeating any of its values.
+priv fn invalid(repo: branchline.remote.Mapping, id: Option<u64>, issues: Vec<branchline.diagnostics.Issue>, reading: branchline.diagnostics.Reading, more: str) -> branchline.remote.Failure needs { branchline.diagnostics.Diagnostics } {
+    branchline.diagnostics.Diagnostics.record(.BadPullRequest { reading, id, issues: issues.clone() })
+    let parts: Vec<str> = []
+    for i in issues {
+        let length = if i.length is .Some(n) { ", $n characters" } else { "" }
+        parts.push("${i.field.name()} (${i.kind}$length; ${reason_text(i.reason)})")
+    }
+    let which = if id is .Some(n) { "PR #$n" } else { "pull request" }
+    refuse("Bitbucket returned incomplete or invalid data for ${named(repo)} $which: ${std.text.join(parts, ", ")}.$more Open Settings → Diagnostics for request details.")
+}
+
+priv fn check_hash(v: std.json.Value, field: branchline.diagnostics.Field, mut issues: Vec<branchline.diagnostics.Issue>) {
+    let hash = branchline.net.word(v, field.name())
+    if branchline.remote.valid_hash(hash) || is_short(hash) { return }
+    let issue = issue_at(v, field.name(), field)
+    if issue.kind == "string" { issue.reason = if is_hex(hash) { .UnsupportedLength } else { .InvalidFormat } }
+    issues.push(move issue)
+}
+
+/// Fails unless `v` has everything a review needs, saying which parts are missing.
+priv fn check_pull_request(repo: branchline.remote.Mapping, v: std.json.Value, reading: branchline.diagnostics.Reading) needs { branchline.diagnostics.Diagnostics } fails { branchline.remote.Failure } {
+    let issues: Vec<branchline.diagnostics.Issue> = []
+    let id = branchline.net.number(v, "id")
+    if id is .None || id == .Some(0) {
+        let issue = issue_at(v, "id", .Id)
+        if issue.kind == "number" { issue.reason = .InvalidFormat }
+        issues.push(move issue)
+        id = .None
+    }
+    if branchline.net.text(v, "title") is .None { issues.push(issue_at(v, "title", .Title)) }
+    let sides: [(str, branchline.diagnostics.Field, branchline.diagnostics.Field, branchline.diagnostics.Field, branchline.diagnostics.Field, branchline.diagnostics.Field); 2] = [
+        ("source", .SourceHash, .SourceBranch, .SourceRepository, .SourceUuid, .SourceName)
+        ("destination", .TargetHash, .TargetBranch, .TargetRepository, .TargetUuid, .TargetName)
+    ]
+    for (_, hash, branch, home, uuid, name) in sides {
+        check_hash(v, hash, mut issues)
+        if branchline.net.word(v, branch.name()).len() == 0 {
+            let issue = issue_at(v, branch.name(), branch)
+            if issue.kind == "string" { issue.reason = .Empty }
+            issues.push(move issue)
+        }
+        if !is_object(v, home.name()) { issues.push(issue_at(v, home.name(), home)); continue }
+        for f in [uuid, name] { if branchline.net.dig(v, f.name()) is .Some(x) && !x.is_str() { issues.push(issue_at(v, f.name(), f)) } }
+    }
+    if branchline.net.dig(v, "merge_commit") is .Some(m) && !m.is_null() { check_hash(v, .MergeHash, mut issues) }
+    if issues.len() > 0 { fail invalid(repo, id, issues, reading, "") }
+}
+
+/// Whether a pull request comes from another repository than the one it goes to.
+priv fn is_fork(v: std.json.Value) -> bool {
+    if !is_object(v, "source.repository") || !is_object(v, "destination.repository") { return true }
+    let (a, b) = (branchline.net.word(v, "source.repository.uuid"), branchline.net.word(v, "destination.repository.uuid"))
+    if a.len() > 0 && b.len() > 0 { return a != b }
+    let .Some(from) = branchline.net.text(v, "source.repository.full_name") else { return true }
+    !std.text.eq_ignore_ascii_case(from, branchline.net.word(v, "destination.repository.full_name"))
+}
+
+/// A pull request from an answer that [[check_pull_request]] passed. `full` completes its ids.
+priv fn pull_request_of(repo: branchline.remote.Mapping, v: std.json.Value, full: Map<str, str>) -> branchline.remote.PullRequest fails { branchline.remote.Failure } {
+    let uuid = branchline.net.text(v, "destination.repository.uuid")
+    let name = branchline.net.word(v, "destination.repository.full_name")
+    if repo.uuid.is_some() && repo.uuid != uuid || name.len() > 0 && !std.text.eq_ignore_ascii_case(name, named(repo)) { fail refuse(ELSEWHERE) }
+    let id = branchline.net.number(v, "id") ?? 0
+    let link = web_link(branchline.net.word(v, "links.html.href"))
+    let merge = whole(v, "merge_commit.hash", full)
+    let at = repo.clone()
+    if uuid.is_some() { at.uuid = uuid.clone() }
+    branchline.remote.PullRequest {
+        id, repository: at, title: branchline.net.word(v, "title")
+        url: if link.len() > 0 { link } else { "$WEB/${named(repo)}/pull-requests/$id" }
+        source_branch: branchline.net.word(v, "source.branch.name"), target_branch: branchline.net.word(v, "destination.branch.name")
+        source_hash: whole(v, "source.commit.hash", full), target_hash: whole(v, "destination.commit.hash", full)
+        author: branchline.remote.Person { id: identity(v, "author"), name: branchline.net.text(v, "author.display_name") ?? "Unknown author" }
+        reviewers: [branchline.remote.Person { id: branchline.net.text(p, "uuid") ?? branchline.net.word(p, "account_id"), name: branchline.net.text(p, "display_name") ?? "Reviewer" } for p in items(v, "reviewers")]
+        participants: [branchline.remote.Participant { id: identity(p, "user"), approved: branchline.net.flag(p, "approved"), changes_requested: .Some(branchline.net.word(p, "state") == "changes_requested") } for p in items(v, "participants")]
+        state: branchline.net.text(v, "state") ?? "UNKNOWN", draft: branchline.net.flag(v, "draft")
+        merge_strategies: words(v, "destination.branch.merge_strategies")
+        merge_commit: if branchline.remote.valid_hash(merge) { .Some(merge) } else { .None }
+        source_repository_uuid: branchline.net.text(v, "source.repository.uuid"), destination_repository_uuid: uuid
+        task_count: branchline.net.number(v, "task_count")
+        unsupported_reason: if is_fork(v) { .Some(FORK) } else { .None }
+    }
+}
+
+/// The commit id at `path`, completed when Bitbucket shortened it.
+priv fn whole(v: std.json.Value, path: str, full: Map<str, str>) -> str {
+    let hash = branchline.net.word(v, path)
+    full.get_cloned(std.text.ascii_lower_str(hash)) ?? hash
+}
+
+/// Checks and completes a list. Requests from forks stay in it, marked as unsupported, and their
+/// commits are never looked up in this repository.
+priv fn read_all(account: str, repo: branchline.remote.Mapping, values: Vec<std.json.Value>, reading: branchline.diagnostics.Reading) -> Vec<branchline.remote.PullRequest> needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    for v in values { check_pull_request(repo, v, reading)?; let _ = pull_request_of(repo, v, Map.new())? }
+    let full = resolve(account, repo, values, reading)?
+    let out: Vec<branchline.remote.PullRequest> = []
+    for v in values { out.push(pull_request_of(repo, v, full)?) }
+    out
+}
+
+/// Checks and completes one pull request, which must not come from a fork.
+priv fn read_one(account: str, repo: branchline.remote.Mapping, move v: std.json.Value, reading: branchline.diagnostics.Reading) -> branchline.remote.PullRequest needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let found = read_all(account, repo, [move v], reading)?
+    let pr = found.remove(0) ?? fail refuse("The pull request ID is invalid.")
+    if pr.unsupported_reason is .Some(why) { fail refuse(why) }
+    pr
+}
+
+/// Adds what only merging needs. Neither read may keep a review from opening, and Bitbucket
+/// checks its own rules again when it merges.
+priv fn add_details(account: str, mut pr: branchline.remote.PullRequest) needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics } {
+    let base = root(pr.repository) ?? return
+    if pr.merge_strategies.len() == 0 {
+        let branch = get(account, "$base/refs/branches/${encoded(pr.target_branch)}") ?? .Null
+        if branchline.net.word(branch, "name") == pr.target_branch { pr.merge_strategies = words(branch, "merge_strategies") }
+    }
+    let statuses = pages(account, "$base/commit/${pr.source_hash}/statuses?pagelen=50") ?? return
+    let checks: Vec<branchline.remote.Check> = []
+    for s in statuses {
+        let link = web_link(branchline.net.word(s, "url"))
+        checks.push(branchline.remote.Check {
+            name: branchline.net.text(s, "name") ?? (branchline.net.text(s, "key") ?? "Check"), state: branchline.net.text(s, "state") ?? "UNKNOWN"
+            url: if link.len() > 0 { .Some(link) } else { .None }
+        })
+    }
+    pr.checks = .Some(move checks)
+}
+
+priv fn read_pull_request(account: str, repo: branchline.remote.Mapping, id: u64, details: bool) -> branchline.remote.PullRequest needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    if id == 0 { fail refuse("The pull request ID is invalid.") }
+    let pr = read_one(account, repo, get(account, "${root(repo)?}/pullrequests/$id")?, .Detail)?
+    if details { add_details(account, mut pr) }
+    pr
+}
+
+priv fn find(account: str, repo: branchline.remote.Mapping, branch: str, states: Vec<str>) -> Vec<branchline.remote.PullRequest> needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    if !valid_branch(branch) || states.len() == 0 || !states.all({ s => is_state(s) }) { fail refuse("Choose a valid source branch and pull request states.") }
+    let query = "pagelen=50&q=${encoded("source.branch.name=${std.json.encode(branch)}")}"
+    for s in states { query.push("&state=$s") }
+    let out: Vec<branchline.remote.PullRequest> = []
+    for listed in read_all(account, repo, pages(account, "${root(repo)?}/pullrequests?$query")?, .List)? {
+        if listed.source_branch != branch { fail outside(repo, listed, branch, states) }
+        if states.contains(listed.state) { out.push(listed.clone()); continue }
+        // A filtered list can lag behind a merge, so the request itself decides.
+        let latest = read_pull_request(account, repo, listed.id, false)?
+        if latest.id != listed.id || latest.source_branch != branch || latest.target_branch != listed.target_branch || !is_state(latest.state) { fail outside(repo, latest, branch, states) }
+        if states.contains(latest.state) { out.push(move latest) }
+    }
+    out
+}
+
+priv fn outside(repo: branchline.remote.Mapping, pr: branchline.remote.PullRequest, branch: str, states: Vec<str>) -> branchline.remote.Failure {
+    refuse("Bitbucket returned a pull request outside the requested branch or state for ${named(repo)} PR #${pr.id}: requested source “$branch” in ${std.text.join(states, ", ")}; received “${pr.source_branch}” → “${pr.target_branch}” in ${pr.state}. Refresh to retry.")
+}
+
+// ---- What is sent ----
+
+@derive(std.Json) priv struct Name { name: str }
+@derive(std.Json) priv struct End { branch: Name }
+@derive(std.Json) priv struct NewPullRequest { title: str, description: str, source: End, destination: End, close_source_branch: bool = false }
+@derive(std.Json) priv struct Content { raw: str }
+@derive(std.Json) priv struct NewComment { content: Content, inline: Place }
+@derive(std.Json) priv struct Edit { content: Content }
+@derive(std.Json) priv struct Place {
+    path: str
+    @std.Json(omit_empty: true) from: Option<u64>
+    @std.Json(omit_empty: true) to: Option<u64>
+    @std.Json(omit_empty: true) start_from: Option<u64>
+    @std.Json(omit_empty: true) start_to: Option<u64>
+}
+/// Branches are kept: the whole group is cleaned up once every repository has merged.
+@derive(std.Json) priv struct NewMerge { r#type: str = "pullrequest", merge_strategy: str = "merge_commit", close_source_branch: bool = false }
+
+priv fn comment_of(v: std.json.Value) -> branchline.remote.RemoteComment fails { branchline.remote.Failure } {
+    let id = branchline.net.number(v, "id") ?? 0
+    if id == 0 { fail refuse("Bitbucket returned an invalid comment.") }
+    branchline.remote.RemoteComment {
+        id, author_id: identity(v, "user"), body: branchline.net.word(v, "content.raw")
+        resolved: if branchline.net.dig(v, "resolution") is .Some(r) { !r.is_null() } else { false }, deleted: branchline.net.flag(v, "deleted")
+        path: branchline.net.word(v, "inline.path")
+        from: branchline.net.number(v, "inline.from"), to: branchline.net.number(v, "inline.to")
+        start_from: branchline.net.number(v, "inline.start_from"), start_to: branchline.net.number(v, "inline.start_to")
+        url: web_link(branchline.net.word(v, "links.html.href"))
+    }
+}
+
+/// The id of the task a merge was taken on as.
+priv fn task_of(v: std.json.Value, location: str) -> str {
+    for name in ["task_id", "taskId", "task-id"] { if branchline.net.text(v, name) is .Some(t) { return t.clone() } }
+    let link = branchline.net.text(v, "links.self.href") ?? location
+    let url = std.url.resolve("$ORIGIN/", link) ?? return ""
+    let at = url.path.find("/merge/task-status/") ?? return ""
+    if url.origin() == ORIGIN { url.path[at + 19..url.path.len()].clone() } else { "" }
+}
+
+priv fn start_merge(account: str, pr: branchline.remote.PullRequest) -> branchline.remote.Merged needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let answer = branchline.accounts.Accounts.call(account, branchline.net.Call { method: .Post, path: "${pr_path(pr)?}/merge", body: std.json.encode(NewMerge {}) })?
+    if answer.response.status >= 300 { fail refuse("Bitbucket redirected the merge request. Refresh its state before retrying.") }
+    let v = answer.json() ?? fail refuse("Bitbucket returned an unreadable merge result. Refresh the PR before retrying.")
+    if answer.response.status == 202 {
+        let task = task_of(v, answer.response.header("location"))
+        if !is_task(task) { fail refuse("Bitbucket accepted the merge without a usable task ID. Refresh the PR before retrying.") }
+        return branchline.remote.Merged { task: .Some(task) }
+    }
+    let merged = try { read_one(account, pr.repository, move v, .Merge)? } catch { e => fail after_the_fact(e, "Bitbucket accepted the merge; refresh to reconcile its result before retrying.") }
+    branchline.remote.Merged { pr: .Some(move merged) }
+}
+
+// ---- Files ----
+
+/// Files read lately, for every account. What a commit holds never changes, so they stay true.
+/// The newer half fills up, then replaces the older one.
+priv struct Shelf {
+    files: Map<str, branchline.remote.Raw> = Map.new()
+    old_files: Map<str, branchline.remote.Raw> = Map.new()
+    bytes: u64 = 0
+    metas: Map<str, branchline.remote.Meta> = Map.new()
+    old_metas: Map<str, branchline.remote.Meta> = Map.new()
+}
+
+priv const HALF_BYTES: u64 = 12_582_912
+priv const HALF_FILES: u64 = 1000
+priv const HALF_METAS: u64 = 2000
+
+priv fn Shelf.keep_file(mut s: Shelf, key: str, raw: branchline.remote.Raw) {
+    let size: u64 = if raw.bytes is .Some(b) { b.len() } else { 0 }
+    if s.bytes + size > HALF_BYTES || s.files.len() >= HALF_FILES {
+        s.old_files = std.mem.replace(mut s.files, Map.new())
+        s.bytes = 0
+    }
+    s.bytes += size
+    s.files.insert(key.clone(), raw.clone())
+}
+
+priv fn Shelf.keep_meta(mut s: Shelf, key: str, meta: branchline.remote.Meta) {
+    if s.metas.len() >= HALF_METAS { s.old_metas = std.mem.replace(mut s.metas, Map.new()) }
+    s.metas.insert(key.clone(), meta.clone())
+}
+
+priv fn source_path(repo: branchline.remote.Mapping, commit: str, path: str) -> str fails { branchline.remote.Failure } {
+    if !branchline.remote.valid_hash(commit) || !branchline.remote.valid_path(path, false) { fail refuse("Bitbucket returned an unsafe file path.") }
+    "${root(repo)?}/src/$commit/${encoded_path(path)}"
+}
+
+priv fn download(account: str, path: str, limit: u64) -> branchline.remote.Raw needs { branchline.accounts.Accounts } fails { branchline.remote.Failure } {
+    let answer = branchline.accounts.Accounts.call(account, branchline.net.Call { path: path.clone(), accept: "*/*", limit })?
+    let r = answer.response
+    if r.status >= 300 { return branchline.remote.Raw { redirected: true } }
+    if r.status != 200 { fail refuse("Bitbucket did not return a complete file response.") }
+    branchline.remote.Raw { bytes: if r.too_large { .None } else { .Some(r.body.clone()) }, too_large: r.too_large, etag: r.header("etag") }
+}
+
+/// What one folder holds: folders to look into, and pointers.
+priv struct Folder { folders: Vec<str> = [], pointers: Vec<branchline.remote.Pointer> = [] }
+
+priv fn read_folder(account: str, repo: branchline.remote.Mapping, commit: str, folder: str) -> Folder needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics } fails { branchline.remote.Failure } {
+    let base = "${root(repo)?}/src/$commit/"
+    let inside = if folder.len() > 0 { "${encoded_path(folder)}/" } else { "" }
+    let out = Folder {}
+    for e in pages(account, "$base$inside?pagelen=100")? {
+        let path = branchline.net.word(e, "path")
+        if !branchline.remote.valid_path(path, false) { fail refuse("Bitbucket returned an unsafe repository path.") }
+        if branchline.net.word(e, "type") == "commit_directory" { out.folders.push(path); continue }
+        if !words(e, "attributes").contains("subrepository") { continue }
+        let raw = download(account, source_path(repo, commit, path)?, 1024)?
+        let hash = std.text.from_utf8_lossy(raw.bytes.clone() ?? []).trim().clone()
+        if !branchline.remote.valid_hash(hash) { fail refuse("The pointer at $path could not be read.") }
+        out.pointers.push(branchline.remote.Pointer { path, hash })
+    }
+    out
+}
+
+/// Bitbucket for every saved account.
+pub layer branchline.remote.Bitbucket.Live: branchline.remote.Bitbucket needs { branchline.accounts.Accounts, branchline.diagnostics.Diagnostics, std.tasks.Tasks } {
+    let shelf: std.sync.Shared<std.sync.Mutex<Shelf>> = std.sync.Shared.new_mutex(Shelf {})
+
+    fn open_pull_requests(account: str, repo: branchline.remote.Mapping) -> Vec<branchline.remote.PullRequest> fails { branchline.remote.Failure } {
+        read_all(account, repo, pages(account, "${root(repo)?}/pullrequests?state=OPEN&pagelen=50")?, .List)?
+    }
+
+    fn find_pull_requests(account: str, repo: branchline.remote.Mapping, branch: str, states: Vec<str>) -> Vec<branchline.remote.PullRequest> fails { branchline.remote.Failure } {
+        find(account, repo, branch, states)?
+    }
+
+    fn pull_request(account: str, repo: branchline.remote.Mapping, id: u64, details: bool) -> branchline.remote.PullRequest fails { branchline.remote.Failure } {
+        read_pull_request(account, repo, id, details)?
+    }
+
+    fn create_pull_request(account: str, repo: branchline.remote.Mapping, source: str, target: str, title: str, description: str) -> branchline.remote.PullRequest fails { branchline.remote.Failure } {
+        if !valid_branch(source) || !valid_branch(target) || source == target || title.trim().len() == 0 { fail refuse("Choose different source and target branches and enter a pull request title.") }
+        let body = NewPullRequest { title: title.clone(), description: description.clone(), source: End { branch: Name { name: source.clone() } }, destination: End { branch: Name { name: target.clone() } } }
+        let v = write(account, .Post, "${root(repo)?}/pullrequests", std.json.encode(body))?
+        let pr = try { read_one(account, repo, move v, .Detail)? } catch { e => fail after_the_fact(e, "Bitbucket accepted PR creation; refresh to reconcile before retrying.") }
+        if pr.source_branch != source || pr.target_branch != target || pr.state != "OPEN" {
+            fail refuse("Bitbucket accepted the request but returned a different branch pair or a closed pull request. Reconcile it before trying again.")
+        }
+        pr
+    }
+
+    fn default_branch(account: str, repo: branchline.remote.Mapping) -> str fails { branchline.remote.Failure } {
+        let v = get(account, root(repo)?)?
+        if !std.text.eq_ignore_ascii_case(branchline.net.word(v, "full_name"), named(repo)) || repo.uuid.is_some() && branchline.net.text(v, "uuid") != repo.uuid {
+            fail refuse("Bitbucket returned a different or incomplete repository. Check its mapping.")
+        }
+        let name = branchline.net.word(v, "mainbranch.name")
+        if !valid_branch(name) { fail refuse("Bitbucket did not return a default branch for ${named(repo)}.") }
+        name
+    }
+
+    fn branch(account: str, repo: branchline.remote.Mapping, name: str) -> Option<str> fails { branchline.remote.Failure } {
+        if !valid_branch(name) { fail refuse("Choose a valid branch name.") }
+        let v = try { get(account, "${root(repo)?}/refs/branches/${encoded(name)}")? } catch { e => if e.status == .Some(404) { return .None } else { fail e.clone() } }
+        if branchline.net.word(v, "name") != name { fail refuse("Bitbucket returned a different or incomplete branch for ${named(repo)}.") }
+        .Some(captured(account, repo, branchline.net.word(v, "target.hash"))?)
+    }
+
+    fn merge_base(account: str, repo: branchline.remote.Mapping, source: str, target: str) -> str fails { branchline.remote.Failure } {
+        if !branchline.remote.valid_hash(source) || !branchline.remote.valid_hash(target) { fail refuse("Capture complete branch revisions before comparing them.") }
+        captured(account, repo, branchline.net.word(get(account, "${root(repo)?}/merge-base/$source..$target")?, "hash"))?
+    }
+
+    fn conflicts(account: str, repo: branchline.remote.Mapping, source: str, target: str) -> Vec<branchline.remote.Conflict> fails { branchline.remote.Failure } {
+        if !branchline.remote.valid_hash(source) || !branchline.remote.valid_hash(target) { fail refuse("Capture complete branch revisions before checking merge conflicts.") }
+        let out: Vec<branchline.remote.Conflict> = []
+        // Asking about commits, not the pull request, keeps the answer about what was reviewed.
+        for v in pages(account, "${root(repo)?}/file-conflicts/$source..$target?pagelen=100")? {
+            let path = branchline.net.word(v, "path")
+            let odd = !branchline.remote.valid_path(path, false)
+            for name in ["scenario", "message"] { if branchline.net.dig(v, name) is .Some(x) && !x.is_str() { odd = true } }
+            if odd { fail refuse("Bitbucket returned incomplete merge conflict details. Refresh and check again before merging.") }
+            out.push(branchline.remote.Conflict { path, scenario: branchline.net.word(v, "scenario"), message: branchline.net.word(v, "message") })
+        }
+        out
+    }
+
+    fn changes(account: str, repo: branchline.remote.Mapping, base: str, head: str) -> Vec<branchline.remote.Changed> fails { branchline.remote.Failure } {
+        if !branchline.remote.valid_hash(base) || !branchline.remote.valid_hash(head) { fail refuse("Capture complete branch revisions before comparing them.") }
+        let out: Vec<branchline.remote.Changed> = []
+        // Bitbucket names the newer commit first.
+        for v in pages(account, "${root(repo)?}/diffstat/$head..$base?topic=false&renames=true&pagelen=100")? {
+            let c = branchline.remote.Changed {
+                status: branchline.net.word(v, "status"), old_path: branchline.net.text(v, "old.path"), new_path: branchline.net.text(v, "new.path")
+                added: branchline.net.number(v, "lines_added") ?? 0, removed: branchline.net.number(v, "lines_removed") ?? 0
+            }
+            let safe = c.old_path.is_some() || c.new_path.is_some()
+            for p in [c.old_path.clone(), c.new_path.clone()] { if p is .Some(path) && !branchline.remote.valid_path(path, false) { safe = false } }
+            if !safe || c.status.len() == 0 { fail refuse("Bitbucket returned an unsupported or incomplete file change.") }
+            out.push(move c)
+        }
+        out
+    }
+
+    fn file(account: str, repo: branchline.remote.Mapping, commit: str, path: str, limit: u64) -> branchline.remote.Raw fails { branchline.remote.Failure } {
+        let at = source_path(repo, commit, path)?
+        let key = "$account $limit $at"
+        let kept: Option<branchline.remote.Raw> = std.sync.Shared.with_mutex(shelf, { mut s => let hit = s.files.get_cloned(key); if hit.is_some() { hit } else { s.old_files.get_cloned(key) } })
+        if kept is .Some(raw) { return raw.clone() }
+        let raw = download(account, at, limit)?
+        if !raw.redirected { std.sync.Shared.with_mutex(shelf, { mut s => s.keep_file(key, raw) }) }
+        raw
+    }
+
+    fn meta(account: str, repo: branchline.remote.Mapping, commit: str, path: str) -> Option<branchline.remote.Meta> fails { branchline.remote.Failure } {
+        let at = source_path(repo, commit, path)?
+        let key = "$account $at"
+        let kept: Option<branchline.remote.Meta> = std.sync.Shared.with_mutex(shelf, { mut s => let hit = s.metas.get_cloned(key); if hit.is_some() { hit } else { s.old_metas.get_cloned(key) } })
+        if kept.is_some() { return kept }
+        let v = try { get(account, "$at?format=meta")? } catch { e => if e.status == .Some(404) { return .None } else { fail e.clone() } }
+        if branchline.net.word(v, "type") != "commit_file" || branchline.net.word(v, "path") != path || !is_list(v, "attributes") { fail refuse("Bitbucket returned incomplete metadata for $path.") }
+        let meta = branchline.remote.Meta { size: branchline.net.number(v, "size") ?? 0, attributes: words(v, "attributes") }
+        std.sync.Shared.with_mutex(shelf, { mut s => s.keep_meta(key, meta) })
+        .Some(meta)
+    }
+
+    /// Looks through the folders level by level, each level side by side.
+    fn pointers(account: str, repo: branchline.remote.Mapping, commit: str) -> Vec<branchline.remote.Pointer> fails { branchline.remote.Failure } {
+        if !branchline.remote.valid_hash(commit) { fail refuse("Capture complete branch revisions before comparing them.") }
+        let out: Vec<branchline.remote.Pointer> = []
+        let seen: Set<str> = Set.new()
+        let level: Vec<str> = [""]
+        while level.len() > 0 {
+            for f in level { if !seen.insert(f.clone()) || seen.len() > MAX_FOLDERS { fail refuse("The remote directory listing is incomplete.") } }
+            let found = match move std.tasks.all_n(level.len(), SIDE_BY_SIDE, { i => try read_folder(account, repo, commit, level[i]) }) { .Ok(f) => move f, .Err(e) => fail e }
+            level = []
+            for f in move found { level.append_move(move f.folders); out.append_move(move f.pointers) }
+        }
+        out
+    }
+
+    fn comments(account: str, pr: branchline.remote.PullRequest) -> Vec<branchline.remote.RemoteComment> fails { branchline.remote.Failure } {
+        let out: Vec<branchline.remote.RemoteComment> = []
+        for v in pages(account, "${pr_path(pr)?}/comments?pagelen=100")? { out.push(comment_of(v)?) }
+        out
+    }
+
+    fn add_comment(account: str, pr: branchline.remote.PullRequest, comment: branchline.remote.Inline) -> branchline.remote.RemoteComment fails { branchline.remote.Failure } {
+        if comment.body.trim().len() == 0 || !branchline.remote.valid_path(comment.path, false) { fail refuse("Choose a valid file and enter feedback.") }
+        let place = Place { path: comment.path.clone(), from: comment.from, to: comment.to, start_from: comment.start_from, start_to: comment.start_to }
+        comment_of(write(account, .Post, "${pr_path(pr)?}/comments", std.json.encode(NewComment { content: Content { raw: comment.body.clone() }, inline: place }))?)?
+    }
+
+    fn edit_comment(account: str, pr: branchline.remote.PullRequest, id: u64, body: str) -> branchline.remote.RemoteComment fails { branchline.remote.Failure } {
+        if body.trim().len() == 0 { fail refuse("Enter feedback before updating the comment.") }
+        comment_of(write(account, .Put, comment_path(pr, id)?, std.json.encode(Edit { content: Content { raw: body.clone() } }))?)?
+    }
+
+    fn delete_comment(account: str, pr: branchline.remote.PullRequest, id: u64) fails { branchline.remote.Failure } { let _ = write(account, .Delete, comment_path(pr, id)?, "")? }
+
+    fn resolve_comment(account: str, pr: branchline.remote.PullRequest, id: u64, resolved: bool) fails { branchline.remote.Failure } {
+        let _ = write(account, if resolved { .Post } else { .Delete }, "${comment_path(pr, id)?}/resolve", "")?
+    }
+
+    fn approve(account: str, pr: branchline.remote.PullRequest) fails { branchline.remote.Failure } { let _ = write(account, .Post, "${pr_path(pr)?}/approve", "")? }
+
+    /// Bitbucket keeps one state per reviewer, so this replaces an approval.
+    fn request_changes(account: str, pr: branchline.remote.PullRequest) fails { branchline.remote.Failure } { let _ = write(account, .Post, "${pr_path(pr)?}/request-changes", "")? }
+
+    fn merge(account: str, pr: branchline.remote.PullRequest) -> branchline.remote.Merged fails { branchline.remote.Failure } { start_merge(account, pr)? }
+
+    fn merge_status(account: str, pr: branchline.remote.PullRequest, task: str) -> branchline.remote.Task fails { branchline.remote.Failure } {
+        if !is_task(task) { fail refuse("The merge task ID is invalid.") }
+        // Failing to read the status says nothing about the merge. Only these answers are final.
+        let v = try { get(account, "${pr_path(pr)?}/merge/task-status/${encoded(task)}")? } catch {
+            e => if e.status == .Some(400) { return .Failed { reason: e.message.clone() } } else { fail e.clone() }
+        }
+        match branchline.net.word(v, "task_status") {
+            "SUCCESS" => .Success
+            "PENDING" => .Pending
+            "FAILED" | "FAILURE" => .Failed { reason: "Bitbucket reported that the merge task failed." }
+            _ => fail refuse("Bitbucket returned an unrecognized merge task result. Refresh to reconcile before retrying.")
+        }
+    }
+
+    fn check_write(account: str, repo: branchline.remote.Mapping) fails { branchline.remote.Failure } {
+        let _ = root(repo)?
+        let query = encoded("repository.full_name=${std.json.encode(named(repo))}")
+        for v in pages(account, "/2.0/user/workspaces/${repo.workspace}/permissions/repositories?q=$query")? {
+            let may = branchline.net.word(v, "permission")
+            if (may == "write" || may == "admin") && std.text.eq_ignore_ascii_case(branchline.net.word(v, "repository.full_name"), named(repo)) { return }
+        }
+        fail refuse("The connected account needs repository write access to update pointers in ${repo.relative_path}.")
+    }
+
+    fn push_login(account: str) -> branchline.remote.Login fails { branchline.remote.Failure } { branchline.accounts.Accounts.login(account)? }
+}

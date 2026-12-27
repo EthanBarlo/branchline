@@ -1,0 +1,374 @@
+/// Ports the Bitbucket cases of `tests/providers.test.ts`.
+namespace branchline.bitbucket
+
+priv const S: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const D: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const M: str = "cccccccccccccccccccccccccccccccccccccccc"
+priv const BASE: str = "https://api.bitbucket.org/2.0/repositories/team/repo"
+priv const HOME: str = "{11111111-1111-1111-1111-111111111111}"
+
+priv fn repo() -> branchline.remote.Mapping { branchline.remote.Mapping { relative_path: ".", workspace: "team", repo_slug: "repo" } }
+priv fn account() -> Vec<branchline.remote.Connection> { [branchline.remote.Connection { id: "bb", kind: .Bitbucket, label: "Bitbucket", email: "user@example.com", account_id: "{user}", display_name: "User" }] }
+
+/// A pull request as Bitbucket sends it.
+priv struct Sample { id: u64 = 3, title: str = "\"Review me\"", source: str = "feature/APP-123", target: str = "main", source_hash: str = S, target_hash: str = D, source_home: str = HOME, state: str = "OPEN", target_name: str = "team/repo", more: str = "", strategies: str = ",\"merge_strategies\":[\"merge_commit\"]" }
+
+priv fn json(p: Sample) -> str {
+    "{\"id\":${p.id},\"title\":${p.title},\"source\":{\"branch\":{\"name\":${std.json.encode(p.source)}},\"commit\":{\"hash\":\"${p.source_hash}\"},\"repository\":{\"uuid\":\"${p.source_home}\",\"full_name\":\"team/repo\"}},\"destination\":{\"branch\":{\"name\":\"${p.target}\"${p.strategies}},\"commit\":{\"hash\":\"${p.target_hash}\"},\"repository\":{\"uuid\":\"$HOME\",\"full_name\":\"${p.target_name}\"}},\"author\":{\"uuid\":\"{author}\",\"display_name\":\"Author\"},\"reviewers\":[{\"account_id\":\"r1\"}],\"participants\":[{\"user\":{\"uuid\":\"{r}\"},\"approved\":true,\"state\":\"approved\"}],\"state\":\"${p.state}\",\"links\":{\"html\":{\"href\":\"https://bitbucket.org/team/repo/pull-requests/${p.id}\"}}${p.more}}"
+}
+
+priv fn list(values: Vec<str>) -> str { "{\"values\":[${std.text.join(values, ",")}]}" }
+priv fn on(when: str, body: str) needs { branchline.net.Script } { branchline.net.Script.on(branchline.net.Route.new(when, body)) }
+priv fn refuses(when: str, status: u64) needs { branchline.net.Script } { branchline.net.Script.on(branchline.net.Route.refuses(when, status)) }
+
+/// Counts the requests whose method and address match.
+priv fn count(pattern: str) -> u64 needs { branchline.net.Script } {
+    let n: u64 = 0
+    for r in branchline.net.Script.sent() { if "${r.method.text()} ${r.url}".contains(pattern) { n += 1 } }
+    n
+}
+
+priv fn sample(source: str) -> branchline.remote.PullRequest { branchline.remote.PullRequest { id: 3, repository: repo(), title: "t", url: "", source_branch: source.clone(), target_branch: "main", source_hash: S, target_hash: D, author: branchline.remote.Person { id: "a", name: "A" }, state: "OPEN" } }
+
+priv fn why<T>(r: Result<T, branchline.remote.Failure>) -> branchline.remote.Failure { match r { .Ok(_) => branchline.remote.Failure.new("nothing failed"), .Err(e) => e.clone() } }
+
+test "branch names are checked as Git does" {
+    for good in ["main", "feature/APP-123", "feature/quoted\"branch"] { assert valid_branch(good) }
+    for bad in ["", "..", "../main", "main\n", "/main", "a b", "a/.b", "a.lock", "a.", "a@{1}", "a//b", "main/"] { assert !valid_branch(bad) }
+}
+
+test "a pull request keeps what a review needs, with shortened commits completed once per read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        let short = Sample { source_hash: S[0..12], target_hash: D[0..12] }
+        on("GET $BASE/pullrequests*", list([json(short), json(Sample { id: 4, ..short.clone() })]))
+        on("GET $BASE/pullrequests/3", json(short))
+        on("GET $BASE/commit/${S[0..12]}", "{\"hash\":\"$S\"}")
+        on("GET $BASE/commit/${D[0..12]}", "{\"hash\":\"$D\"}")
+        let found = branchline.remote.Bitbucket.open_pull_requests("bb", repo())?
+        assert found.len() == 2 && found[0].id == 3 && found[1].id == 4
+        for p in found { assert p.source_hash == S && p.target_hash == D && p.unsupported_reason is .None }
+        let p = found[0].clone()
+        assert p.repository.uuid == .Some(HOME) && p.author.name == "Author" && p.reviewers[0].id == "r1" && p.reviewers[0].name == "Reviewer"
+        assert p.participants[0].approved && p.participants[0].changes_requested == .Some(false) && p.merge_strategies == ["merge_commit"]
+        assert p.url == "https://bitbucket.org/team/repo/pull-requests/3" && p.checks is .None
+        assert count("/commit/") == 2
+        assert branchline.remote.Bitbucket.pull_request("bb", repo(), 3, false)?.source_hash == S
+        // A shortened id can stop being unique, so nothing is remembered between reads.
+        assert count("/commit/") == 4
+    }
+}
+
+test "a request from a fork is listed but can't be opened, and its commits aren't looked up here" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        let fork = Sample { id: 4, source_home: "{fork}", source_hash: "dddddddddddd", target_hash: D[0..12] }
+        on("GET $BASE/pullrequests*", list([json(Sample {}), json(fork)]))
+        on("GET $BASE/pullrequests/4", json(fork))
+        let found = branchline.remote.Bitbucket.open_pull_requests("bb", repo())?
+        assert found.len() == 2 && found[0].unsupported_reason is .None && (found[1].unsupported_reason ?? "").contains("forks")
+        assert why(try branchline.remote.Bitbucket.pull_request("bb", repo(), 4, false)).message.contains("forks")
+        assert count("/commit/") == 0
+    }
+}
+
+test "a shortened commit needs a full id that matches it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        on("GET $BASE/pullrequests/3", json(Sample { source_hash: S[0..12] }))
+        for body in ["{}", "{\"hash\":\"not-a-hash\"}", "{\"hash\":\"${S[0..12]}\"}", "{\"hash\":\"$D\"}"] {
+            on("GET $BASE/commit/*", body)
+            let said = why(try branchline.remote.Bitbucket.pull_request("bb", repo(), 3, false)).message
+            assert said.contains("team/repo PR #3: source.commit.hash") && said.contains("full hash matching the captured abbreviated ID")
+        }
+        for status in [403u64, 404, 409] {
+            refuses("GET $BASE/commit/*", status)
+            let e = why(try branchline.remote.Bitbucket.pull_request("bb", repo(), 3, false))
+            assert e.status == .Some(status) && e.message.starts_with("Could not resolve source.commit.hash for team/repo PR #3. ")
+        }
+    }
+}
+
+test "bad fields are described by shape and never repeated" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        on("*", "{\"values\":[{\"id\":3,\"title\":{\"secret\":\"private-title\"},\"source\":{\"branch\":{\"name\":\"x\"},\"commit\":{\"hash\":\"private-secret\"},\"repository\":{}},\"destination\":{\"branch\":{},\"commit\":{\"hash\":\"abc\"},\"repository\":null}}]}")
+        let said = why(try branchline.remote.Bitbucket.open_pull_requests("bb", repo())).message
+        for part in ["team/repo PR #3", "title (object; invalid type)", "source.commit.hash (string, 14 characters; invalid format)", "destination.branch.name (missing; missing)", "destination.commit.hash (string, 3 characters; unsupported length)", "destination.repository (null; missing)", "Settings → Diagnostics"] { assert said.contains(part) }
+        assert !said.contains("private-")
+        for odd in ["{\"values\":[null]}", "{\"values\":[1]}", "{\"values\":[{\"id\":0}]}"] {
+            on("*", odd)
+            assert why(try branchline.remote.Bitbucket.open_pull_requests("bb", repo())).message.contains("team/repo pull request: id (")
+        }
+        on("*", list([json(Sample { target_name: "team/other" })]))
+        assert why(try branchline.remote.Bitbucket.open_pull_requests("bb", repo())).message.contains("different repository")
+    }
+}
+
+test "a list that may be incomplete fails instead of looking short" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        let first = "GET $BASE/file-conflicts/$S..$D?pagelen=100"
+        for body in ["null", "{}", "{\"values\":[],\"truncated\":true}", "{\"values\":[],\"size\":1}", "{\"values\":[],\"next\":\"\"}", "{\"values\":[],\"next\":7}", "{\"values\":[null]}", "{\"values\":[{}]}", "{\"values\":[{\"path\":\"../secret\"}]}", "{\"values\":[{\"path\":\"a.ts\",\"scenario\":false}]}", "{\"values\":[{\"path\":\"a.ts\",\"message\":{}}]}", "{\"values\":[],\"next\":\"/2.0/repositories/team/repo/file-conflicts/$S..$D?pagelen=100\"}"] {
+            on(first, body)
+            assert (try branchline.remote.Bitbucket.conflicts("bb", repo(), S, D)) is .Err(_)
+        }
+        on(first, "{\"values\":[],\"next\":\"https://attacker.example/next\"}")
+        assert why(try branchline.remote.Bitbucket.conflicts("bb", repo(), S, D)).message.contains("unsafe") && count("attacker") == 0
+        on(first, "{\"values\":[],\"size\":0}")
+        assert branchline.remote.Bitbucket.conflicts("bb", repo(), S, D)?.len() == 0
+        on(first, "{\"values\":[{\"path\":\"src/a.ts\",\"scenario\":\"content\",\"message\":\"Both\"}],\"size\":2,\"next\":\"$BASE/file-conflicts/$S..$D?pagelen=100&page=2\"}")
+        on("GET $BASE/file-conflicts/*page=2", "{\"values\":[{\"path\":\"modules/core\",\"scenario\":\"new-scenario\"}],\"size\":2}")
+        let found = branchline.remote.Bitbucket.conflicts("bb", repo(), S, D)?
+        assert found.len() == 2 && found[0].message == "Both" && found[1] == (branchline.remote.Conflict { path: "modules/core", scenario: "new-scenario" })
+        let before = branchline.net.Script.sent().len()
+        let short: str = S[0..12].clone()
+        assert (try branchline.remote.Bitbucket.conflicts("bb", repo(), short, D)) is .Err(_) && (try branchline.remote.Bitbucket.conflicts("bb", repo(), S, "main")) is .Err(_)
+        assert branchline.net.Script.sent().len() == before
+    }
+}
+
+test "branches, the default branch and merge bases are checked, and only a 404 means missing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        on(BASE.replace("https", "GET https"), "{\"full_name\":\"team/repo\",\"uuid\":\"$HOME\",\"mainbranch\":{\"name\":\"main\"}}")
+        on("GET $BASE/refs/branches/feature%2FAPP-123", "{\"name\":\"feature/APP-123\",\"target\":{\"hash\":\"${S[0..12]}\"}}")
+        on("GET $BASE/commit/${S[0..12]}", "{\"hash\":\"$S\"}")
+        on("GET $BASE/merge-base/$S..$D", "{\"hash\":\"$M\"}")
+        refuses("GET $BASE/refs/branches/missing", 404)
+        let known = repo()
+        known.uuid = .Some(HOME)
+        assert branchline.remote.Bitbucket.default_branch("bb", known)? == "main"
+        known.uuid = .Some("{22222222-2222-2222-2222-222222222222}")
+        assert why(try branchline.remote.Bitbucket.default_branch("bb", known)).message.contains("different or incomplete repository")
+        assert branchline.remote.Bitbucket.branch("bb", repo(), "feature/APP-123")? == .Some(S)
+        assert branchline.remote.Bitbucket.branch("bb", repo(), "missing")? is .None
+        assert branchline.remote.Bitbucket.merge_base("bb", repo(), S, D)? == M
+        for name in ["", "../main", "main\n"] { assert why(try branchline.remote.Bitbucket.branch("bb", repo(), name)).message.contains("valid branch") }
+        for body in ["{\"name\":\"other\",\"target\":{\"hash\":\"$S\"}}", "{\"name\":\"main\"}", "{\"name\":\"main\",\"target\":{\"hash\":\"invalid\"}}"] {
+            on("GET $BASE/refs/branches/main", body)
+            assert (try branchline.remote.Bitbucket.branch("bb", repo(), "main")) is .Err(_)
+        }
+        // The branch is there; failing to complete its commit must not make it look missing.
+        on("GET $BASE/refs/branches/main", "{\"name\":\"main\",\"target\":{\"hash\":\"${D[0..12]}\"}}")
+        refuses("GET $BASE/commit/*", 404)
+        assert (try branchline.remote.Bitbucket.branch("bb", repo(), "main")) is .Err(_)
+        for status in [401u64, 403, 500] {
+            refuses("GET $BASE/refs/branches/main", status)
+            assert why(try branchline.remote.Bitbucket.branch("bb", repo(), "main")).status == .Some(status)
+        }
+    }
+}
+
+test "finding requests escapes the branch, reads every page and rechecks a state that lags" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        let odd = "feature/quoted\"branch"
+        on("GET $BASE/pullrequests?*", "{\"values\":[${json(Sample { source: odd.clone() })}],\"next\":\"$BASE/pullrequests?page=2\"}")
+        on("GET $BASE/pullrequests?page=2", list([json(Sample { id: 4, source: odd.clone(), target: "release", state: "MERGED" })]))
+        let found = branchline.remote.Bitbucket.find_pull_requests("bb", repo(), odd, ["OPEN", "MERGED"])?
+        assert found.len() == 2 && found[0].target_branch == "main" && found[1].target_branch == "release"
+        assert branchline.net.Script.sent()[0].url == "$BASE/pullrequests?pagelen=50&q=source.branch.name%3D%22feature%2Fquoted%5C%22branch%22&state=OPEN&state=MERGED"
+        assert why(try branchline.remote.Bitbucket.find_pull_requests("bb", repo(), "other", ["OPEN", "MERGED"])).message.contains("outside the requested branch")
+        let branch = "feature/APP-123"
+        on("GET $BASE/pullrequests?*", list([json(Sample { state: "MERGED" })]))
+        on("GET $BASE/pullrequests/3", json(Sample { state: "MERGED" }))
+        assert branchline.remote.Bitbucket.find_pull_requests("bb", repo(), branch, ["OPEN"])?.len() == 0
+        on("GET $BASE/pullrequests/3", json(Sample {}))
+        assert branchline.remote.Bitbucket.find_pull_requests("bb", repo(), branch, ["OPEN"])?[0].state == "OPEN"
+        for changed in [Sample { source: "other" }, Sample { target: "other" }, Sample { id: 99 }, Sample { state: "UNKNOWN" }] {
+            on("GET $BASE/pullrequests/3", json(changed))
+            let said = why(try branchline.remote.Bitbucket.find_pull_requests("bb", repo(), branch, ["OPEN"])).message
+            assert said.contains("team/repo PR #") && said.contains("requested source “feature/APP-123” in OPEN; received")
+        }
+        refuses("GET $BASE/pullrequests/3", 403)
+        assert why(try branchline.remote.Bitbucket.find_pull_requests("bb", repo(), branch, ["OPEN"])).status == .Some(403)
+        let wrong: Vec<Vec<str>> = [["CLOSED"], ["OPEN", ""], []]
+        for states in wrong { assert (try branchline.remote.Bitbucket.find_pull_requests("bb", repo(), branch, states)) is .Err(_) }
+    }
+}
+
+test "creating a request sends it once, keeps the branch and checks what came back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        let made = json(Sample {})
+        on("POST $BASE/pullrequests", made)
+        let pr = branchline.remote.Bitbucket.create_pull_request("bb", repo(), "feature/APP-123", "main", "Review me", "Reference")?
+        assert pr.id == 3 && branchline.net.Script.sent().len() == 1
+        assert branchline.net.Script.sent()[0].body == "{\"title\":\"Review me\",\"description\":\"Reference\",\"source\":{\"branch\":{\"name\":\"feature/APP-123\"}},\"destination\":{\"branch\":{\"name\":\"main\"}},\"close_source_branch\":false}"
+        on("POST $BASE/pullrequests", json(Sample { target: "release" }))
+        let other = why(try branchline.remote.Bitbucket.create_pull_request("bb", repo(), "feature/APP-123", "main", "t", ""))
+        assert other.message.contains("different branch pair") && other.status is .None
+        on("POST $BASE/pullrequests", json(Sample { source_hash: S[0..12] }))
+        refuses("GET $BASE/commit/*", 403)
+        let unread = why(try branchline.remote.Bitbucket.create_pull_request("bb", repo(), "feature/APP-123", "main", "t", ""))
+        assert unread.message.contains("accepted PR creation") && unread.status is .None
+        refuses("POST $BASE/pullrequests", 400)
+        assert why(try branchline.remote.Bitbucket.create_pull_request("bb", repo(), "feature/APP-123", "main", "t", "")).status == .Some(400)
+        let before = branchline.net.Script.sent().len()
+        assert (try branchline.remote.Bitbucket.create_pull_request("bb", repo(), "main", "main", "t", "")) is .Err(_) && (try branchline.remote.Bitbucket.create_pull_request("bb", repo(), "a", "main", " ", "")) is .Err(_)
+        assert branchline.net.Script.sent().len() == before
+    }
+}
+
+test "details add strategies and checks, and their absence never blocks a review" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        on("GET $BASE/pullrequests/3", json(Sample { strategies: "" }))
+        on("GET $BASE/refs/branches/main", "{\"name\":\"main\",\"merge_strategies\":[\"merge_commit\",\"squash\",7]}")
+        on("GET $BASE/commit/$S/statuses*", "{\"values\":[{\"name\":\"Build\",\"state\":\"SUCCESSFUL\",\"url\":\"https://bitbucket.org/x\"},{\"key\":\"k\",\"url\":\"javascript:alert(1)\"}]}")
+        let pr = branchline.remote.Bitbucket.pull_request("bb", repo(), 3, true)?
+        assert pr.merge_strategies == ["merge_commit", "squash"]
+        let checks = pr.checks.clone() ?? []
+        assert checks.len() == 2 && checks[0].url == .Some("https://bitbucket.org/x") && checks[1] == (branchline.remote.Check { name: "k", state: "UNKNOWN" })
+        refuses("GET $BASE/refs/*", 403)
+        refuses("GET $BASE/commit/*", 500)
+        let bare = branchline.remote.Bitbucket.pull_request("bb", repo(), 3, true)?
+        assert bare.merge_strategies.len() == 0 && bare.checks is .None
+    }
+}
+
+test "comments keep their lines, and unusual answers are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        let pr = sample("a")
+        on("POST $BASE/pullrequests/3/comments", "{\"id\":12,\"user\":{\"uuid\":\"{user}\"},\"content\":{\"raw\":\"Hi\"},\"inline\":{\"path\":\"src/a.ts\",\"start_to\":2,\"to\":5,\"from\":null},\"resolution\":null}")
+        let made = branchline.remote.Bitbucket.add_comment("bb", pr, branchline.remote.Inline { body: "Hi", path: "src/a.ts", start_to: .Some(2), to: .Some(5) })?
+        assert made.author_id == "{user}" && made.start_to == .Some(2) && made.to == .Some(5) && made.from is .None && !made.resolved && made.url == ""
+        assert branchline.net.Script.sent()[0].body == "{\"content\":{\"raw\":\"Hi\"},\"inline\":{\"path\":\"src/a.ts\",\"to\":5,\"start_to\":2}}"
+        on("GET $BASE/pullrequests/3/comments*", "{\"values\":[{\"id\":1,\"resolution\":{\"type\":\"x\"},\"deleted\":true}]}")
+        let found = branchline.remote.Bitbucket.comments("bb", pr)?
+        assert found[0].resolved && found[0].deleted && found[0].body == ""
+        on("GET $BASE/pullrequests/3/comments*", "{\"values\":[{\"id\":\"1\"}]}")
+        assert (try branchline.remote.Bitbucket.comments("bb", pr)) is .Err(_)
+        branchline.net.Script.on(branchline.net.Route { when: "DELETE $BASE/pullrequests/3/comments/7*", status: 204, body: "" })
+        on("PUT $BASE/pullrequests/3/comments/7", "{\"id\":7}")
+        on("POST $BASE/pullrequests/3/*", "{}")
+        branchline.remote.Bitbucket.delete_comment("bb", pr, 7)?
+        branchline.remote.Bitbucket.resolve_comment("bb", pr, 7, true)?
+        branchline.remote.Bitbucket.resolve_comment("bb", pr, 7, false)?
+        branchline.remote.Bitbucket.approve("bb", pr)?
+        branchline.remote.Bitbucket.request_changes("bb", pr)?
+        assert branchline.remote.Bitbucket.edit_comment("bb", pr, 7, "New")?.id == 7
+        assert count("POST $BASE/pullrequests/3/comments/7/resolve") == 1 && count("DELETE $BASE/pullrequests/3/comments/7/resolve") == 1 && count("/request-changes") == 1 && count("/approve") == 1
+        assert (try branchline.remote.Bitbucket.edit_comment("bb", pr, 7, " ")) is .Err(_) && (try branchline.remote.Bitbucket.delete_comment("bb", pr, 0)) is .Err(_)
+        assert (try branchline.remote.Bitbucket.add_comment("bb", pr, branchline.remote.Inline { body: "x", path: "../a" })) is .Err(_)
+    }
+}
+
+test "a merge keeps the source branch and follows a task" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        let pr = sample("a")
+        let bodies: Vec<(str, str)> = [("{\"task_id\":\"task-123\"}", ""), ("{}", "https://api.bitbucket.org/2.0/repositories/team/repo/pullrequests/3/merge/task-status/task-123"), ("{\"links\":{\"self\":{\"href\":\"/2.0/repositories/team/repo/pullrequests/3/merge/task-status/task-123\"}}}", "")]
+        for b in bodies {
+            branchline.net.Script.on(branchline.net.Route { when: "POST $BASE/pullrequests/3/merge", status: 202, body: b.0.clone(), headers: [("Location", b.1.clone())] })
+            assert branchline.remote.Bitbucket.merge("bb", pr)?.task == .Some("task-123")
+        }
+        assert branchline.net.Script.sent()[0].body == "{\"type\":\"pullrequest\",\"merge_strategy\":\"merge_commit\",\"close_source_branch\":false}"
+        for b in ["{}", "{\"task_id\":\"a/b\"}", "{\"links\":{\"self\":{\"href\":\"https://attacker.example/merge/task-status/x\"}}}"] {
+            branchline.net.Script.on(branchline.net.Route { when: "POST *", status: 202, body: b.clone() })
+            let e = why(try branchline.remote.Bitbucket.merge("bb", pr))
+            assert e.message.contains("without a usable task ID") && e.status is .None
+        }
+        let path = "GET $BASE/pullrequests/3/merge/task-status/task-123"
+        on(path, "{\"task_status\":\"SUCCESS\"}")
+        assert branchline.remote.Bitbucket.merge_status("bb", pr, "task-123")? == .Success
+        on(path, "{\"task_status\":\"PENDING\"}")
+        assert branchline.remote.Bitbucket.merge_status("bb", pr, "task-123")? == .Pending
+        refuses(path, 400)
+        assert branchline.remote.Bitbucket.merge_status("bb", pr, "task-123")? is .Failed(_)
+        // Not being able to look says nothing about the merge.
+        for status in [403u64, 409, 500] {
+            refuses(path, status)
+            assert why(try branchline.remote.Bitbucket.merge_status("bb", pr, "task-123")).status == .Some(status)
+        }
+        on(path, "{\"task_status\":\"NEW\"}")
+        assert why(try branchline.remote.Bitbucket.merge_status("bb", pr, "task-123")).message.contains("unrecognized")
+    }
+}
+
+test "a merge that may have happened never looks refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        let pr = sample("a")
+        let merged = json(Sample { state: "MERGED", more: ",\"merge_commit\":{\"hash\":\"${M[0..12]}\"}" })
+        on("POST $BASE/pullrequests/3/merge", merged)
+        on("GET $BASE/commit/${M[0..12]}", "{\"hash\":\"$M\"}")
+        let done = branchline.remote.Bitbucket.merge("bb", pr)?
+        if done.pr is .Some(p) { assert p.state == "MERGED" && p.merge_commit == .Some(M) } else { assert false }
+        refuses("GET $BASE/commit/*", 403)
+        let e = why(try branchline.remote.Bitbucket.merge("bb", pr))
+        assert e.status is .None && e.message.contains("HTTP 403") && e.message.contains("accepted the merge; refresh to reconcile")
+        for status in [302u64, 500, 503] {
+            refuses("POST *", status)
+            assert why(try branchline.remote.Bitbucket.merge("bb", pr)).status is .None
+        }
+        branchline.net.Script.on(branchline.net.Route { when: "POST *", broken: .Some(.TimedOut) })
+        assert why(try branchline.remote.Bitbucket.merge("bb", pr)).status is .None
+        on("POST *", "<html>")
+        let html = why(try branchline.remote.Bitbucket.merge("bb", pr))
+        assert html.status is .None && html.message.contains("unreadable merge result")
+        refuses("POST *", 409)
+        assert why(try branchline.remote.Bitbucket.merge("bb", pr)).status == .Some(409)
+    }
+}
+
+test "changes run from base to head with both paths checked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        on("GET $BASE/diffstat/$S..$M?topic=false&renames=true&pagelen=100", "{\"values\":[{\"status\":\"renamed\",\"lines_added\":1,\"lines_removed\":2,\"old\":{\"path\":\"old name.txt\"},\"new\":{\"path\":\"new name.txt\"}},{\"status\":\"added\",\"old\":null,\"new\":{\"path\":\"a\"}}]}")
+        let found = branchline.remote.Bitbucket.changes("bb", repo(), M, S)?
+        assert found[0] == (branchline.remote.Changed { status: "renamed", old_path: .Some("old name.txt"), new_path: .Some("new name.txt"), added: 1, removed: 2 })
+        assert found[1] == (branchline.remote.Changed { status: "added", new_path: .Some("a") })
+        for body in ["{\"values\":[{\"status\":\"added\",\"new\":{\"path\":\"../a\"}}]}", "{\"values\":[{\"status\":\"added\"}]}", "{\"values\":[{\"new\":{\"path\":\"a\"}}]}"] {
+            on("GET $BASE/diffstat/*", body)
+            assert (try branchline.remote.Bitbucket.changes("bb", repo(), M, S)) is .Err(_)
+        }
+    }
+}
+
+test "files and their details are read once per commit, within a limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        let at = "GET $BASE/src/$S/dir/new%20name.txt"
+        branchline.net.Script.on(branchline.net.Route { when: at.clone(), body: "changed\n", headers: [("ETag", "tag")] })
+        on("$at?format=meta", "{\"type\":\"commit_file\",\"path\":\"dir/new name.txt\",\"size\":8,\"attributes\":[\"executable\"]}")
+        let path = "dir/new name.txt"
+        for _i in 0..2 {
+            let raw = branchline.remote.Bitbucket.file("bb", repo(), S, path, 100)?
+            assert raw.bytes == .Some(std.bytes.of_str("changed\n")) && raw.etag == "tag" && !raw.too_large
+            assert branchline.remote.Bitbucket.meta("bb", repo(), S, path)? == .Some(branchline.remote.Meta { size: 8, attributes: ["executable"] })
+        }
+        assert branchline.net.Script.sent().len() == 2
+        // A different limit is a different answer.
+        let small = branchline.remote.Bitbucket.file("bb", repo(), S, path, 4)?
+        assert small.too_large && small.bytes is .None && small.etag == "tag"
+        refuses("GET $BASE/src/$S/lfs*", 301)
+        assert branchline.remote.Bitbucket.file("bb", repo(), S, "lfs", 100)?.redirected
+        branchline.net.Script.on(branchline.net.Route { when: "GET $BASE/src/$S/none", status: 204, body: "" })
+        assert (try branchline.remote.Bitbucket.file("bb", repo(), S, "none", 100)) is .Err(_)
+        refuses("GET $BASE/src/$S/gone?format=meta", 404)
+        assert branchline.remote.Bitbucket.meta("bb", repo(), S, "gone")? is .None
+        on("GET $BASE/src/$S/odd?format=meta", "{\"type\":\"commit_directory\",\"path\":\"odd\",\"attributes\":[]}")
+        assert (try branchline.remote.Bitbucket.meta("bb", repo(), S, "odd")) is .Err(_)
+        assert (try branchline.remote.Bitbucket.file("bb", repo(), "main", "a", 100)) is .Err(_) && (try branchline.remote.Bitbucket.file("bb", repo(), S, "../a", 100)) is .Err(_)
+    }
+}
+
+test "pointers are found in every folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        on("GET $BASE/src/$S/?pagelen=100", "{\"values\":[{\"type\":\"commit_directory\",\"path\":\"libs\"},{\"type\":\"commit_file\",\"path\":\"a.ts\",\"attributes\":[]},{\"type\":\"commit_file\",\"path\":\"top\",\"attributes\":[\"subrepository\"]}]}")
+        on("GET $BASE/src/$S/libs/?pagelen=100", "{\"values\":[{\"type\":\"commit_file\",\"path\":\"libs/core\",\"attributes\":[\"subrepository\"]}]}")
+        on("GET $BASE/src/$S/top", "$M\n")
+        on("GET $BASE/src/$S/libs/core", D)
+        let found = branchline.remote.Bitbucket.pointers("bb", repo(), S)?
+        assert found.len() == 2 && found[0] == (branchline.remote.Pointer { path: "top", hash: M }) && found[1] == (branchline.remote.Pointer { path: "libs/core", hash: D })
+        on("GET $BASE/src/$S/libs/core", "nonsense")
+        assert why(try branchline.remote.Bitbucket.pointers("bb", repo(), S)).message.contains("libs/core could not be read")
+        on("GET $BASE/src/$S/libs/?pagelen=100", "{\"values\":[{\"type\":\"commit_directory\",\"path\":\"libs\"}]}")
+        assert why(try branchline.remote.Bitbucket.pointers("bb", repo(), S)).message.contains("listing is incomplete")
+    }
+}
+
+test "pushing needs write access to that very repository" {
+    provide { std.sys.Host, std.tasks.PoolTasks, branchline.diagnostics.Diagnostics.Off, branchline.net.Net.Scripted([]), branchline.accounts.Accounts.Fixed(account()), branchline.remote.Bitbucket.Live } {
+        let when = "GET https://api.bitbucket.org/2.0/user/workspaces/team/permissions/repositories?q=repository.full_name%3D%22team%2Frepo%22"
+        on(when, "{\"values\":[{\"permission\":\"write\",\"repository\":{\"full_name\":\"Team/Repo\"}}]}")
+        branchline.remote.Bitbucket.check_write("bb", repo())?
+        for body in ["{\"values\":[]}", "{\"values\":[{\"permission\":\"read\",\"repository\":{\"full_name\":\"team/repo\"}}]}", "{\"values\":[{\"permission\":\"admin\",\"repository\":{\"full_name\":\"team/other\"}}]}"] {
+            on(when, body)
+            assert why(try branchline.remote.Bitbucket.check_write("bb", repo())).message.contains("write access")
+        }
+        assert branchline.remote.Bitbucket.push_login("bb")?.email == "user@example.com"
+        let bad = repo()
+        bad.workspace = "../x"
+        assert (try branchline.remote.Bitbucket.check_write("bb", bad)) is .Err(_)
+    }
+}
