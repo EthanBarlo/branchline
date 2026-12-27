@@ -1,0 +1,1085 @@
+/// Approves and merges every pull request of a review, then deletes the merged source branches.
+///
+/// Each step is saved in the `Book` before it goes out. When a merge's answer is lost, the item stays
+/// `Unknown` and is never sent again: resuming asks Bitbucket what happened first. Branches are only
+/// deleted once every pull request is confirmed merged, and only at the exact commit reviewed.
+namespace branchline.merge
+
+/// How many repositories are worked on at once.
+const HANDS: [u64; 4] = [0, 1, 2, 3]
+const STOPPED: str = "Stopped. Resume to continue where this left off."
+
+/// How long to watch a merge Bitbucket took on as a task.
+@derive(Copy)
+pub struct Polling {
+    pub attempts: u64 = 16
+    pub interval_ns: u64 = 2_000_000_000
+    pub timeout_ns: u64 = 30_000_000_000
+}
+
+pub struct Preview {
+    /// The pull requests as Bitbucket has them now.
+    pub pull_requests: Vec<branchline.remote.PullRequest> = []
+    /// Why this can't start yet.
+    pub blockers: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+/// What one operation works from. The review and its files don't change while it runs.
+priv struct Given {
+    b: view branchline.remote.Book
+    action: branchline.remote.Act
+    review: view branchline.store.Review
+    settings: view branchline.remote.ProjectSettings
+    snap: view branchline.remote.RemoteSnapshot
+    who: view branchline.remote.Connection
+    polling: Polling
+}
+
+/// Work for the crew, numbered by its position in the list each kind uses.
+@derive(Copy)
+priv enum Work { Reconcile, Conflicts, Check, Pointers, Merge, Clean }
+
+/// A pull request, or a branch that will get one, as far as pointers care.
+priv struct Part {
+    repository: branchline.remote.Mapping
+    source: str
+    state: str
+    id: Option<u64> = .None
+}
+
+priv struct Jobs {
+    prs: Vec<branchline.remote.PullRequest> = []
+    rows: Vec<branchline.remote.BranchRow> = []
+    parts: Vec<Part> = []
+    folders: Vec<str> = []
+}
+
+/// What checks found, by job, so the wording comes out in a steady order.
+priv struct Found {
+    blockers: Vec<(u64, str)> = []
+    warnings: Vec<(u64, str)> = []
+    live: Vec<(u64, branchline.remote.PullRequest)> = []
+}
+
+// ---- The saved state ----
+
+priv fn failure(message: str) -> branchline.remote.Failure { branchline.remote.Failure.new(message) }
+
+priv fn item(s: branchline.remote.ReviewState, key: str) -> Option<branchline.remote.MergeItem> {
+    if s.operation is .Some(op) { for i in op.items { if i.pr_key == key { return .Some(i.clone()) } } }
+    .None
+}
+
+priv fn row(s: branchline.remote.ReviewState, folder: str) -> Option<branchline.remote.BranchRow> {
+    if s.repositories is .Some(rows) { for r in rows { if r.repository.relative_path == folder { return .Some(r.clone()) } } }
+    .None
+}
+
+priv fn rows(s: branchline.remote.ReviewState) -> Vec<branchline.remote.BranchRow> { if s.repositories is .Some(all) { all.clone() } else { [] } }
+
+priv fn edit_operation(mut s: branchline.remote.ReviewState, edit: |mut branchline.remote.Operation| -> ()) {
+    let .Some(op) = std.mem.replace(mut s.operation, .None) else { return }
+    edit(mut op)
+    s.operation = .Some(move op)
+}
+
+priv fn edit_rows(mut s: branchline.remote.ReviewState, edit: |mut branchline.remote.BranchRow| -> ()) {
+    let .Some(all) = std.mem.replace(mut s.repositories, .None) else { return }
+    for r in mut all { edit(mut r) }
+    s.repositories = .Some(move all)
+}
+
+/// The saved progress of one pull request.
+priv fn progress(g: Given, key: str) -> branchline.remote.MergeItem fails { branchline.remote.Failure } {
+    let .Some(i) = item(g.b.read(), key) else { fail failure("The merge operation is unavailable.") }
+    i
+}
+
+/// Saves a change to one pull request's progress.
+priv fn note(g: Given, key: str, edit: |mut branchline.remote.MergeItem| -> ()) needs { branchline.remote.Keeper, std.sys.Clock } fails { branchline.remote.Failure } {
+    let _ = progress(g, key)?
+    let now = branchline.store.now()
+    g.b.change({ mut s =>
+        edit_operation(mut s, { mut op =>
+            for i in mut op.items { if i.pr_key == key { edit(mut i) } }
+            op.updated_at = now.clone()
+        })
+    })?
+}
+
+priv fn note_check(g: Given, folder: str, state: branchline.remote.CheckState, error: Option<str>) needs { branchline.remote.Keeper } fails { branchline.remote.Failure } {
+    g.b.change({ mut s =>
+        edit_rows(mut s, { mut r =>
+            if r.repository.relative_path == folder { r.check = .Some(branchline.remote.RowCheck { state, error: error.clone() }) }
+        })
+    })?
+}
+
+priv fn pause(b: branchline.remote.Book, why: str) needs { branchline.remote.Keeper, std.sys.Clock } fails { branchline.remote.Failure } {
+    let now = branchline.store.now()
+    b.change({ mut s =>
+        edit_operation(mut s, { mut op =>
+            op.state = .Paused
+            op.error = .Some(why.clone())
+            op.updated_at = now.clone()
+            for i in mut op.items { i.phase = .None }
+        })
+    })?
+}
+
+priv fn depth(folder: str) -> u64 { if folder == "." { 0 } else { folder.split("/").len() } }
+
+/// Deepest repositories first, so submodules come before the repositories that hold them.
+priv fn deeper(a: str, b: str) -> Ordering { if depth(a) == depth(b) { a.cmp(b) } else { depth(b).cmp(depth(a)) } }
+
+priv fn same_revision(a: branchline.remote.PullRequest, b: branchline.remote.PullRequest) -> bool { a.source_hash == b.source_hash && a.target_hash == b.target_hash }
+
+priv fn holds(parent: branchline.remote.Mapping, child: branchline.remote.Mapping) -> bool { child.parent_relative_path == .Some(parent.relative_path.clone()) }
+
+priv fn standard(pr: branchline.remote.PullRequest) -> bool { pr.merge_strategies.contains("merge_commit") }
+
+priv fn read_pr(g: Given, pr: branchline.remote.PullRequest) -> branchline.remote.PullRequest needs { branchline.remote.Bitbucket } fails { branchline.remote.Failure } {
+    branchline.remote.Bitbucket.pull_request(g.who.id, pr.repository, pr.id, true)?
+}
+
+// ---- Dealing work out ----
+
+priv fn do_job(g: Given, crew: branchline.publish.Crew, found: std.sync.Mutex<Found>, jobs: Jobs, work: Work, ix: u64) -> Option<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    match work {
+        .Reconcile => reconcile(g, crew, ix)?
+        .Conflicts => { check_missing(g, found, jobs.rows[ix], ix)?; .None }
+        .Check => { check_pr(g, found, jobs.prs[ix], ix)?; .None }
+        .Pointers => { check_pointers(g, found, jobs.parts, ix); .None }
+        .Merge => merge_one(g, crew, jobs.prs, ix)?
+        .Clean => clean_one(g, crew, jobs.folders[ix])?
+    }
+}
+
+priv fn hand(g: Given, crew: branchline.publish.Crew, found: std.sync.Mutex<Found>, jobs: Jobs, work: Work) needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock } {
+    while crew.next() is .Some(ix) {
+        let said = try do_job(g, crew, found, jobs, work, ix)
+        crew.done(ix, match said { .Ok(why) => why.clone(), .Err(e) => .Some(e.message.clone()) })
+    }
+}
+
+/// Runs jobs `0..count` and answers why they stopped early, after everything that started is done.
+priv fn stage(g: Given, crew: branchline.publish.Crew, found: std.sync.Mutex<Found>, jobs: Jobs, work: Work, count: u64, after: Vec<Vec<u64>>) -> Option<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock } {
+    crew.open(count, after)
+    std.tasks.par_for(HANDS, { _ => hand(g, crew, found, jobs, work) })
+    crew.reason()
+}
+
+priv fn block(found: std.sync.Mutex<Found>, ix: u64, why: str) { found.with { mut f => f.blockers.push((ix, why.clone())) } }
+priv fn warn(found: std.sync.Mutex<Found>, ix: u64, why: str) { found.with { mut f => f.warnings.push((ix, why.clone())) } }
+
+// ---- Checking before anything is sent ----
+
+/// Fails when the two commits conflict, or when that can't be told.
+priv fn check_conflicts(g: Given, repo: branchline.remote.Mapping, id: Option<u64>, source: str, target: str) needs { branchline.remote.Bitbucket } fails { branchline.remote.Failure } {
+    let name: str = if id is .Some(n) { "${repo.relative_path} #$n" } else { repo.relative_path.clone() }
+    let all = try { branchline.remote.Bitbucket.conflicts(g.who.id, repo, source, target)? } catch { branchline.remote.Failure { message, .. } => fail failure("$name: could not check merge conflicts. $message") }
+    if all.is_empty() { return }
+    let paths: Vec<str> = []
+    for c in all { if !paths.contains(c.path) { paths.push(c.path.clone()) } }
+    fail failure("$name: merge conflicts in ${std.text.join(paths, ", ")}. Resolve conflicts in Bitbucket, then refresh and review before merging.")
+}
+
+/// A changed branch without a pull request: it would conflict just the same once it has one.
+priv fn check_missing(g: Given, found: std.sync.Mutex<Found>, r: branchline.remote.BranchRow, ix: u64) needs { branchline.remote.Bitbucket, branchline.remote.Keeper } fails { branchline.remote.Failure } {
+    let folder = r.repository.relative_path
+    let said = try {
+        if r.source_hash is .Some(source) && r.target_hash is .Some(target) { check_conflicts(g, r.repository, .None, source, target)? }
+        else { fail failure("$folder: could not check merge conflicts because the reviewed commits are unavailable. Refresh the review.") }
+    }
+    if said is .Err(e) {
+        block(found, ix, e.message)
+        note_check(g, folder, .Failed, .Some(e.message.clone()))?
+    }
+}
+
+/// Everything that would keep one pull request from being approved or merged.
+priv fn check_pr(g: Given, found: std.sync.Mutex<Found>, reviewed: branchline.remote.PullRequest, ix: u64) needs { branchline.remote.Bitbucket, branchline.remote.Keeper } fails { branchline.remote.Failure } {
+    let folder = reviewed.repository.relative_path
+    // A check that failed for the whole group stays visible.
+    let shown = !(row(g.b.read(), folder) is .Some(r) && r.check is .Some(c) && c.state is .Failed)
+    if shown { note_check(g, folder, .Checking, .None)? }
+    let wrong: Vec<str> = []
+    let looked = try look_at(g, found, reviewed, ix, mut wrong)
+    if looked is .Err(e) { wrong.push("$folder: ${e.message}") }
+    for w in wrong { block(found, ix, w) }
+    if shown { note_check(g, folder, if wrong.is_empty() { .Ready } else { .Failed }, if wrong.is_empty() { .None } else { .Some(std.text.join(wrong, "\n")) })? }
+}
+
+priv fn look_at(g: Given, found: std.sync.Mutex<Found>, reviewed: branchline.remote.PullRequest, ix: u64, mut wrong: Vec<str>) needs { branchline.remote.Bitbucket } fails { branchline.remote.Failure } {
+    let pr = read_pr(g, reviewed)?
+    found.with { mut f => f.live.push((ix, pr.clone())) }
+    let folder = pr.repository.relative_path
+    let name = "$folder #${pr.id}"
+    let merging = g.action is .Merge
+    if pr.state == "MERGED" {
+        if !(item(g.b.read(), pr.key()) is .Some(i) && i.merge is .Merged) { warn(found, ix, "$name is already merged.") }
+        return
+    }
+    let open = pr.state == "OPEN"
+    // Commits pushed since, such as a new pointer commit, have to be seen before they are approved.
+    let current = same_revision(reviewed, pr)
+    if !open { wrong.push("$name is ${std.text.ascii_lower_str(pr.state)}.") }
+    if pr.author.id == g.who.account_id { warn(found, ix, "$name: your own approval does not count toward Bitbucket's required approval count.") }
+    if pr.draft { wrong.push("$name is a draft.") }
+    if !current { wrong.push("$name changed. Refresh and review the latest changes first.") }
+    if merging && !standard(pr) { wrong.push("$folder does not permit standard merge commits.") }
+    if merging && open && !pr.draft && current { check_conflicts(g, pr.repository, .Some(pr.id), pr.source_hash, pr.target_hash)? }
+    if pr.checks is .Some(checks) {
+        let bad = false
+        for c in checks { if c.state != "SUCCESSFUL" { bad = true } }
+        if bad { warn(found, ix, "$folder has pending or unsuccessful build checks. Bitbucket will enforce its configured merge rules.") }
+    }
+    if pr.task_count is .Some(n) && n > 0 { warn(found, ix, "$folder has $n PR task(s). Bitbucket will enforce required task resolution.") }
+}
+
+/// Whether the repository above each changed submodule is part of the review, up to the root.
+priv fn check_parents(g: Given, parts: Vec<Part>) -> Vec<str> {
+    let wrong: Vec<str> = []
+    for child in parts {
+        let repo = child.repository.clone()
+        let folder = repo.relative_path.clone()
+        if folder != "." && (repo.parent_relative_path.is_none() || repo.submodule_path.is_none()) {
+            wrong.push("Pointer updates need the parent repository and submodule path for $folder. Complete its mapping, then remove and reopen this PR review.")
+            continue
+        }
+        if mapped(g, folder) is .Some(m) {
+            if m.parent_relative_path != repo.parent_relative_path || m.submodule_path != repo.submodule_path {
+                wrong.push("The parent mapping for $folder changed. Restore it or remove and reopen this PR review before updating pointers.")
+                continue
+            }
+            repo = m.clone()
+        }
+        let seen: Vec<str> = []
+        while repo.parent_relative_path is .Some(up) {
+            let parent = up.clone()
+            if seen.contains(repo.relative_path) { wrong.push("The submodule parent mapping contains a cycle."); break }
+            seen.push(repo.relative_path.clone())
+            let next: Option<branchline.remote.Mapping> = .None
+            for p in parts { if p.repository.relative_path == parent { next = .Some(p.repository.clone()) } }
+            if next is .Some(n) { repo = mapped(g, parent) ?? n.clone() } else {
+                wrong.push("Pointer updates require an existing parent PR or reviewed branch changes for $parent. Add a parent PR or turn pointer updates off.")
+                break
+            }
+        }
+    }
+    wrong
+}
+
+priv fn mapped(g: Given, folder: str) -> Option<branchline.remote.Mapping> {
+    for m in g.settings.repositories { if m.relative_path == folder { return .Some(m.clone()) } }
+    .None
+}
+
+/// Whether the parent at `ix` can take new pointers for the submodules in this review.
+priv fn check_pointers(g: Given, found: std.sync.Mutex<Found>, parts: Vec<Part>, ix: u64) needs { branchline.remote.Bitbucket } {
+    let parent = parts[ix].clone()
+    let folder = parent.repository.relative_path
+    let children = [p.clone() for p in parts if holds(parent.repository, p.repository)]
+    if children.is_empty() { return }
+    let done = parent.state == "MERGED"
+    for c in children { if c.state != "MERGED" { done = false } }
+    // A merged parent already gave its result to the repository above it. Asking for it to be open
+    // again would strand a resumed nested merge.
+    if done { return }
+    if parent.state != "OPEN" { block(found, ix, "Parent PR $folder #${parent.id ?? 0} must remain open until its child pointers are updated."); return }
+    let there = try {
+        branchline.remote.Bitbucket.check_write(g.who.id, parent.repository)?
+        branchline.remote.Bitbucket.pointers(g.who.id, parent.repository, parent.source)?
+    }
+    match there {
+        .Err(e) => block(found, ix, "$folder: ${e.message}")
+        .Ok(entries) => for c in children {
+            let known = false
+            for e in entries { if c.repository.submodule_path == .Some(e.path.clone()) { known = true } }
+            if !known { block(found, ix, "The parent PR does not contain an existing submodule pointer for ${c.repository.relative_path}.") }
+        }
+    }
+}
+
+priv fn missing_prs(s: branchline.remote.ReviewState) -> Vec<branchline.remote.BranchRow> { [r.clone() for r in rows(s) if r.status is .Changes && r.pr_id.is_none()] }
+
+priv fn once(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in all { if !out.contains(t) { out.push(t.clone()) } }
+    out
+}
+
+priv fn in_order(move found: Vec<(u64, str)>) -> Vec<str> {
+    let all = move found
+    all.sort_by({ (a: (u64, str), b: (u64, str)) -> Ordering => a.0.cmp(b.0) })
+    [t.1.clone() for t in all]
+}
+
+/// Checks everything. `group` also checks every branch against what was reviewed.
+priv fn look(g: Given, crew: branchline.publish.Crew, group: bool) -> Preview needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    let s = g.b.read()
+    if g.who.id != s.connection_id { fail failure("Reconnect the Bitbucket account this review was opened with.") }
+    let out = Preview {}
+    let loading = branchline.remote_files.is_loading(g.snap)
+    if g.snap.repos.is_empty() { out.blockers.push("Open and refresh this PR review before taking an action.") }
+    if loading { out.blockers.push("Wait for all repositories to finish loading before approving or merging.") }
+    let partial = false
+    for r in g.snap.repos { if !r.error.is_empty() { partial = true } }
+    for f in g.snap.files { if !f.unavailable.is_empty() { partial = true } }
+    if partial && !loading { out.blockers.push("Some PR contents could not be loaded. Refresh the complete review before approving or merging.") }
+    if group { for w in branchline.publish.Branches.preflight(g.b, g.review, g.settings, g.snap, .None)? { out.blockers.push(w.clone()) } }
+    if crew.halted() { fail failure(STOPPED) }
+    let missing = missing_prs(s)
+    for r in missing { out.warnings.push("${r.repository.relative_path}: a pull request will be created for the reviewed branch changes before ${if g.action is .Merge { "merging" } else { "approval" }}.") }
+    if !missing.is_empty() { out.warnings.push("You will own automatically created pull requests. Your approval does not count toward Bitbucket's required approval count; another reviewer may still be needed.") }
+
+    let found: std.sync.Mutex<Found> = std.sync.Mutex.new(Found {})
+    let jobs = Jobs { prs: s.pull_requests.clone(), rows: missing.clone() }
+    let conflicts: Option<str> = if g.action is .Merge { stage(g, crew, found, jobs, .Conflicts, missing.len(), []) } else { .None }
+    let saved = try g.b.change({ mut s =>
+        edit_rows(mut s, { mut r => if r.pr_id is .Some(_) && !(r.check is .Some(c) && c.state is .Failed) { r.check = .Some(branchline.remote.RowCheck { state: .Queued }) } })
+    })
+    // Conflicts and policies are numbered apart, so the wording keeps this order.
+    let first = found.with { mut f => std.mem.replace(mut f.blockers, []) }
+    let checks = stage(g, crew, found, jobs, .Check, jobs.prs.len(), [])
+    let Found { blockers, warnings, live } = std.sync.Mutex.into_inner(move found)
+    if saved is .Err(e) { fail e.clone() }
+    for w in in_order(move first) { out.blockers.push(w.clone()) }
+    if conflicts is .Some(why) { out.blockers.push(why.clone()) }
+    for w in in_order(move blockers) { out.blockers.push(w.clone()) }
+    for w in in_order(move warnings) { out.warnings.push(w.clone()) }
+    if checks is .Some(why) { out.blockers.push(why.clone()) }
+    if crew.halted() { fail failure(STOPPED) }
+    for i in 0..jobs.prs.len() { for l in live { if l.0 == i { out.pull_requests.push(l.1.clone()) } } }
+
+    if g.action is .Merge && g.settings.update_submodule_pointers && out.pull_requests.len() == jobs.prs.len() {
+        let unfinished = !missing.is_empty()
+        for pr in out.pull_requests { if !(item(s, pr.key()) is .Some(i) && i.merge is .Merged) { unfinished = true } }
+        // Finished work needs no further preparation when resuming.
+        if unfinished { for w in look_at_pointers(g, crew, out.pull_requests, missing) { out.blockers.push(w.clone()) } }
+        out.warnings.push("Parent pointer commits pause this operation for review and checks before each parent merge.")
+    }
+    let open_notes = false
+    for c in g.review.comments { if !c.resolved { open_notes = true } }
+    if open_notes { out.warnings.push("Unresolved local feedback remains in this review. Publish feedback separately before merging if it should appear in Bitbucket.") }
+    out.blockers = once(out.blockers)
+    out.warnings = once(out.warnings)
+    out
+}
+
+priv fn look_at_pointers(g: Given, crew: branchline.publish.Crew, prs: Vec<branchline.remote.PullRequest>, missing: Vec<branchline.remote.BranchRow>) -> Vec<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock } {
+    let wrong: Vec<str> = []
+    if (try branchline.pointers.Pointers.identity(g.review.repo_path, crew.stop)) is .Err(e) { wrong.push(e.message.clone()) }
+    let parts = [Part { repository: p.repository.clone(), source: p.source_hash.clone(), state: p.state.clone(), id: .Some(p.id) } for p in prs]
+    for r in missing { if r.source_hash is .Some(source) { parts.push(Part { repository: r.repository.clone(), source: source.clone(), state: "OPEN" }) } }
+    for w in check_parents(g, parts) { wrong.push(w.clone()) }
+    let found: std.sync.Mutex<Found> = std.sync.Mutex.new(Found {})
+    let count = parts.len()
+    let stuck = stage(g, crew, found, Jobs { parts: move parts }, .Pointers, count, [])
+    let Found { blockers, .. } = std.sync.Mutex.into_inner(move found)
+    for w in in_order(move blockers) { wrong.push(w.clone()) }
+    if stuck is .Some(why) { wrong.push(why.clone()) }
+    wrong
+}
+
+// ---- What Bitbucket says happened ----
+
+/// Records a merge Bitbucket confirmed. Fails, after saving it, when the merged commit isn't the one
+/// that was reviewed: nothing else may go ahead on top of unseen work.
+priv fn confirm(g: Given, crew: branchline.publish.Crew, pr: branchline.remote.PullRequest, skipped: Option<bool>) needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.sys.Clock } fails { branchline.remote.Failure } {
+    let key = pr.key()
+    let folder = pr.repository.relative_path
+    let before = progress(g, key)?
+    // Saved before looking at the branch, which can take time or fail without changing the merge.
+    note(g, key, { mut i =>
+        i.merge = .Merged
+        if pr.merge_commit is .Some(c) { i.merge_commit = .Some(c.clone()) }
+        i.phase = .None
+        if skipped is .Some(v) { i.skipped = .Some(v) }
+        i.error = .None
+    })?
+    let expected = before.source_hash.clone()
+    for reviewed in g.b.read().pull_requests { if reviewed.key() == key { expected = reviewed.source_hash.clone() } }
+    if pr.source_hash != expected {
+        let why = "$folder: Bitbucket confirmed a merge with a different source revision. The merge result was saved; refresh and review the changed source before continuing with other repositories."
+        crew.hold(why)
+        note(g, key, { mut i => i.error = .Some(why.clone()) })?
+        fail failure(why)
+    }
+    // The parent can be merged in Bitbucket while its pointers wait for review here. Its source was
+    // reviewed (checked above), so that wait is over.
+    let ready = before.pointer_state is .Some(_) && before.pointer_commit == .Some(pr.source_hash.clone())
+    if before.source_hash != pr.source_hash || ready {
+        note(g, key, { mut i =>
+            i.source_hash = pr.source_hash.clone()
+            if ready { i.pointer_state = .Some(.Ready) }
+        })?
+    }
+    if row(g.b.read(), folder) is .Some(r) {
+        // Clean-up waits for every merge. A branch that can't be found may also mean access was
+        // lost, so it doesn't count as deleted here.
+        if r.cleanup is .Some(c) && c.state is .Deleted { note(g, key, { mut i => i.cleanup = .Some(.Deleted) })? }
+        return
+    }
+    let there = try branchline.remote.Bitbucket.branch(g.who.id, pr.repository, pr.source_branch)
+    let swept: branchline.remote.Swept = match there { .Err(_) => .Unknown, .Ok(.Some(_)) => .Retained, .Ok(.None) => .Deleted }
+    note(g, key, { mut i => i.cleanup = .Some(swept) })?
+}
+
+/// Watches a merge Bitbucket is working on. Answers why it isn't done yet, `.None` once it is.
+priv fn poll(g: Given, crew: branchline.publish.Crew, pr: branchline.remote.PullRequest) -> Option<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.sys.Clock } fails { branchline.remote.Failure } {
+    let key = pr.key()
+    let i = progress(g, key)?
+    let .Some(task) = i.task_id else { return .Some("Merge delivery is uncertain. Resume after Bitbucket has confirmed its result.") }
+    note(g, key, { mut i => i.merge = .Merging; i.phase = .Some(.Merging); i.error = .None })?
+    let seen = try watch(g, crew, pr, i, task)
+    match seen {
+        .Ok(.None) => .None
+        .Ok(.Some(why)) => .Some(why.clone())
+        .Err(e) => {
+            crew.hold(e.message)
+            // The merge itself may be confirmed, with only a later step failing.
+            note(g, key, { mut i => if !(i.merge is .Merged) { i.merge = .Unknown }; i.phase = .None; i.error = .Some(e.message.clone()) })?
+            .Some(e.message.clone())
+        }
+    }
+}
+
+priv fn watch(g: Given, crew: branchline.publish.Crew, pr: branchline.remote.PullRequest, sent: branchline.remote.MergeItem, task: str) -> Option<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.sys.Clock } fails { branchline.remote.Failure } {
+    let key = pr.key()
+    let folder = pr.repository.relative_path
+    let until = std.sys.Clock.now() + g.polling.timeout_ns
+    for attempt in 0..g.polling.attempts {
+        if attempt > 0 { rest(crew, g.polling.interval_ns, until) }
+        if crew.halted() || std.sys.Clock.now() >= until { break }
+        // A finished task alone isn't proof enough to merge a parent on. The pull request is.
+        for looks in 0..2 {
+            let live = read_pr(g, pr)?
+            if live.state == "MERGED" { confirm(g, crew, live, .None)?; return .None }
+            if live.state != "OPEN" || live.source_hash != sent.source_hash || live.target_hash != sent.target_hash {
+                let why = "$folder: the PR changed while Bitbucket was merging it. Refresh and review its status before resuming."
+                crew.hold(why)
+                note(g, key, { mut i => i.phase = .None; i.error = .Some(why.clone()) })?
+                return .Some(why)
+            }
+            if looks == 1 { break }
+            match branchline.remote.Bitbucket.merge_status(g.who.id, live, task)? {
+                .Pending => break
+                .Success => {}
+                .Failed { reason } => {
+                    let why: str = if reason.is_empty() { "Bitbucket could not complete the merge." } else { reason.clone() }
+                    crew.hold(why)
+                    note(g, key, { mut i => i.merge = .Failed; i.phase = .None; i.error = .Some(why.clone()) })?
+                    return .Some(why)
+                }
+            }
+        }
+    }
+    let why = "$folder: Bitbucket is still merging this PR. Resume to check its result."
+    crew.hold(why)
+    note(g, key, { mut i => i.phase = .None; i.error = .Some(why.clone()) })?
+    .Some(why)
+}
+
+/// Sleeps in short steps, so stopping doesn't have to wait.
+priv fn rest(crew: branchline.publish.Crew, ns: u64, until: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let end = std.num.min(now + ns, until)
+    while now < end && !crew.halted() {
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(end - now, 50_000_000)))
+        now = std.sys.Clock.now()
+    }
+}
+
+/// Finds out what became of one pull request since the operation was last running. Only reads.
+priv fn reconcile(g: Given, crew: branchline.publish.Crew, ix: u64) -> Option<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.sys.Clock } fails { branchline.remote.Failure } {
+    let s = g.b.read()
+    let .Some(op) = s.operation else { return .None }
+    let i = op.items[ix].clone()
+    let key = i.pr_key.clone()
+    let pr: Option<branchline.remote.PullRequest> = .None
+    for p in s.pull_requests { if p.key() == key { pr = .Some(p.clone()) } }
+    let .Some(reviewed) = pr else { fail failure("A PR disappeared from the operation.") }
+    if i.task_id is .Some(_) && i.merge is .Merging | .Unknown { return poll(g, crew, reviewed)? }
+    let live = read_pr(g, reviewed)?
+    if live.state == "MERGED" {
+        confirm(g, crew, live, .Some(i.skipped ?? (i.merge is .Pending | .Failed)))?
+        return .None
+    }
+    if i.merge is .Sending {
+        // The app stopped with the request on its way. An open pull request doesn't prove that
+        // Bitbucket never got it.
+        note(g, key, { mut i => i.merge = .Unknown; i.error = .Some("Merge delivery is uncertain. Wait for Bitbucket to confirm its result before resuming.") })?
+    }
+    if i.pointer_state == .Some(.Pushing) && i.pointer_commit is .Some(commit) {
+        if live.source_hash == commit { note(g, key, { mut i => i.pointer_state = .Some(.Review) })? }
+        else if i.pointer_base == .Some(live.source_hash.clone()) { note(g, key, { mut i => i.pointer_state = .Some(.Prepared) })? }
+        else { fail failure("${live.repository.relative_path}: the parent branch changed during a pointer push. Refresh before resuming.") }
+    }
+    .None
+}
+
+// ---- Approving and merging one pull request ----
+
+/// Runs the branch checks for one repository.
+priv fn recheck(g: Given, folder: str) needs { branchline.publish.Branches } fails { branchline.remote.Failure } {
+    let wrong = branchline.publish.Branches.preflight(g.b, g.review, g.settings, g.snap, .Some([folder.clone()]))?
+    if !wrong.is_empty() { fail failure(std.text.join(wrong, "\n")) }
+}
+
+priv fn merge_one(g: Given, crew: branchline.publish.Crew, all: Vec<branchline.remote.PullRequest>, ix: u64) -> Option<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.sys.Clock } fails { branchline.remote.Failure } {
+    let pr = all[ix].clone()
+    let key = pr.key()
+    let i = progress(g, key)?
+    if i.merge is .Merged { return .None }
+    if i.merge is .Sending | .Unknown | .Merging { return .Some("${pr.repository.relative_path}: merge delivery is still uncertain or pending. Resume after Bitbucket has confirmed its result.") }
+    let said = try step_through(g, crew, all, pr)
+    match said {
+        .Ok(why) => why.clone()
+        .Err(e) => {
+            crew.hold(e.message)
+            note(g, key, { mut i => if !(i.approval is .Approved) { i.approval = .Failed }; i.error = .Some(e.message.clone()) })?
+            .Some(e.message.clone())
+        }
+    }
+}
+
+/// `.None` means done, or stopped before the next write because of another repository or the user.
+priv fn step_through(g: Given, crew: branchline.publish.Crew, all: Vec<branchline.remote.PullRequest>, reviewed: branchline.remote.PullRequest) -> Option<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.sys.Clock } fails { branchline.remote.Failure } {
+    let key = reviewed.key()
+    let folder = reviewed.repository.relative_path
+    let merging = g.action is .Merge
+    note(g, key, { mut i => i.phase = .Some(.Checking); i.error = .None })?
+    recheck(g, folder)?
+    if crew.stopped() { return .None }
+    let live = read_pr(g, reviewed)?
+    if live.state == "MERGED" { confirm(g, crew, live, .Some(true))?; return .None }
+    if !same_revision(reviewed, live) { fail failure("$folder: the PR changed. Refresh and review it before resuming.") }
+    if live.state != "OPEN" || live.draft { fail failure("$folder: the PR is not ready for approval.") }
+    if merging && !standard(live) { fail failure("Standard merge commits are no longer permitted.") }
+    if merging && g.settings.update_submodule_pointers {
+        if move_pointers(g, crew, all, live)? is .Some(why) { return .Some(why.clone()) }
+        if crew.stopped() { return .None }
+    }
+    // Bitbucket can drop approvals after a push, so they are always read again.
+    note(g, key, { mut i => i.phase = .Some(.Approving) })?
+    if crew.stopped() { return .None }
+    let approved = false
+    for p in live.participants { if p.id == g.who.account_id && p.approved { approved = true } }
+    if !approved { branchline.remote.Bitbucket.approve(g.who.id, live)? }
+    note(g, key, { mut i => i.approval = .Approved; i.phase = if merging { .Some(.Merging) } else { .None }; i.error = .None })?
+    if !merging || crew.stopped() { return .None }
+
+    recheck(g, folder)?
+    live = read_pr(g, reviewed)?
+    if !same_revision(reviewed, live) { fail failure("The PR changed after approval. Refresh before merging.") }
+    if live.state != "OPEN" || live.draft || !standard(live) { fail failure("The PR is no longer ready for a standard merge. Refresh its status before resuming.") }
+    check_conflicts(g, live.repository, .Some(live.id), live.source_hash, live.target_hash)?
+    if crew.stopped() { return .None }
+    note(g, key, { mut i =>
+        i.merge = .Sending
+        i.phase = .Some(.Merging)
+        i.skipped = .None
+        i.source_hash = live.source_hash.clone()
+        i.target_hash = live.target_hash.clone()
+        i.task_id = .None
+        i.error = .None
+    })?
+    // Saving can take a moment. Nothing has gone out yet, so this is still safe to take back.
+    if crew.stopped() { note(g, key, { mut i => i.merge = .Pending; i.phase = .None })?; return .None }
+    let sent = try send_merge(g, crew, live)
+    match sent {
+        .Ok(why) => why.clone()
+        .Err(e) => {
+            crew.hold(e.message)
+            let certain = branchline.publish.refused(e)
+            note(g, key, { mut i => if !(i.merge is .Merged) { i.merge = if certain { .Failed } else { .Unknown } }; i.phase = .None; i.error = .Some(e.message.clone()) })?
+            .Some(e.message.clone())
+        }
+    }
+}
+
+priv fn send_merge(g: Given, crew: branchline.publish.Crew, pr: branchline.remote.PullRequest) -> Option<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.sys.Clock } fails { branchline.remote.Failure } {
+    let key = pr.key()
+    let answer = branchline.remote.Bitbucket.merge(g.who.id, pr)?
+    // From here on Bitbucket has the merge. Whatever fails next leaves the result uncertain, even a
+    // later read it clearly refuses.
+    let said = try {
+        if answer.task is .Some(task) {
+            note(g, key, { mut i => i.merge = .Merging; i.task_id = .Some(task.clone()) })?
+            poll(g, crew, pr)?
+        } else {
+            let live: branchline.remote.PullRequest = if answer.pr is .Some(p) && p.state == "MERGED" { p.clone() } else { read_pr(g, pr)? }
+            if live.state == "MERGED" { confirm(g, crew, live, .None)?; Option<str>.None } else {
+                let why = "Bitbucket has not confirmed the merge. Resume to reconcile its status."
+                crew.hold(why)
+                note(g, key, { mut i => i.merge = .Unknown; i.phase = .None; i.error = .Some(why.clone()) })?
+                Option<str>.Some(why)
+            }
+        }
+    }
+    match said { .Ok(why) => why.clone(), .Err(e) => fail failure(e.message) }
+}
+
+/// Points a parent at its submodules' merged commits. Answers the reason to pause when it pushed a
+/// new commit, because that commit has to be reviewed first.
+priv fn move_pointers(g: Given, crew: branchline.publish.Crew, all: Vec<branchline.remote.PullRequest>, live: branchline.remote.PullRequest) -> Option<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, std.sys.Clock } fails { branchline.remote.Failure } {
+    let key = live.key()
+    let folder = live.repository.relative_path
+    let s = g.b.read()
+    let updates: Vec<(str, str)> = []
+    for child in all {
+        if !holds(live.repository, child.repository) { continue }
+        let i = item(s, child.key())
+        if i is .Some(c) && c.merge is .Merged && c.merge_commit is .Some(commit) && child.repository.submodule_path is .Some(path) { updates.push((path.clone(), commit.clone())) }
+        else { fail failure("Wait for all child merges to complete before updating parent pointers.") }
+    }
+    if updates.is_empty() { return .None }
+    note(g, key, { mut i => i.phase = .Some(.UpdatingPointers) })?
+    let there = branchline.remote.Bitbucket.pointers(g.who.id, live.repository, live.source_hash)?
+    let changed: Map<str, str> = Map.new()
+    for u in updates {
+        let level = false
+        for p in there { if p.path == u.0 && p.hash == u.1 { level = true } }
+        if !level { changed.insert(u.0.clone(), u.1.clone()) }
+    }
+    let i = progress(g, key)?
+    if changed.is_empty() {
+        if i.pointer_commit is .Some(commit) && commit != live.source_hash { fail failure("The pointer commit changed. Review the parent branch before resuming.") }
+        if i.pointer_state == .Some(.Review) {
+            note(g, key, { mut i => i.pointer_state = .Some(.Ready); i.source_hash = live.source_hash.clone(); i.target_hash = live.target_hash.clone() })?
+        }
+        return .None
+    }
+    let identity = branchline.pointers.Pointers.identity(g.review.repo_path, crew.stop)?
+    let login = branchline.remote.Bitbucket.push_login(g.who.id)?
+    let base = i.pointer_base ?? live.source_hash
+    let plan = branchline.pointers.Plan {
+        at: branchline.pointers.Tip { repository: live.repository.clone(), branch: live.source_branch.clone(), head: base.clone() }
+        updates: if i.pointer_children is .Some(saved) { saved.clone() } else { changed }
+        identity, operation: "${g.b.review}:$key:$base"
+    }
+    let commit: str = ""
+    if i.pointer_commit is .Some(known) { commit = known.clone() } else {
+        commit = branchline.pointers.Pointers.prepare(plan, login, crew.stop)?
+        note(g, key, { mut i =>
+            i.pointer_commit = .Some(commit.clone())
+            i.pointer_base = .Some(base.clone())
+            i.pointer_children = .Some(plan.updates.clone())
+            i.pointer_state = .Some(.Prepared)
+        })?
+    }
+    if crew.stopped() { return .None }
+    note(g, key, { mut i => i.pointer_state = .Some(.Pushing) })?
+    if crew.stopped() { note(g, key, { mut i => i.pointer_state = .Some(.Prepared) })?; return .None }
+    branchline.pointers.Pointers.push(plan, commit, login, crew.stop)?
+    let why = "$folder: pointer changes are ready for review. Refresh the PR, review the new pointers, wait for its checks, then resume."
+    crew.hold(why)
+    note(g, key, { mut i => i.pointer_state = .Some(.Review); i.approval = .Pending })?
+    .Some(why)
+}
+
+// ---- Deleting merged branches ----
+
+/// What clean-up works from, read once.
+priv struct Sweep { folder: str, row: branchline.remote.BranchRow, key: str, head: Option<str> }
+
+priv fn note_cleanup(g: Given, w: Sweep, state: branchline.remote.CleanupState, error: Option<str>) needs { branchline.remote.Keeper, std.sys.Clock } fails { branchline.remote.Failure } {
+    let now = branchline.store.now()
+    let swept: Option<branchline.remote.Swept> = match state { .Deleted => .Some(.Deleted), .Retained => .Some(.Retained), .Unknown => .Some(.Unknown), _ => .None }
+    g.b.change({ mut s =>
+        edit_rows(mut s, { mut r =>
+            if r.repository.relative_path == w.folder { r.cleanup = .Some(branchline.remote.Cleanup { state, expected_head: w.head.clone(), error: error.clone() }) }
+        })
+        edit_operation(mut s, { mut op =>
+            if swept is .Some(v) { for i in mut op.items { if i.pr_key == w.key { i.cleanup = .Some(v) } } }
+            op.updated_at = now.clone()
+        })
+    })?
+}
+
+/// Saves a problem and answers it as the reason to pause.
+priv fn give_up(g: Given, crew: branchline.publish.Crew, w: Sweep, state: branchline.remote.CleanupState, why: str) -> Option<str> needs { branchline.remote.Keeper, std.sys.Clock } fails { branchline.remote.Failure } {
+    let full: str = "${w.folder}: $why"
+    crew.hold(full)
+    note_cleanup(g, w, state, .Some(if state is .Retained { why.clone() } else { full.clone() }))?
+    .Some(full)
+}
+
+priv fn clean_one(g: Given, crew: branchline.publish.Crew, folder: str) -> Option<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    let s = g.b.read()
+    let key: str = ""
+    for pr in s.pull_requests { if pr.repository.relative_path == folder { key = pr.key() } }
+    let .Some(r) = row(s, folder) else {
+        // Reviews saved before rows existed only know whether the branch was gone after the merge.
+        if item(s, key) is .Some(i) && i.cleanup == .Some(.Deleted) { return .None }
+        return .Some("$folder: source branch cleanup is incomplete. Refresh the review and resolve the retained or unconfirmed branch before finishing.")
+    }
+    if key.is_empty() { recheck(g, folder)? } else { note(g, key, { mut i => i.phase = .Some(.Cleanup) })? }
+    let i = item(s, key)
+    let old = r.cleanup.clone()
+    // A branch deleted earlier may have been made again on purpose. That deletion doesn't cover it.
+    let done = old is .Some(c) && c.state is .Deleted | .Skipped
+    let uncertain = old is .Some(c) && c.state is .Sending | .Unknown
+    let head = r.source_hash.clone()
+    if i is .Some(v) && v.pointer_commit is .Some(commit) { head = .Some(commit.clone()) }
+    if uncertain && old is .Some(c) && c.expected_head is .Some(sent) { head = .Some(sent.clone()) }
+    let w = Sweep { folder: folder.clone(), row: r, key: key.clone(), head }
+    let out: Option<str> = .None
+    if !done {
+        let merged = i is .Some(v) && v.merge is .Merged
+        let said = try sweep(g, crew, w, merged, uncertain)
+        match said {
+            .Ok(why) => out = why.clone()
+            .Err(e) => {
+                let sending = row(g.b.read(), folder) is .Some(r) && r.cleanup is .Some(c) && c.state is .Sending
+                out = give_up(g, crew, w, if uncertain || sending { .Unknown } else { .Pending }, e.message)?
+            }
+        }
+    }
+    if !key.is_empty() { note(g, key, { mut i => i.phase = .None })? }
+    out
+}
+
+priv struct Ends { source: Option<str>, target: Option<str> }
+priv struct Uses { main: str, open: Vec<branchline.remote.PullRequest> }
+
+/// Two pairs, because the release compiler can't lower four of these in one `all`.
+priv fn read_ends(me: str, r: branchline.remote.BranchRow) -> Ends needs { branchline.remote.Bitbucket, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let (source, target) = all { branchline.remote.Bitbucket.branch(me, r.repository, r.source_branch)?, branchline.remote.Bitbucket.branch(me, r.repository, r.target_branch)? }
+    Ends { source, target }
+}
+
+priv fn read_uses(me: str, r: branchline.remote.BranchRow) -> Uses needs { branchline.remote.Bitbucket, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let (main, open) = all { branchline.remote.Bitbucket.default_branch(me, r.repository)?, branchline.remote.Bitbucket.find_pull_requests(me, r.repository, r.source_branch, ["OPEN"])? }
+    Uses { main, open }
+}
+
+/// Deletes one source branch if every reason to keep it is ruled out.
+priv fn sweep(g: Given, crew: branchline.publish.Crew, w: Sweep, merged: bool, uncertain: bool) -> Option<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    let r = w.row
+    let me = g.who.id
+    if r.pr_id is .Some(_) && !merged {
+        if crew.stopped() { return .None }
+        let why = "${w.folder}: its PR has not finished merging. Branch cleanup is paused."
+        crew.hold(why)
+        return .Some(why)
+    }
+    // This part only reads. An uncertain deletion stays uncertain on disk meanwhile, so another
+    // crash can't turn it into a new attempt.
+    note_cleanup(g, w, if uncertain { .Unknown } else { .Checking }, .None)?
+    // A private repository answers "not found" once access is lost. Reading the repository too keeps
+    // that from passing for a deleted branch.
+    let (ends, uses) = all { read_ends(me, r)?, read_uses(me, r)? }
+    let Ends { source, target } = move ends
+    let Uses { main, open } = move uses
+    let .Some(now) = source else {
+        note_cleanup(g, w, if r.source_hash is .Some(_) { .Deleted } else { .Skipped }, .None)?
+        return .None
+    }
+    if w.head != .Some(now.clone()) {
+        return give_up(g, crew, w, .Retained, if merged { "The source branch changed after its PR was merged. Reopen the branch from Pull requests to review that new work. The completed PR will not merge or delete it." } else { "The source branch contains changes that were not part of this review." })?
+    }
+    if uncertain { return give_up(g, crew, w, .Unknown, "branch deletion is unconfirmed and the branch still exists. Check Bitbucket before retrying; Branchline has not sent another deletion.")? }
+    if r.source_branch == r.target_branch || main.is_empty() || r.source_branch == main { return give_up(g, crew, w, .Retained, "The source is the target or default branch, or the default branch could not be verified.")? }
+    if !open.is_empty() { return give_up(g, crew, w, .Retained, "The source branch still has an open pull request.")? }
+    let .Some(onto) = target else { return give_up(g, crew, w, .Retained, "The target branch ${r.target_branch} is missing.")? }
+    if branchline.remote.Bitbucket.merge_base(me, r.repository, now, onto)? != now { return give_up(g, crew, w, .Retained, "The source branch has commits that are not merged into its target.")? }
+    if crew.stopped() { note_cleanup(g, w, .Pending, .None)?; return .None }
+    let login = branchline.remote.Bitbucket.push_login(me)?
+    note_cleanup(g, w, .Sending, .None)?
+    if crew.stopped() { note_cleanup(g, w, .Pending, .None)?; return .None }
+    let tip = branchline.pointers.Tip { repository: r.repository.clone(), branch: r.source_branch.clone(), head: now.clone() }
+    let sent = try branchline.pointers.Pointers.delete_branch(tip, login, crew.stop)
+    let .Err(e) = sent else {
+        // It answers only after seeing the branch gone.
+        note_cleanup(g, w, .Deleted, .None)?
+        return .None
+    }
+    if e.status == .Some(branchline.pointers.NOT_SENT) { return give_up(g, crew, w, .Pending, e.message)? }
+    // The request may have arrived. Look before deciding whether another try is safe.
+    let look = try branchline.remote.Bitbucket.branch(me, r.repository, r.source_branch)
+    match look {
+        .Err(_) => give_up(g, crew, w, .Unknown, "branch deletion could not be confirmed. ${e.message}")?
+        .Ok(.None) => { note_cleanup(g, w, .Deleted, .None)?; .None }
+        .Ok(.Some(still)) => if still != now { give_up(g, crew, w, .Retained, "The source branch changed during cleanup and was retained.")? } else {
+            // Only a clear refusal can be tried again after its cause is fixed.
+            give_up(g, crew, w, if e.status is .Some(_) { .Retained } else { .Unknown }, e.message)?
+        }
+    }
+}
+
+// ---- Whole operations ----
+
+priv fn perform(g: Given, crew: branchline.publish.Crew) needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    let nothing: std.sync.Mutex<Found> = std.sync.Mutex.new(Found {})
+    let said = try go_through(g, crew, nothing)
+    let _ = std.sync.Mutex.into_inner(move nothing)
+    match said {
+        .Ok(.None) => {
+            let now = branchline.store.now()
+            g.b.change({ mut s =>
+                edit_operation(mut s, { mut op =>
+                    op.state = .Complete
+                    op.error = .None
+                    op.updated_at = now.clone()
+                    for i in mut op.items { i.phase = .None }
+                })
+            })?
+        }
+        .Ok(.Some(why)) => pause(g.b, why)?
+        .Err(e) => {
+            if g.b.read().operation is .Some(op) && op.state is .Running { pause(g.b, e.message)? }
+            fail e.clone()
+        }
+    }
+}
+
+/// Answers why the operation has to pause, `.None` when it is complete. Fails when it can't start.
+priv fn go_through(g: Given, crew: branchline.publish.Crew, found: std.sync.Mutex<Found>) -> Option<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    let s = g.b.read()
+    if g.who.id != s.connection_id { fail failure("Reconnect the Bitbucket account this review was opened with.") }
+    if s.operation is .Some(op) {
+        g.b.change({ mut s => edit_operation(mut s, { mut op => op.state = .Running; op.error = .None }) })?
+        let unsure = stage(g, crew, found, Jobs {}, .Reconcile, op.items.len(), [])
+        if unsure is .Some(_) { return unsure }
+    }
+    let first = look(g, crew, true)?
+    if !first.blockers.is_empty() { fail failure(std.text.join(first.blockers, "\n")) }
+    let missing = [r.repository.relative_path.clone() for r in missing_prs(g.b.read())]
+    if !missing.is_empty() {
+        // The group was checked just now, and each repository is read again before its own write.
+        branchline.publish.Branches.ensure(g.b, g.review, g.settings, g.snap, missing, true)?
+        g.b.change({ mut s => branchline.branches.link_drafts(mut s) })?
+        if !missing_prs(g.b.read()).is_empty() { fail failure("Some reviewed repositories still need a pull request. Resume creation before approving or merging.") }
+        // New pull requests bring their own merge rules, which count before the first approval.
+        let second = look(g, crew, false)?
+        if !second.blockers.is_empty() { fail failure(std.text.join(second.blockers, "\n")) }
+    }
+
+    let now = branchline.store.now()
+    g.b.change({ mut s =>
+        let items: Vec<branchline.remote.MergeItem> = []
+        for pr in s.pull_requests {
+            let fresh = branchline.remote.MergeItem { pr_key: pr.key(), source_hash: pr.source_hash.clone(), target_hash: pr.target_hash.clone() }
+            if item(s, pr.key()) is .Some(old) {
+                // Refreshed commits start over only if no merge can be on its way. An uncertain one
+                // keeps the commits it was sent with.
+                let moved = old.source_hash != pr.source_hash || old.target_hash != pr.target_hash
+                if !(moved && old.merge is .Pending | .Failed && old.pointer_commit.is_none()) { fresh = old.clone() }
+            }
+            items.push(move fresh)
+        }
+        s.operation = .Some(branchline.remote.Operation { action: g.action, state: .Running, items: move items, updated_at: now.clone() })
+    })?
+
+    let s = g.b.read()
+    let prs = s.pull_requests.clone()
+    prs.sort_by({ (a: branchline.remote.PullRequest, b: branchline.remote.PullRequest) -> Ordering => deeper(a.repository.relative_path, b.repository.relative_path) })
+    let after: Vec<Vec<u64>> = []
+    if g.action is .Merge && g.settings.update_submodule_pointers {
+        for parent in prs { after.push([i for i in 0..prs.len() if holds(parent.repository, prs[i].repository)]) }
+    }
+    let count = prs.len()
+    let folders = [p.repository.relative_path.clone() for p in prs]
+    let stuck = stage(g, crew, found, Jobs { prs: move prs }, .Merge, count, after)
+    if stuck is .Some(_) { return stuck }
+    if crew.halted() { return .Some(STOPPED) }
+    if g.action is .Approve { return .None }
+
+    if g.b.read().operation is .Some(op) {
+        for i in op.items {
+            if !(i.merge is .Merged) || i.error is .Some(_) || i.pointer_state == .Some(.Review) { return .Some("Branch cleanup is waiting for every pull request to finish merging successfully.") }
+        }
+    }
+    for r in rows(g.b.read()) { if !folders.contains(r.repository.relative_path) { folders.push(r.repository.relative_path.clone()) } }
+    folders.sort_by({ (a: str, b: str) -> Ordering => deeper(a, b) })
+    let jobs = folders.len()
+    let kept = stage(g, crew, found, Jobs { folders: move folders }, .Clean, jobs, [])
+    if kept is .Some(_) { return kept }
+    if crew.halted() { .Some(STOPPED) } else { .None }
+}
+
+/// Checks whether the review can be approved or merged, without writing to Bitbucket.
+pub fn preview(b: branchline.remote.Book, action: branchline.remote.Act, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, who: branchline.remote.Connection, halt: () -> bool, report: branchline.remote.ReviewState -> ()) -> Preview needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { branchline.remote.Failure } {
+    provide { branchline.publish.Branches.Live } {
+        preview_with(Given { b, action, review, settings, snap, who, polling: Polling {} }, { => halt() }, { s => report(s) })?
+    }
+}
+
+/// Approves, or approves and merges, everything in the review, opening pull requests where needed.
+/// Run it again to resume a paused operation; it first asks Bitbucket what became of anything it had
+/// sent. Answers the saved state, whose `operation` says whether it is complete, or paused and why.
+/// Fails when it can't start. `halt` stops it between writes. `report` gets each saved state, on this
+/// thread.
+pub fn run(b: branchline.remote.Book, action: branchline.remote.Act, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, who: branchline.remote.Connection, halt: () -> bool, report: branchline.remote.ReviewState -> ()) -> branchline.remote.ReviewState needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { branchline.remote.Failure } {
+    provide { branchline.publish.Branches.Live } {
+        run_with(Given { b, action, review, settings, snap, who, polling: Polling {} }, { => halt() }, { s => report(s) })?
+    }
+}
+
+/// Keeps this thread free to report and to notice a stop while the crew works.
+priv fn attend(b: branchline.remote.Book, crew: branchline.publish.Crew, halt: () -> bool, report: branchline.remote.ReviewState -> ()) {
+    let shown = b.read()
+    loop {
+        let over = crew.wait()
+        if halt() { crew.halt() }
+        let now = b.read()
+        if now != shown { report(now); shown = move now }
+        if over { return }
+    }
+}
+
+priv fn look_then_finish(g: Given, crew: branchline.publish.Crew) -> Preview needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    defer crew.finish()
+    look(g, crew, true)?
+}
+
+priv fn perform_then_finish(g: Given, crew: branchline.publish.Crew) needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    defer crew.finish()
+    perform(g, crew)?
+}
+
+priv fn preview_with(g: Given, halt: () -> bool, report: branchline.remote.ReviewState -> ()) -> Preview needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    let crew = branchline.publish.Crew.new()
+    defer branchline.publish.Crew.drop(move crew)
+    let end: Option<Result<Preview, branchline.remote.Failure>> = .None
+    scope {
+        let job = fork { look_then_finish(g, crew)? }
+        attend(g.b, crew, halt, report)
+        end = .Some(std.tasks.Task.join(move job))
+    }
+    match move end {
+        .Some(.Ok(out)) => out
+        .Some(.Err(e)) => fail e
+        .None => fail failure("The checks ended unexpectedly.")
+    }
+}
+
+priv fn run_with(g: Given, halt: () -> bool, report: branchline.remote.ReviewState -> ()) -> branchline.remote.ReviewState needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    let crew = branchline.publish.Crew.new()
+    defer branchline.publish.Crew.drop(move crew)
+    let problem: Option<branchline.remote.Failure> = .None
+    scope {
+        let job = fork { perform_then_finish(g, crew)? }
+        attend(g.b, crew, halt, report)
+        if std.tasks.Task.join(move job) is .Err(e) { problem = .Some(e.clone()) }
+    }
+    if problem is .Some(e) { fail e.clone() }
+    g.b.read()
+}
+
+/// Whether everything was merged at the reviewed commits and every branch cleaned up, so the review
+/// can be closed. Judged only by what Bitbucket confirmed. Pure.
+pub fn finished(s: branchline.remote.ReviewState) -> bool {
+    let .Some(op) = s.operation else { return false }
+    if !(op.action is .Merge) || !(op.state is .Complete) || op.error is .Some(_) || s.pull_requests.is_empty() { return false }
+    for pr in s.pull_requests {
+        let .Some(i) = item(s, pr.key()) else { return false }
+        if !(i.merge is .Merged) || i.cleanup != .Some(.Deleted) || i.source_hash != pr.source_hash || i.error is .Some(_) { return false }
+        if i.pointer_state is .Some(p) && !(p is .Ready) { return false }
+    }
+    for r in rows(s) {
+        if r.status is .Unavailable || r.creation is .Some(_) || r.status is .Changes && r.pr_id.is_none() { return false }
+        if r.cleanup is .Some(c) { if !(c.state is .Deleted | .Skipped) { return false } }
+        else if !(r.pr_id is .Some(id) && item(s, branchline.remote.pr_key(r.repository.relative_path, id)) is .Some(i) && i.cleanup == .Some(.Deleted)) { return false }
+    }
+    true
+}
+
+// ---- Wording for the progress view ----
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Active, Complete, Warning, Waiting }
+
+@derive(Copy, Eq, Show)
+pub enum Icon { Spinner, Check, Skip, Warning, Pause, Circle, Pr }
+
+/// How far one repository is, in words.
+@derive(Eq, Show)
+pub struct Stage {
+    pub label: str
+    pub tone: Tone
+    pub icon: Icon
+    pub finished: bool = false
+    pub detail: str = ""
+    pub error: Option<str> = .None
+    pub cleanup: Option<branchline.remote.CleanupState> = .None
+}
+
+priv fn stage_of(label: str, tone: Tone, icon: Icon) -> Stage { Stage { label: label.clone(), tone, icon } }
+priv fn active(label: str) -> Stage { stage_of(label, .Active, .Spinner) }
+priv fn trouble(label: str) -> Stage { stage_of(label, .Warning, .Warning) }
+priv fn held(label: str) -> Stage { stage_of(label, .Warning, .Pause) }
+priv fn done(label: str, detail: str) -> Stage { Stage { finished: true, detail: detail.clone(), ..stage_of(label, .Complete, .Check) } }
+
+/// Words for one repository. Leave out `operation` before it starts, with `checking` during the
+/// preview and `running` between starting and the first saved step. Checks inside a step never change
+/// the step's label. Pure.
+pub fn describe(r: branchline.remote.BranchRow, pr: Option<branchline.remote.PullRequest>, i: Option<branchline.remote.MergeItem>, operation: Option<branchline.remote.Operation>, action: branchline.remote.Act, checking: bool, running: bool) -> Stage {
+    let cleanup: Option<branchline.remote.CleanupState> = .None
+    if action is .Merge {
+        if i is .Some(v) && v.cleanup is .Some(c) { cleanup = .Some(match c { .Deleted => .Deleted, .Retained => .Retained, .Unknown => .Unknown }) }
+        if r.cleanup is .Some(c) { cleanup = .Some(c.state) }
+    }
+    let error: Option<str> = r.error.clone()
+    if r.cleanup is .Some(c) && c.error is .Some(e) { error = .Some(e.clone()) }
+    if r.creation is .Some(c) && c.error is .Some(e) { error = .Some(e.clone()) }
+    if i is .Some(v) && v.error is .Some(e) { error = .Some(e.clone()) }
+    if r.check is .Some(c) && c.error is .Some(e) { error = .Some(e.clone()) }
+    let out = words(r, pr, i, operation, action, checking, running, cleanup, error is .Some(_))
+    out.cleanup = cleanup
+    out.error = error
+    out
+}
+
+priv fn words(r: branchline.remote.BranchRow, pr: Option<branchline.remote.PullRequest>, i: Option<branchline.remote.MergeItem>, operation: Option<branchline.remote.Operation>, action: branchline.remote.Act, checking: bool, starting: bool, cleanup: Option<branchline.remote.CleanupState>, failed: bool) -> Stage {
+    let merging = action is .Merge
+    let running = if operation is .Some(op) { op.state is .Running } else { starting }
+    let state: Option<branchline.remote.OperationState> = if operation is .Some(op) { .Some(op.state) } else { .None }
+    let creation: Option<branchline.remote.CreationState> = if r.creation is .Some(c) { .Some(c.state) } else { .None }
+    let merge: Option<branchline.remote.Merging> = if i is .Some(v) { .Some(v.merge) } else { .None }
+    let approval: Option<branchline.remote.Approval> = if i is .Some(v) { .Some(v.approval) } else { .None }
+    let phase: Option<branchline.remote.Phase> = if i is .Some(v) { v.phase } else { .None }
+    let merged = merge == .Some(.Merged) || pr is .Some(p) && p.state == "MERGED"
+    let empty = pr.is_none() && r.status is .NoChanges | .MissingBranch
+    let skipped: str = if empty { if r.status is .NoChanges { "Skipped · no changes" } else { "Skipped · branch missing" } }
+        else if merged && (i.is_none() || i is .Some(v) && v.skipped == .Some(true)) { "Skipped · already merged" } else { "" }
+
+    // Problems stay visible while other repositories are still being worked on.
+    if creation == .Some(.Unknown) { return held("PR creation unconfirmed") }
+    if creation == .Some(.Failed) { return trouble("PR creation failed") }
+    let retrying = running && phase is .Some(_) && i is .Some(v) && v.error.is_none()
+    let refused = merge == .Some(.Failed) || approval == .Some(.Failed) && !(merging && merge == .Some(.Merged))
+    if refused && !retrying { return trouble("Failed") }
+    if i is .Some(v) && v.pointer_state == .Some(.Review) { return held("Needs review") }
+    if merge == .Some(.Unknown) { return held("Awaiting confirmation") }
+    if cleanup is .Some(c) && c is .Retained | .Unknown { return held(if merged { "Merged · cleanup paused" } else { "Cleanup paused" }) }
+    if r.check is .Some(c) && c.state is .Failed { return trouble("Check failed") }
+    if r.status is .Unavailable { return trouble("Unavailable") }
+    if failed { return held("Paused") }
+
+    // A finished clean-up stays finished, whatever the others do.
+    if merging && (merged || empty) && cleanup is .Some(c) && c is .Deleted | .Skipped { return done("Done", skipped) }
+    if !merging && approval == .Some(.Approved) && phase.is_none() { return done("Approved", "") }
+    if !merging && empty && state == .Some(.Complete) { return Stage { finished: true, ..stage_of(skipped, .Complete, .Skip) } }
+
+    if merge is .Some(m) && m is .Sending | .Merging { return if running { active("Merging…") } else { held("Awaiting confirmation") } }
+    if creation == .Some(.Sending) { return if running { active("Creating PR…") } else { held("PR creation unconfirmed") } }
+    if running {
+        if merging && (cleanup is .Some(c) && c is .Checking | .Sending || phase == .Some(.Cleanup)) { return active("Deleting branch…") }
+        if merging && merged { return stage_of("Merged · waiting for other merges", .Waiting, .Check) }
+        if phase == .Some(.UpdatingPointers) { return active("Updating pointers…") }
+        if phase == .Some(.Approving) { return active("Approving…") }
+        if phase == .Some(.Merging) { return active("Merging…") }
+        if merging && empty { return stage_of("Waiting for merges", .Waiting, .Skip) }
+        return active("Checking…")
+    }
+    if state == .Some(.Paused) { return held(if merged { "Merged · cleanup paused" } else { "Paused" }) }
+    if checking { return active("Checking…") }
+    if merged { return stage_of(if skipped.is_empty() { "Merged" } else { skipped }, .Waiting, if skipped.is_empty() { .Check } else { .Skip }) }
+    if empty { return stage_of(skipped, .Waiting, .Skip) }
+    if pr.is_none() && r.status is .Changes { return stage_of(if merging { "Create PR, then merge" } else { "Create PR, then approve" }, .Waiting, .Pr) }
+    stage_of("Ready", .Waiting, .Circle)
+}

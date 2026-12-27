@@ -1,0 +1,981 @@
+/// Publishes review comments to Bitbucket and keeps both copies in step.
+///
+/// Every write is saved in the `Book` before it goes out, with enough to recognise its result later.
+/// When an answer is lost, the comment becomes `Unknown` and is never sent again until Bitbucket
+/// shows what happened, or the user says so.
+///
+/// Local comments belong to the window's thread, so nothing here changes them. Functions answer
+/// [[Edit]]s instead: the window calls [[apply]], saves, and then a worker calls [[settle]]. Until
+/// then the change counts as not yet taken over, so a crash in between only finds it again.
+namespace branchline.publish
+
+/// How many comments are sent at once.
+const SENDERS: [u64; 3] = [0, 1, 2]
+const MOVED: str = "The PR changed. Refresh and review its current lines before publishing."
+const CLOSED: str = "This PR is no longer open."
+const BOTH_CHANGED: str = "This comment changed in Bitbucket while you had local changes."
+
+@derive(Eq)
+pub enum Step {
+    /// Make the comment say `Edit.to`, which can mean deleting it.
+    Take
+    /// Bring back a comment deleted here.
+    Restore { comment: branchline.store.Comment }
+    /// Put the comment on other lines.
+    Move { comment: branchline.store.Comment, anchor: branchline.remote.Anchor }
+}
+
+/// One change to make to the local comments.
+@derive(Eq)
+pub struct Edit {
+    pub comment_id: str
+    /// What the comment said when this was decided, `.None` if it was gone. If it says something
+    /// else by now, the user's newer text stays and the comment becomes a conflict.
+    pub was: Option<branchline.remote.Published> = .None
+    pub to: branchline.remote.Published
+    pub step: Step = .Take
+}
+
+/// One comment that differs from Bitbucket.
+@derive(Eq)
+pub struct Item {
+    pub comment_id: str
+    pub folder: str
+    /// `.None` while the repository has no pull request.
+    pub pr_id: Option<u64> = .None
+    /// Publishing opens a pull request for this comment first.
+    pub creates_pr: bool = false
+    pub path: str
+    pub side: branchline.store.Side
+    pub line_start: u64
+    pub line_end: u64
+    pub body: str
+    pub action: branchline.remote.Change
+    pub state: branchline.remote.Delivery
+    pub error: Option<str> = .None
+    /// Bitbucket's version, in a conflict.
+    pub remote: Option<branchline.remote.Published> = .None
+}
+
+pub struct Preview {
+    pub items: Vec<Item> = []
+    /// Why nothing can be published yet.
+    pub blockers: Vec<str> = []
+    pub edits: Vec<Edit> = []
+}
+
+pub struct Outcome {
+    /// What is left to publish.
+    pub preview: Preview
+    /// Pull requests that now have changes requested, by number.
+    pub requested: Vec<u64> = []
+    pub warnings: Vec<str> = []
+    /// The user stopped it before everything was sent.
+    pub stopped: bool = false
+}
+
+/// Lines of one file version, for placing a comment. `0..0` means the whole file.
+@derive(Eq)
+pub struct Lines {
+    pub file_id: str
+    pub fingerprint: str
+    pub side: branchline.store.Side
+    pub line_start: u64
+    pub line_end: u64
+}
+
+@derive(Copy, Eq)
+pub enum Keep { Local, Remote }
+
+// ---- Values ----
+
+priv fn failure(message: str) -> branchline.remote.Failure { branchline.remote.Failure.new(message) }
+
+/// Whether the provider clearly refused, so the write certainly didn't happen.
+pub fn refused(e: branchline.remote.Failure) -> bool { e.status is .Some(code) && code >= 400 && code < 500 && code != 408 }
+
+/// Whether two versions of a comment mean the same. Comments are stored trimmed here, so spaces
+/// around one don't count.
+priv fn same(a: branchline.remote.Published, b: branchline.remote.Published) -> bool {
+    if a.deleted || b.deleted { return a.deleted == b.deleted }
+    a.resolved == b.resolved && a.body.trim() == b.body.trim()
+}
+
+priv fn acknowledged(p: branchline.remote.Publication, value: branchline.remote.Published) -> bool { p.acknowledged is .Some(a) && same(a, value) }
+
+/// What both sides last agreed on.
+priv fn last_agreed(p: branchline.remote.Publication) -> branchline.remote.Published {
+    if p.acknowledged is .Some(a) { a.clone() } else { branchline.remote.Published { body: "" } }
+}
+
+priv fn local(review: branchline.store.Review, id: str) -> Option<branchline.store.Comment> {
+    for c in review.comments { if c.id == id { return .Some(c.clone()) } }
+    .None
+}
+
+priv fn says(c: Option<branchline.store.Comment>) -> Option<branchline.remote.Published> {
+    if c is .Some(v) { .Some(branchline.remote.Published { body: v.body.clone(), resolved: v.resolved }) } else { .None }
+}
+
+/// What Bitbucket should say: the local comment, or its deletion.
+priv fn wanted(review: branchline.store.Review, p: branchline.remote.Publication) -> branchline.remote.Published {
+    if says(local(review, p.comment_id)) is .Some(v) { return v.clone() }
+    if p.acknowledged is .Some(a) { return branchline.remote.Published { deleted: true, ..a.clone() } }
+    branchline.remote.Published { body: if p.intended is .Some(i) { i.body.clone() } else { "" }, deleted: true }
+}
+
+/// The next write that brings Bitbucket closer to `value`.
+priv fn change_for(p: branchline.remote.Publication, value: branchline.remote.Published) -> Option<branchline.remote.Change> {
+    if p.remote_id.is_none() { return if value.deleted || value.resolved { .None } else { .Some(.Create) } }
+    let ack = last_agreed(p)
+    if ack.deleted { return .None }
+    if value.deleted { return .Some(.Delete) }
+    if value.body.trim() != ack.body.trim() { return .Some(.Update) }
+    if value.resolved != ack.resolved { return .Some(if value.resolved { .Resolve } else { .Reopen }) }
+    .None
+}
+
+/// The comment as Bitbucket takes it: one side only, with a start only for a range.
+priv fn inline(a: branchline.remote.Anchor, body: str) -> branchline.remote.Inline {
+    let out = branchline.remote.Inline { body: body.clone(), path: a.path.clone() }
+    if a.line_start == 0 { return out }
+    let start: Option<u64> = if a.line_start != a.line_end { .Some(a.line_start) } else { .None }
+    match a.side {
+        .Additions => { out.to = .Some(a.line_end); out.start_to = start }
+        .Deletions => { out.from = .Some(a.line_end); out.start_from = start }
+    }
+    out
+}
+
+priv fn first(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(_) { a } else { b } }
+
+priv fn sits_at(c: branchline.remote.RemoteComment, a: branchline.remote.Anchor) -> bool {
+    let i = inline(a, "")
+    c.path == i.path && c.from == i.from && c.to == i.to && first(c.start_from, c.from) == first(i.start_from, i.from) && first(c.start_to, c.to) == first(i.start_to, i.to)
+}
+
+/// Comments that could be the one `p` sent: ours, at its place, with its text, not there before it
+/// was sent, and not already linked to another local comment.
+priv fn candidates(s: branchline.remote.ReviewState, p: branchline.remote.Publication, there: Vec<branchline.remote.RemoteComment>, me: str) -> Vec<branchline.remote.RemoteComment> {
+    let out: Vec<branchline.remote.RemoteComment> = []
+    let .Some(sent) = p.intended else { return out }
+    for c in there {
+        if c.author_id != me || c.deleted || c.body.trim() != sent.body.trim() || !sits_at(c, p.anchor) { continue }
+        if p.baseline_ids is .Some(old) && old.contains(c.id) { continue }
+        let taken = false
+        for other in s.publications.values_view() { if other.remote_id == .Some(c.id) { taken = true } }
+        if !taken { out.push(c.clone()) }
+    }
+    out
+}
+
+priv fn edit_publication(mut s: branchline.remote.ReviewState, id: str, edit: |mut branchline.remote.Publication| -> ()) {
+    if s.publications.index_of_str_opt(id) is .Some(i) { s.publications.with_value_mut(i, edit) }
+}
+
+/// Saves a change to one publication.
+priv fn note(b: branchline.remote.Book, id: str, edit: |mut branchline.remote.Publication| -> ()) needs { branchline.remote.Keeper } fails { branchline.remote.Failure } {
+    b.change({ mut s => edit_publication(mut s, id, { mut p => edit(mut p) }) })?
+}
+
+priv fn link(mut p: branchline.remote.Publication, c: branchline.remote.RemoteComment) {
+    p.remote_id = .Some(c.id)
+    p.author_id = .Some(c.author_id.clone())
+    p.url = if c.url.is_empty() { .None } else { .Some(c.url.clone()) }
+}
+
+priv fn agree(mut p: branchline.remote.Publication, value: branchline.remote.Published) {
+    p.acknowledged = .Some(value.clone())
+    p.state = .Synced
+    p.error = .None
+    p.remote = .None
+}
+
+priv fn conflict(mut p: branchline.remote.Publication, there: branchline.remote.Published) {
+    p.state = .Conflict
+    p.remote = .Some(there.clone())
+    p.error = .Some(BOTH_CHANGED.clone())
+}
+
+/// The account's id in Bitbucket, after checking the review was opened with this account.
+priv fn account(s: branchline.remote.ReviewState, who: branchline.remote.Connection) -> str fails { branchline.remote.Failure } {
+    if who.id != s.connection_id { fail failure("Reconnect the Bitbucket account this review was opened with.") }
+    who.account_id.clone()
+}
+
+priv fn go_on(halt: () -> bool) fails { branchline.remote.Failure } { if halt() { fail failure("Stopped.") } }
+
+// ---- Placing comments ----
+
+/// How many lines a side has. An absent or empty side has none.
+priv fn count_lines(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let n: u64 = if text.ends_with("\n") { 0 } else { 1 }
+    for i in 0..text.len() { if text.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+priv fn file_at(snap: branchline.remote.RemoteSnapshot, l: Lines) -> u64 fails { branchline.remote.Failure } {
+    for i in 0..snap.files.len() {
+        if snap.files[i].id == l.file_id && snap.files[i].fingerprint == l.fingerprint && snap.files[i].unavailable.is_empty() { return i }
+    }
+    fail failure("Refresh the PR and select the current file version before publishing this comment.")
+}
+
+priv fn anchor(s: branchline.remote.ReviewState, snap: branchline.remote.RemoteSnapshot, l: Lines) -> branchline.remote.Anchor fails { branchline.remote.Failure } {
+    let f = snap.files[file_at(snap, l)?]
+    if l.line_end < l.line_start || l.line_start == 0 && l.line_end != 0 { fail failure("Choose a valid line range.") }
+    let count = count_lines(if l.side is .Additions { f.diff.new_text } else { f.diff.old_text })
+    if l.line_start > 0 && (f.diff.binary || f.diff.too_large || !f.diff.problem.is_empty() || l.line_end > count) { fail failure("The selected lines are not available in this PR file.") }
+    let key = branchline.remote.branch_key(f.folder)
+    let source: Option<str> = .None
+    let target: Option<str> = .None
+    for p in s.pull_requests { if p.repository.relative_path == f.folder { key = p.key(); source = .Some(p.source_hash.clone()); target = .Some(p.target_hash.clone()) } }
+    if s.repositories is .Some(rows) {
+        for r in rows {
+            if r.repository.relative_path != f.folder { continue }
+            let there = !(r.status is .Unavailable)
+            source = if there { r.source_hash.clone() } else { .None }
+            target = r.target_hash.clone()
+        }
+    }
+    if source is .Some(from) && target is .Some(to) {
+        return branchline.remote.Anchor { pr_key: key, source_hash: from.clone(), target_hash: to.clone(), path: f.remote_path.clone(), side: l.side, line_start: l.line_start, line_end: l.line_end, fingerprint: f.fingerprint.clone() }
+    }
+    fail failure("This file is not part of an available branch comparison.")
+}
+
+/// Records where new comments sit in Bitbucket, from the files the user is looking at. Call it
+/// whenever a comment is added. A comment on an older version of its file is left for
+/// [[choose_lines]]. Answers whether there is something to save. Pure, for any thread.
+pub fn capture(mut s: branchline.remote.ReviewState, review: branchline.store.Review, snap: branchline.remote.RemoteSnapshot) -> bool {
+    let changed = false
+    for c in review.comments {
+        if s.publications.contains_str(c.id) { continue }
+        let at = try anchor(s, snap, Lines { file_id: c.file_id.clone(), fingerprint: c.fingerprint.clone(), side: c.side, line_start: c.line_start, line_end: c.line_end })
+        if at is .Ok(a) {
+            s.publications.insert(c.id.clone(), branchline.remote.Publication { comment_id: c.id.clone(), anchor: a.clone(), state: .Draft, backup: .Some(c.clone()) })
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Keeps a copy of a comment that is about to be deleted here, so Bitbucket's version can bring it
+/// back. Call it just before deleting. Pure, for any thread.
+pub fn keep_deleted(mut s: branchline.remote.ReviewState, c: branchline.store.Comment) {
+    edit_publication(mut s, c.id, { mut p => p.backup = .Some(c.clone()) })
+}
+
+/// Moves a draft to lines of the current version. Pure, for any thread; the answer goes through
+/// [[apply]] and [[settle]].
+pub fn choose_lines(s: branchline.remote.ReviewState, review: branchline.store.Review, snap: branchline.remote.RemoteSnapshot, comment_id: str, to: Lines) -> Edit fails { branchline.remote.Failure } {
+    if s.publications.get_view_str(comment_id) is .Some(p) {
+        if p.remote_id is .Some(_) || p.state is .Unknown | .Sending { fail failure("Published or uncertain comments keep their original anchor. Create a new comment on the current lines.") }
+    }
+    let at = anchor(s, snap, to)?
+    let f = snap.files[file_at(snap, to)?]
+    let .Some(c) = local(review, comment_id) else { fail failure("This comment no longer exists.") }
+    let was = says(.Some(c.clone()))
+    let text = std.bytes.of_str(if to.side is .Additions { f.diff.new_text } else { f.diff.old_text })
+    c.file_id = f.id.clone()
+    c.repo_relative_path = f.folder.clone()
+    c.path = if to.side is .Deletions && f.old_path is .Some(old) { old.clone() } else { f.path.clone() }
+    c.side = to.side
+    c.line_start = to.line_start
+    c.line_end = to.line_end
+    c.fingerprint = f.fingerprint.clone()
+    c.context = ""
+    c.context_before = .Some("")
+    c.context_after = .Some("")
+    if to.line_start > 0 {
+        let x = branchline.store.capture_context(text, to.line_start, to.line_end)
+        c.context = x.context.clone()
+        c.context_before = .Some(x.before.clone())
+        c.context_after = .Some(x.after.clone())
+    }
+    Edit { comment_id: comment_id.clone(), was, to: branchline.remote.Published { body: c.body.clone(), resolved: c.resolved }, step: .Move { comment: c, anchor: at } }
+}
+
+// ---- Changing the local comments ----
+
+/// Whether the store takes this text.
+priv fn storable(body: str) -> bool { !body.trim().is_empty() && body.len() <= 50000 && !body.contains("\0") }
+
+/// Applies `edits` to the review's comments, except where the user changed a comment meanwhile.
+/// Answers whether there is something to save. Pure: run it on the window's thread, save, and then
+/// call [[settle]] with the saved review.
+pub fn apply(mut r: branchline.store.Review, edits: Vec<Edit>) -> bool {
+    let changed = false
+    for e in edits {
+        if says(local(r, e.comment_id)) != e.was { continue }
+        let at: u64 = 0
+        while at < r.comments.len() && r.comments[at].id != e.comment_id { at += 1 }
+        let here = at < r.comments.len()
+        match e.step {
+            .Take => {
+                if !here { continue }
+                if e.to.deleted { let _ = r.comments.try_remove(at) } else {
+                    if !storable(e.to.body) { continue }
+                    r.comments[at].body = e.to.body.trim()
+                    r.comments[at].resolved = e.to.resolved
+                }
+            }
+            .Restore(c) => {
+                if here || !storable(c.body) { continue }
+                r.comments.push(c.clone())
+            }
+            .Move { comment, .. } => {
+                if !here { continue }
+                r.comments[at] = comment.clone()
+            }
+        }
+        changed = true
+    }
+    changed
+}
+
+priv fn same_place(a: branchline.store.Comment, b: branchline.store.Comment) -> bool {
+    a.file_id == b.file_id && a.fingerprint == b.fingerprint && a.side == b.side && a.line_start == b.line_start && a.line_end == b.line_end
+}
+
+/// Records that `edits` reached the saved local comments. Where the user had changed a comment
+/// meanwhile, it becomes a conflict instead, so neither version is lost. Safe to repeat.
+pub fn settle(b: branchline.remote.Book, review: branchline.store.Review, edits: Vec<Edit>) needs { branchline.remote.Keeper } fails { branchline.remote.Failure } {
+    if edits.is_empty() { return }
+    b.change({ mut s =>
+        for e in edits {
+            let here = local(review, e.comment_id)
+            if e.step is .Move { comment, anchor } {
+                if here is .Some(c) && same_place(c, comment) {
+                    s.publications.insert(e.comment_id.clone(), branchline.remote.Publication { comment_id: e.comment_id.clone(), anchor: anchor.clone(), state: .Draft, backup: .Some(c.clone()) })
+                }
+                continue
+            }
+            edit_publication(mut s, e.comment_id, { mut p =>
+                let now = wanted(review, p)
+                if same(now, e.to) { agree(mut p, e.to) } else if !acknowledged(p, e.to) { conflict(mut p, e.to) }
+            })
+        }
+    })?
+}
+
+// ---- Reading Bitbucket ----
+
+priv fn doubt_unfinished(b: branchline.remote.Book) needs { branchline.remote.Keeper } fails { branchline.remote.Failure } {
+    let any = false
+    for p in b.read().publications.values_view() { if p.state is .Sending { any = true } }
+    if !any { return }
+    b.change({ mut s =>
+        s.publications.for_each_mut({ _, p =>
+            if p.state is .Sending {
+                p.state = .Unknown
+                p.error = .Some("Delivery is unknown. Reconcile the remote result before retrying.")
+            }
+        })
+    })?
+}
+
+/// Compares one publication with what Bitbucket has now.
+priv fn compare(b: branchline.remote.Book, review: branchline.store.Review, saved: branchline.remote.Publication, there: Vec<branchline.remote.RemoteComment>, me: str) -> Option<Edit> needs { branchline.remote.Keeper } fails { branchline.remote.Failure } {
+    let id = saved.comment_id
+    let s = b.read()
+    let .Some(p) = s.publications.get_cloned_str(id) else { return .None }
+    // A choice the user made during the read wins over this older answer.
+    if p != saved { return .None }
+    if p.state is .Unknown && p.remote_id.is_none() && p.action == .Some(.Create) {
+        // Without the list of older comments, a match could be one of them.
+        if p.baseline_ids.is_none() { return .None }
+        let found = candidates(s, p, there, me)
+        if found.len() != 1 { return .None }
+        let c = found[0].clone()
+        note(b, id, { mut p => link(mut p, c); agree(mut p, branchline.remote.Published { body: c.body.clone(), resolved: c.resolved }) })?
+        p = b.read().publications.get_cloned_str(id) ?? p
+    }
+    let .Some(remote_id) = p.remote_id else { return .None }
+    let ack = last_agreed(p)
+    let now = branchline.remote.Published { deleted: true, ..ack.clone() }
+    for c in there {
+        if c.id != remote_id { continue }
+        if c.author_id != me {
+            note(b, id, { mut p => p.state = .Failed; p.error = .Some("Reconnect the account that owns this comment before changing it.") })?
+            return .None
+        }
+        now = branchline.remote.Published { body: c.body.clone(), resolved: c.resolved, deleted: c.deleted }
+    }
+    let here = local(review, id)
+    let mine = wanted(review, p)
+    if same(now, ack) {
+        let level = same(mine, now)
+        if p.state is .Unknown | .Conflict || p.state is .Failed && level {
+            note(b, id, { mut p => p.state = if level { .Synced } else { .Draft }; p.error = .None; p.remote = .None })?
+        }
+        return .None
+    }
+    if same(mine, now) || here.is_none() && same(mine, ack) { note(b, id, { mut p => agree(mut p, now) })?; return .None }
+    if !same(mine, ack) { note(b, id, { mut p => conflict(mut p, now) })?; return .None }
+    .Some(Edit { comment_id: id.clone(), was: says(here), to: now })
+}
+
+/// Reads the published comments back and takes over what changed in Bitbucket. A comment changed on
+/// both sides becomes a conflict. Reads only, apart from saving the review's state.
+pub fn reconcile(b: branchline.remote.Book, review: branchline.store.Review, who: branchline.remote.Connection, halt: () -> bool) -> Vec<Edit> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let me = account(b.read(), who)?
+    doubt_unfinished(b)?
+    // Values are taken before the reads, so a choice made during one still wins.
+    let s = b.read()
+    let prs: Vec<branchline.remote.PullRequest> = []
+    let sent: Vec<Vec<branchline.remote.Publication>> = []
+    for pr in s.pull_requests {
+        let key = pr.key()
+        let mine = [p.clone() for p in s.publications.values_view() if p.anchor.pr_key == key && (p.remote_id is .Some(_) || p.state is .Unknown)]
+        if !mine.is_empty() { prs.push(pr.clone()); sent.push(move mine) }
+    }
+    go_on(halt)?
+    let lists = std.tasks.par_map_dynamic(prs.view_of(), 1, { pr => try branchline.remote.Bitbucket.comments(who.id, pr) })
+    go_on(halt)?
+    let edits: Vec<Edit> = []
+    for i in 0..prs.len() {
+        match lists[i] {
+            .Err(e) => fail e.clone()
+            .Ok(there) => for p in sent[i] { if compare(b, review, p, there, me)? is .Some(e) { edits.push(e.clone()) } }
+        }
+    }
+    edits
+}
+
+/// Reads each open pull request again, answers what changed under the drafts, and takes over a
+/// target branch that moved.
+priv fn drift(b: branchline.remote.Book, who: branchline.remote.Connection) -> Map<str, str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let out: Map<str, str> = Map.new()
+    let open: Vec<branchline.remote.PullRequest> = []
+    for pr in b.read().pull_requests {
+        if pr.state == "OPEN" { open.push(pr.clone()) } else { out.insert(pr.key(), "PR #${pr.id} is no longer open.") }
+    }
+    if open.is_empty() { return out }
+    let live: Vec<branchline.remote.PullRequest> = []
+    for r in std.tasks.par_map_dynamic(open.view_of(), 1, { pr => try branchline.remote.Bitbucket.pull_request(who.id, pr.repository, pr.id, false) }) {
+        match r { .Ok(pr) => live.push(pr.clone()), .Err(e) => fail e.clone() }
+    }
+    for i in 0..open.len() {
+        if live[i].state != "OPEN" { out.insert(open[i].key(), "PR #${open[i].id} is no longer open.") }
+        else if live[i].source_hash != open[i].source_hash { out.insert(open[i].key(), "New commits were pushed to PR #${open[i].id}. Refresh the review before publishing.") }
+    }
+    b.change({ mut s =>
+        for i in 0..open.len() {
+            for saved in mut s.pull_requests {
+                if saved.key() != open[i].key() { continue }
+                saved.participants = live[i].participants.clone()
+                // The target moves whenever its branch takes other work. The reviewed diff keeps its
+                // merge base, so follow it as a refresh would. Drafts on the old target still have to
+                // move to the current lines.
+                if out.contains_str(open[i].key()) || saved.target_hash == live[i].target_hash { continue }
+                saved.target_hash = live[i].target_hash.clone()
+                if s.repositories is .Some(rows) {
+                    let next = rows.clone()
+                    for row in mut next {
+                        if row.repository.relative_path == open[i].repository.relative_path && row.pr_id == .Some(open[i].id) { row.target_hash = .Some(live[i].target_hash.clone()) }
+                    }
+                    s.repositories = .Some(next)
+                }
+            }
+        }
+    })?
+    out
+}
+
+// ---- What there is to publish ----
+
+priv fn add_once(mut list: Vec<str>, text: str) { if !list.contains(text) { list.push(text.clone()) } }
+
+/// Lists every comment that differs from Bitbucket. `drift` holds why a pull request can't take
+/// comments now.
+priv fn list(s: branchline.remote.ReviewState, review: branchline.store.Review, me: str, drift: Map<str, str>) -> Preview {
+    let out = Preview {}
+    for c in review.comments {
+        if c.resolved || s.publications.contains_str(c.id) { continue }
+        out.items.push(Item {
+            comment_id: c.id.clone(), folder: c.repo_relative_path.clone(), path: c.path.clone(), side: c.side, line_start: c.line_start, line_end: c.line_end
+            body: c.body.clone(), action: .Create, state: .Failed, error: .Some("Select the current PR lines to re-anchor this draft.")
+        })
+        add_once(mut out.blockers, "Some drafts need to be re-anchored on the current PR diff.")
+    }
+    for p in s.publications.values_view() {
+        let value = wanted(review, p)
+        let action = change_for(p, value)
+        if action.is_none() && !(p.state is .Unknown | .Conflict | .Failed) { continue }
+        let pr: Option<branchline.remote.PullRequest> = .None
+        for v in s.pull_requests { if v.key() == p.anchor.pr_key { pr = .Some(v.clone()) } }
+        let row: Option<branchline.remote.BranchRow> = .None
+        if s.repositories is .Some(rows) {
+            for r in rows {
+                let folder = r.repository.relative_path
+                if branchline.remote.branch_key(folder) == p.anchor.pr_key || pr is .Some(v) && v.repository.relative_path == folder { row = .Some(r.clone()) }
+            }
+        }
+        let source: Option<str> = .None
+        let target: Option<str> = .None
+        let folder: str = if p.backup is .Some(c) { c.repo_relative_path.clone() } else { "." }
+        let usable = false
+        // A clear refusal may be tried again once its cause is fixed, so it doesn't block.
+        let error: Option<str> = if p.state is .Unknown | .Conflict { p.error.clone() } else { .None }
+        if row is .Some(r) {
+            source = r.source_hash.clone(); target = r.target_hash.clone(); folder = r.repository.relative_path.clone()
+            usable = !(r.status is .Unavailable | .MissingBranch)
+        } else if pr is .Some(v) {
+            source = .Some(v.source_hash.clone()); target = .Some(v.target_hash.clone()); folder = v.repository.relative_path.clone()
+            usable = true
+        }
+        let late: Option<str> = drift.get_cloned_str(p.anchor.pr_key)
+        if !usable {
+            error = .Some(if row is .Some(r) && r.error is .Some(e) { e.clone() } else { "The comment’s branch is unavailable. Refresh the review before publishing." })
+        } else if late is .Some(_) {
+            error = late
+        } else if action == .Some(.Create) && (source != .Some(p.anchor.source_hash.clone()) || target != .Some(p.anchor.target_hash.clone())) {
+            error = .Some("The PR changed. Move this draft to the current lines before publishing.")
+        }
+        if row is .Some(r) && r.creation is .Some(c) && c.state is .Unknown | .Sending { error = .Some("PR creation is unconfirmed. Check Bitbucket and refresh before publishing.") }
+        if p.author_id is .Some(author) && author != me { error = .Some("This comment belongs to another Bitbucket account.") }
+        if error is .Some(e) { add_once(mut out.blockers, e) } else if p.state is .Unknown { add_once(mut out.blockers, "A previous delivery is unknown. Check Bitbucket before retrying.") }
+        out.items.push(Item {
+            comment_id: p.comment_id.clone(), folder, pr_id: if pr is .Some(v) { .Some(v.id) } else { .None }
+            creates_pr: pr.is_none() && row is .Some(r) && r.status is .Changes
+            path: p.anchor.path.clone(), side: p.anchor.side, line_start: p.anchor.line_start, line_end: p.anchor.line_end, body: value.body.clone()
+            action: action ?? (p.action ?? .Update)
+            state: if action is .Some(_) && p.state is .Synced { .Draft } else { p.state }
+            error: if error is .Some(_) { error } else { p.error.clone() }
+            remote: p.remote.clone()
+        })
+    }
+    out
+}
+
+/// What there is to publish as far as this Mac knows, at once and without Bitbucket. Pure.
+pub fn preview_local(s: branchline.remote.ReviewState, review: branchline.store.Review, snap: branchline.remote.RemoteSnapshot, who: branchline.remote.Connection) -> Preview {
+    let now = s.clone()
+    let _ = capture(mut now, review, snap)
+    list(now, review, who.account_id, Map.new())
+}
+
+priv fn save_anchors(b: branchline.remote.Book, review: branchline.store.Review, snap: branchline.remote.RemoteSnapshot) needs { branchline.remote.Keeper } fails { branchline.remote.Failure } {
+    let next = b.read()
+    if capture(mut next, review, snap) { b.change({ mut s => let _ = capture(mut s, review, snap) })? }
+}
+
+/// What there is to publish after checking Bitbucket: comments changed there, and new commits.
+pub fn preview(b: branchline.remote.Book, review: branchline.store.Review, snap: branchline.remote.RemoteSnapshot, who: branchline.remote.Connection, halt: () -> bool) -> Preview needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    save_anchors(b, review, snap)?
+    let edits = reconcile(b, review, who, halt)?
+    let late = drift(b, who)?
+    let out = list(b.read(), review, who.account_id, late)
+    out.edits = move edits
+    out
+}
+
+// ---- Publishing ----
+
+/// One comment and what it said when publishing began. Later edits wait for the next time.
+priv struct Entry { id: str, value: branchline.remote.Published }
+
+/// The check of one pull request before its first write. The first comment to need it does the
+/// read; the others wait for that answer.
+priv struct Gate { pr: branchline.remote.PullRequest, answer: std.sync.Mutex<Option<Result<Vec<u64>, branchline.remote.Failure>>> }
+
+priv fn Gate.close(move g: Gate) {
+    let Gate { pr: _, answer } = move g
+    let _ = std.sync.Mutex.into_inner(move answer)
+}
+
+/// What changed on one pull request, kept while comments are sent.
+priv struct Touched { pr: branchline.remote.PullRequest, ids: Vec<str> = [], feedback: bool = false, latest: Option<branchline.remote.PullRequest> = .None }
+
+/// Fails unless the pull request is open at the reviewed commits.
+priv fn still_reviewed(account: str, pr: branchline.remote.PullRequest) -> branchline.remote.PullRequest needs { branchline.remote.Bitbucket } fails { branchline.remote.Failure } {
+    let live = branchline.remote.Bitbucket.pull_request(account, pr.repository, pr.id, false)?
+    if live.source_hash != pr.source_hash || live.target_hash != pr.target_hash { fail failure(MOVED) }
+    if live.state != "OPEN" { fail failure(CLOSED) }
+    live
+}
+
+/// The ids of the comments there before we write. They tell a lost answer from an older comment.
+priv fn look(account: str, pr: branchline.remote.PullRequest) -> Vec<u64> needs { branchline.remote.Bitbucket } fails { branchline.remote.Failure } {
+    let ids = [c.id for c in branchline.remote.Bitbucket.comments(account, pr)?]
+    // Last, so as little time as possible passes between this check and the write.
+    let _ = still_reviewed(account, pr)?
+    ids
+}
+
+priv fn Gate.pass(g: Gate, account: str) -> Vec<u64> needs { branchline.remote.Bitbucket } fails { branchline.remote.Failure } {
+    let said = g.answer.with { mut a =>
+        if a.is_none() { a = .Some(try look(account, g.pr)) }
+        a.clone()
+    }
+    match said {
+        .Some(.Ok(ids)) => ids.clone()
+        .Some(.Err(e)) => fail e.clone()
+        .None => fail failure(MOVED)
+    }
+}
+
+/// Makes one write and saves its result.
+priv fn write(b: branchline.remote.Book, account: str, pr: branchline.remote.PullRequest, p: branchline.remote.Publication, action: branchline.remote.Change, value: branchline.remote.Published) needs { branchline.remote.Bitbucket, branchline.remote.Keeper } fails { branchline.remote.Failure } {
+    let made: Option<branchline.remote.RemoteComment> = .None
+    let id = p.remote_id ?? 0
+    match action {
+        .Create => made = .Some(branchline.remote.Bitbucket.add_comment(account, pr, inline(p.anchor, value.body))?)
+        .Update => made = .Some(branchline.remote.Bitbucket.edit_comment(account, pr, id, value.body)?)
+        .Delete => branchline.remote.Bitbucket.delete_comment(account, pr, id)?
+        .Resolve => branchline.remote.Bitbucket.resolve_comment(account, pr, id, true)?
+        .Reopen => branchline.remote.Bitbucket.resolve_comment(account, pr, id, false)?
+    }
+    note(b, p.comment_id, { mut p =>
+        if made is .Some(c) { link(mut p, c) }
+        let ack = last_agreed(p)
+        match action {
+            .Create | .Update => ack.body = value.body.clone()
+            .Delete => ack.deleted = true
+            .Resolve => ack.resolved = true
+            .Reopen => ack.resolved = false
+        }
+        p.state = if same(ack, value) { .Synced } else { .Draft }
+        p.acknowledged = .Some(ack)
+        p.error = .None
+    })?
+}
+
+/// Sends one comment: at most an edit and then its resolved mark. Answers why publishing has to
+/// stop, after saving it with the comment.
+priv fn send(b: branchline.remote.Book, account: str, me: str, gates: Vec<Gate>, touched: std.sync.Mutex<Vec<Touched>>, crew: Crew, e: Entry) -> Option<str> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.sys.Clock } fails { branchline.remote.Failure } {
+    for _ in 0..3 {
+        let s = b.read()
+        let .Some(p) = s.publications.get_cloned_str(e.id) else { return .None }
+        let .Some(action) = change_for(p, e.value) else { return .None }
+        let at: u64 = 0
+        while at < gates.len_linear() && gates[at].pr.key() != p.anchor.pr_key { at += 1 }
+        let ready: Result<Vec<u64>, branchline.remote.Failure> = try {
+            if at == gates.len_linear() { fail failure("The comment is no longer linked to a PR in this review.") }
+            if p.author_id is .Some(author) && author != me { fail failure("Only the connected author can change this comment.") }
+            let ids = gates[at].pass(account)?
+            if action is .Create && (p.anchor.source_hash != gates[at].pr.source_hash || p.anchor.target_hash != gates[at].pr.target_hash) { fail failure(MOVED) }
+            ids
+        }
+        if ready is .Err(why) {
+            note(b, e.id, { mut p => p.state = .Failed; p.error = .Some(why.message.clone()) })?
+            return .Some(why.message.clone())
+        }
+        if crew.stopped() { return .None }
+        let old: Vec<u64> = ready.ok() ?? []
+        let started = branchline.store.now()
+        b.change({ mut s =>
+            // Comments this publishing made meanwhile are not this one either.
+            for other in s.publications.values_view() { if other.remote_id is .Some(id) && !old.contains(id) { old.push(id) } }
+            edit_publication(mut s, e.id, { mut p =>
+                p.state = .Sending
+                p.action = .Some(action)
+                p.intended = .Some(e.value.clone())
+                p.started_at = .Some(started.clone())
+                p.baseline_ids = if action is .Create { .Some(old.clone()) } else { .None }
+                p.error = .None
+            })
+        })?
+        let sent = try write(b, account, gates[at].pr, p, action, e.value)
+        if sent is .Err(why) {
+            note(b, e.id, { mut p => p.state = if refused(why) { .Failed } else { .Unknown }; p.error = .Some(why.message.clone()) })?
+            return .Some(why.message.clone())
+        }
+        touched.with { mut all =>
+            let i: u64 = 0
+            while i < all.len() && all[i].pr.key() != p.anchor.pr_key { i += 1 }
+            if i == all.len() { all.push(Touched { pr: gates[at].pr.clone() }) }
+            if !all[i].ids.contains(e.id) { all[i].ids.push(e.id.clone()) }
+            if action is .Create | .Update { all[i].feedback = true }
+        }
+    }
+    .None
+}
+
+priv fn sender(b: branchline.remote.Book, account: str, me: str, gates: Vec<Gate>, touched: std.sync.Mutex<Vec<Touched>>, crew: Crew, batch: Vec<Entry>) needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.sys.Clock, std.tasks.Tasks } {
+    while crew.next() is .Some(ix) {
+        let said = try send(b, account, me, gates, touched, crew, batch[ix])
+        crew.done(ix, match said { .Ok(why) => why.clone(), .Err(e) => .Some(e.message.clone()) })
+    }
+}
+
+/// Checks each changed pull request again after its writes, and marks its comments when it moved.
+/// Answers whether all of them still match.
+priv fn confirm(b: branchline.remote.Book, account: str, mut all: Vec<Touched>) -> bool needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let live = std.tasks.par_map_dynamic(all.view_of(), 1, { t => try still_reviewed(account, t.pr) })
+    let fine = true
+    for i in 0..all.len() {
+        match live[i] {
+            .Ok(pr) => all[i].latest = .Some(pr.clone())
+            .Err(e) => {
+                fine = false
+                let ids = all[i].ids.clone()
+                b.change({ mut s =>
+                    for id in ids { edit_publication(mut s, id, { mut p => p.error = .Some(e.message.clone()); if !(p.state is .Unknown) { p.state = .Failed } }) }
+                })?
+            }
+        }
+    }
+    fine
+}
+
+priv fn asked(pr: branchline.remote.PullRequest, me: str) -> bool {
+    for p in pr.participants { if p.id == me && p.changes_requested == .Some(true) { return true } }
+    false
+}
+
+priv fn publish_all(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, who: branchline.remote.Connection, request_changes: bool, crew: Crew) -> Outcome needs { branchline.remote.Bitbucket, branchline.remote.Keeper, Branches, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    defer crew.finish()
+    save_anchors(b, review, snap)?
+    let edits = reconcile(b, review, who, { => crew.halted() })?
+    let me = who.account_id
+    // Each pull request is checked just before its first write, so there is no drift read here.
+    let plan = list(b.read(), review, me, Map.new())
+    if !plan.blockers.is_empty() { fail failure(std.text.join(plan.blockers, "\n")) }
+    if plan.items.is_empty() { return Outcome { preview: Preview { edits: move edits } } }
+    let wrong = Branches.preflight(b, review, settings, snap, .None)?
+    if !wrong.is_empty() { fail failure(std.text.join(wrong, "\n")) }
+    if crew.halted() { fail failure("Stopped.") }
+    let folders: Vec<str> = []
+    for i in plan.items { if i.creates_pr { add_once(mut folders, i.folder) } }
+    if !folders.is_empty() {
+        Branches.ensure(b, review, settings, snap, folders, true)?
+        b.change({ mut s => branchline.branches.link_drafts(mut s) })?
+        let after = Branches.preflight(b, review, settings, snap, .None)?
+        if !after.is_empty() { fail failure(std.text.join(after, "\n")) }
+    }
+    let s = b.read()
+    let batch: Vec<Entry> = []
+    for i in plan.items { if s.publications.get_view_str(i.comment_id) is .Some(p) { batch.push(Entry { id: i.comment_id.clone(), value: wanted(review, p) }) } }
+    let gates = Vec.new_linear<Gate>()
+    for pr in s.pull_requests { gates.push_linear(Gate { pr: pr.clone(), answer: std.sync.Mutex.new(.None) }) }
+    let shared: std.sync.Mutex<Vec<Touched>> = std.sync.Mutex.new([])
+    crew.open(batch.len(), [])
+    std.tasks.par_for(SENDERS, { _ => sender(b, who.id, me, gates, shared, crew, batch) })
+    gates.drain_with({ move g => Gate.close(move g) })
+    let touched = std.sync.Mutex.into_inner(move shared)
+    let halted = crew.halted()
+    let failed = crew.reason() is .Some(_)
+    if !confirm(b, who.id, mut touched)? { failed = true }
+    let out = Outcome { preview: Preview {}, stopped: halted }
+    let fresh: Vec<str> = []
+    if request_changes {
+        // Bitbucket doesn't let authors review their own pull request.
+        let ask = [t.clone() for t in touched if t.feedback && t.latest is .Some(l) && l.author.id != me]
+        if (failed || halted) && !ask.is_empty() {
+            out.warnings.push("Changes were not requested because some feedback did not publish.")
+        } else {
+            for t in ask {
+                if !(t.latest is .Some(l) && asked(l, me)) {
+                    let r = try branchline.remote.Bitbucket.request_changes(who.id, t.pr)
+                    if r is .Err(e) { out.warnings.push("Feedback was published, but requesting changes on PR #${t.pr.id} failed: ${e.message}"); continue }
+                    fresh.push(t.pr.key())
+                }
+                out.requested.push(t.pr.id)
+            }
+            out.requested.sort()
+        }
+    }
+    b.change({ mut s =>
+        for t in touched {
+            let .Some(l) = t.latest else { continue }
+            for saved in mut s.pull_requests {
+                if saved.key() != t.pr.key() { continue }
+                saved.participants = l.participants.clone()
+                if fresh.contains(t.pr.key()) {
+                    saved.participants = [p.clone() for p in l.participants if p.id != me]
+                    saved.participants.push(branchline.remote.Participant { id: me.clone(), approved: false, changes_requested: .Some(true) })
+                }
+            }
+        }
+    })?
+    out.preview = list(b.read(), review, me, Map.new())
+    out.preview.edits = move edits
+    out
+}
+
+/// Sends every difference to Bitbucket, opening pull requests where needed, and optionally asks for
+/// changes on each pull request that got new feedback. Comments are frozen as they are in `review`.
+/// Fails before writing anything when something stands in the way; a problem while sending is in
+/// the answer's preview, with its comment. `halt` stops it between writes.
+pub fn publish(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, who: branchline.remote.Connection, request_changes: bool, halt: () -> bool) -> Outcome needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { branchline.remote.Failure } {
+    provide { Branches.Live } { publish_with(b, review, settings, snap, who, request_changes, { => halt() })? }
+}
+
+priv fn publish_with(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, who: branchline.remote.Connection, request_changes: bool, halt: () -> bool) -> Outcome needs { branchline.remote.Bitbucket, branchline.remote.Keeper, Branches, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    let _ = account(b.read(), who)?
+    let crew = Crew.new()
+    defer Crew.drop(move crew)
+    let end: Option<Result<Outcome, branchline.remote.Failure>> = .None
+    scope {
+        let job = fork { publish_all(b, review, settings, snap, who, request_changes, crew)? }
+        while !crew.wait() { if halt() { crew.halt() } }
+        end = .Some(std.tasks.Task.join(move job))
+    }
+    match move end {
+        .Some(.Ok(out)) => out
+        .Some(.Err(e)) => fail e
+        .None => fail failure("Publishing ended unexpectedly.")
+    }
+}
+
+// ---- Choices the user makes ----
+
+/// Settles a comment changed on both sides. Keeping the local version makes it a pending update;
+/// taking Bitbucket's answers the edit that brings it here.
+pub fn resolve_conflict(b: branchline.remote.Book, review: branchline.store.Review, comment_id: str, keep: Keep) -> Vec<Edit> needs { branchline.remote.Keeper } fails { branchline.remote.Failure } {
+    let .Some(p) = b.read().publications.get_cloned_str(comment_id) else { fail failure("Refresh feedback before resolving this conflict.") }
+    if !(p.state is .Conflict) { fail failure("Refresh feedback before resolving this conflict.") }
+    let .Some(there) = p.remote else { fail failure("Refresh feedback before resolving this conflict.") }
+    if keep is .Local {
+        if there.deleted { fail failure("The remote comment was deleted. Accept its deletion, then create a new comment if needed.") }
+        note(b, comment_id, { mut p => agree(mut p, there); p.state = .Draft })?
+        return []
+    }
+    let here = local(review, comment_id)
+    let step: Step = .Take
+    if here.is_none() && !there.deleted && p.backup is .Some(old) {
+        let c = old.clone()
+        c.body = there.body.trim()
+        c.resolved = there.resolved
+        step = .Restore(c)
+    }
+    let e = Edit { comment_id: comment_id.clone(), was: says(here), to: there, step }
+    // Deleted on both sides: there is nothing to change here.
+    if here.is_none() && e.step is .Take { note(b, comment_id, { mut p => agree(mut p, e.to) })?; return [] }
+    [move e]
+}
+
+/// Settles a comment whose delivery is unknown. `remote_id` names the comment in Bitbucket it
+/// became; `.None` says it never arrived, which makes it a draft again. Both are checked against
+/// Bitbucket first. Only ever call this for an explicit choice of the user.
+pub fn settle_unknown(b: branchline.remote.Book, review: branchline.store.Review, who: branchline.remote.Connection, comment_id: str, remote_id: Option<u64>, halt: () -> bool) -> Vec<Edit> needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let edits = reconcile(b, review, who, halt)?
+    let s = b.read()
+    let nothing: str = "This comment does not need manual creation reconciliation."
+    let .Some(p) = s.publications.get_cloned_str(comment_id) else { fail failure(nothing) }
+    if p.state is .Synced { return edits }
+    if !(p.state is .Unknown) || p.remote_id is .Some(_) || p.action != .Some(.Create) { fail failure(nothing) }
+    let there: Option<Vec<branchline.remote.RemoteComment>> = .None
+    for pr in s.pull_requests { if pr.key() == p.anchor.pr_key { there = .Some(branchline.remote.Bitbucket.comments(who.id, pr)?) } }
+    let .Some(all) = there else { fail failure("The comment is no longer linked to a PR in this review.") }
+    let found = candidates(s, p, all, who.account_id)
+    if remote_id is .Some(id) {
+        for c in found {
+            if c.id != id { continue }
+            note(b, comment_id, { mut p => link(mut p, c); agree(mut p, branchline.remote.Published { body: c.body.clone(), resolved: c.resolved }) })?
+            return edits
+        }
+        fail failure("That comment does not match the connected author, original lines and published text.")
+    }
+    if !found.is_empty() { fail failure("Matching comments exist in Bitbucket. Link the correct comment ID instead of posting again.") }
+    note(b, comment_id, { mut p =>
+        p.state = .Draft
+        p.action = .None
+        p.intended = .None
+        p.started_at = .None
+        p.baseline_ids = .None
+        p.error = .None
+    })?
+    edits
+}
+
+// ---- Shared with merging ----
+
+/// The branch checks that come before writes. A service, so tests can script them.
+pub shareable service Branches {
+    fn preflight(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, only: Option<Vec<str>>) -> Vec<str> fails { branchline.remote.Failure }
+    fn ensure(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, folders: Vec<str>, checked: bool) fails { branchline.remote.Failure }
+}
+
+pub layer Branches.Live: Branches needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    fn preflight(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, only: Option<Vec<str>>) -> Vec<str> fails { branchline.remote.Failure } {
+        branchline.branches.preflight(b, review, settings, snap, only)?
+    }
+    fn ensure(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, folders: Vec<str>, checked: bool) fails { branchline.remote.Failure } {
+        branchline.branches.ensure_pull_requests(b, review, settings, snap, folders, checked)?
+    }
+}
+
+priv struct Desk { waiting: Vec<u64> = [], after: Vec<Vec<u64>> = [], clear: Vec<bool> = [], active: u64 = 0, reason: Option<str> = .None }
+
+/// Deals numbered jobs to a few threads. The first problem, or the user stopping, ends the dealing,
+/// but jobs that already started always finish, because their writes may be on their way.
+pub struct Crew {
+    priv desk: std.sync.Mutex<Desk>
+    /// Set once the user asks to stop.
+    pub stop: std.sync.Atomic<bool>
+    priv ended: std.sync.WaitFlag
+}
+
+pub fn Crew.new() -> Crew { Crew { desk: std.sync.Mutex.new(Desk {}), stop: std.sync.Atomic.new(false), ended: std.sync.WaitFlag.new() } }
+
+pub fn Crew.drop(move c: Crew) {
+    let Crew { desk, stop: _, ended } = move c
+    let _ = std.sync.Mutex.into_inner(move desk)
+    std.sync.WaitFlag.close(move ended)
+}
+
+/// Lays out jobs `0..count`. `after[i]` lists the jobs that have to go well before job `i`.
+pub fn Crew.open(c: Crew, count: u64, after: Vec<Vec<u64>>) {
+    c.desk.with { mut d => d = Desk { waiting: [i for i in 0..count], after: after.clone(), clear: [false for i in 0..count] } }
+}
+
+@derive(Copy)
+priv enum Deal { Job { ix: u64 }, Wait, End }
+
+priv fn deal(c: Crew) -> Deal {
+    if c.halted() { return .End }
+    c.desk.with { mut d =>
+        let at: Option<u64> = .None
+        for i in 0..d.waiting.len() {
+            let free = true
+            if d.waiting[i] < d.after.len() { for j in d.after[d.waiting[i]] { if !d.clear[j] { free = false } } }
+            if free { at = .Some(i); break }
+        }
+        let next: Deal = .End
+        if d.reason.is_none() && !d.waiting.is_empty() {
+            if at is .Some(i) {
+                next = .Job(d.waiting[i])
+                let _ = d.waiting.try_remove(i)
+                d.active += 1
+            } else if d.active > 0 { next = .Wait } else {
+                d.reason = .Some("The repository dependency hierarchy cannot advance. Check its parent mappings before resuming.")
+            }
+        }
+        next
+    }
+}
+
+/// The next job, waiting for the ones it depends on. `.None` when there is nothing more to start.
+pub fn Crew.next(c: Crew) -> Option<u64> needs { std.tasks.Tasks } {
+    loop {
+        match deal(c) {
+            .Job(ix) => return .Some(ix)
+            .End => return .None
+            .Wait => { let _ = try std.tasks.sleep(std.time.millis(2)) }
+        }
+    }
+}
+
+/// Ends job `ix`, with the reason to stop when it didn't go well.
+pub fn Crew.done(c: Crew, ix: u64, problem: Option<str>) {
+    c.desk.with { mut d =>
+        d.active -= 1
+        if problem is .Some(why) { if d.reason.is_none() { d.reason = .Some(why.clone()) } } else { d.clear[ix] = true }
+    }
+}
+
+/// Keeps new jobs from starting. The first reason counts.
+pub fn Crew.hold(c: Crew, why: str) { c.desk.with { mut d => if d.reason.is_none() { d.reason = .Some(why.clone()) } } }
+pub fn Crew.reason(c: Crew) -> Option<str> { c.desk.with { mut d => d.reason.clone() } }
+pub fn Crew.halt(c: Crew) { c.stop.store(true, .Release) }
+pub fn Crew.halted(c: Crew) -> bool { c.stop.load(.Acquire) }
+/// Whether a job should end before its next write.
+pub fn Crew.stopped(c: Crew) -> bool { c.halted() || c.reason() is .Some(_) }
+/// Says the whole operation is over.
+pub fn Crew.finish(c: Crew) { c.ended.notify_all() }
+/// Waits a moment, and answers whether the operation is over.
+pub fn Crew.wait(c: Crew) -> bool { c.ended.wait_timeout(20_000_000) }

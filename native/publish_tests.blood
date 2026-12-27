@@ -1,0 +1,910 @@
+/// Publishing against a scripted Bitbucket, from `tests/publication-service.test.ts` and the
+/// publishing parts of `tests/integration-service.test.ts`.
+namespace branchline.publish
+
+priv fn never() -> bool { false }
+priv fn h(c: str) -> str { let out: str = ""; for _ in 0..40 { out.push(c) }; out }
+
+priv fn pull() -> branchline.remote.PullRequest {
+    branchline.remote.PullRequest {
+        id: 7, repository: branchline.remote.Mapping { relative_path: ".", workspace: "team", repo_slug: "app" }, title: "Feature", url: "https://bitbucket.org/team/app/pull-requests/7"
+        source_branch: "APP-123-feature", target_branch: "main", source_hash: h("a"), target_hash: h("b"), author: branchline.remote.Person { id: "author", name: "Author" }, state: "OPEN"
+    }
+}
+
+priv fn files(version: str) -> branchline.remote.RemoteSnapshot {
+    let f = branchline.remote.RemoteFile {
+        id: "new.ts", folder: ".", path: "new.ts", old_path: .Some("old.ts"), remote_path: "src/new.ts", status: .Renamed, fingerprint: version.clone(), base_commit: h("c"), head_commit: h("a")
+        diff: branchline.engine.FileDiff { old_text: "old\nline\n", new_text: "new\nline\nlast\n" }
+    }
+    branchline.remote.RemoteSnapshot { files: [move f], repos: [branchline.remote.RemoteRepo { folder: "." }], fingerprint: "snapshot" }
+}
+
+priv fn empty_review() -> branchline.store.Review {
+    branchline.store.Review { id: "review", project_id: "project", kind: .Saved, name: "Feature", repo_path: "/fixture", base_branch: "main", feature_branch: "APP-123-feature", include_working_tree: false, created_at: "2026-01-01T00:00:00.000Z", remote: .Some(true) }
+}
+
+priv fn who() -> branchline.remote.Connection { branchline.remote.Connection { id: "bb", kind: .Bitbucket, label: "BB", email: "me@example.com", account_id: "reviewer", display_name: "Me" } }
+
+/// Bitbucket, the disk and the branch checks, as a script.
+priv struct World {
+    pr: branchline.remote.PullRequest
+    comments: Vec<branchline.remote.RemoteComment> = []
+    next: u64 = 1
+    me: str = "reviewer"
+    sent: Vec<branchline.remote.Inline> = []
+    /// Writes to existing comments, in order.
+    changes: Vec<str> = []
+    gets: u64 = 0
+    lists: u64 = 0
+    asks: u64 = 0
+    /// What goes wrong: `before create`, `after create`, `edit`, `ask`.
+    fails: Map<str, branchline.remote.Failure> = Map.new()
+    /// `before create` applies only from this send on.
+    from_send: u64 = 1
+    /// A push that lands right after a comment.
+    push_after: str = ""
+    twice: bool = false
+    /// Writes, or comment reads, wait here until cleared.
+    hold_writes: bool = false
+    hold_reads: bool = false
+    active: u64 = 0
+    peak: u64 = 0
+    reading: u64 = 0
+    saved: Option<branchline.remote.ReviewState> = .None
+    /// Refuses to save a state with a publication like this.
+    full: Option<branchline.remote.Delivery> = .None
+    /// Writes that went out before their intent was on disk.
+    unrecorded: u64 = 0
+    blockers: Vec<str> = []
+    /// The pull request the branch checks open, and how often they ran.
+    opens: Option<branchline.remote.PullRequest> = .None
+    checks: u64 = 0
+}
+
+priv fn world() -> std.sync.Shared<std.sync.Mutex<World>> { std.sync.Shared.new_mutex(World { pr: pull() }) }
+
+priv fn with<R>(w: std.sync.Shared<std.sync.Mutex<World>>, f: |mut World| -> R from {}) -> R { std.sync.Shared.with_mutex(w, f) }
+
+priv fn broken(w: std.sync.Shared<std.sync.Mutex<World>>, step: str) fails { branchline.remote.Failure } {
+    let e = std.sync.Shared.with_mutex(w, { mut x => if step == "before create" && x.sent.len() < x.from_send { Option<branchline.remote.Failure>.None } else { x.fails.get_cloned_str(step) } })
+    if e is .Some(why) { fail why.clone() }
+}
+
+/// Notes a write that isn't on disk yet as one being sent.
+priv fn check_recorded(w: std.sync.Shared<std.sync.Mutex<World>>, id: Option<u64>, body: str) {
+    std.sync.Shared.with_mutex(w, { mut x =>
+        let known = false
+        if x.saved is .Some(s) {
+            for p in s.publications.values_view() {
+                if !(p.state is .Sending) { continue }
+                if id is .Some(n) { if p.remote_id == .Some(n) { known = true } } else if p.intended is .Some(i) && i.body == body && p.baseline_ids is .Some(_) { known = true }
+            }
+        }
+        if !known { x.unrecorded += 1 }
+    })
+}
+
+priv fn wait_writes(w: std.sync.Shared<std.sync.Mutex<World>>) needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex(w, { mut x => x.active += 1; if x.active > x.peak { x.peak = x.active } })
+    while std.sync.Shared.with_mutex(w, { mut x => x.hold_writes }) { std.sys.Clock.sleep(std.time.millis(1)) }
+    std.sync.Shared.with_mutex(w, { mut x => x.active -= 1 })
+}
+
+priv fn unscripted() -> branchline.remote.Failure { branchline.remote.Failure.new("not scripted") }
+
+priv layer Fake(w: std.sync.Shared<std.sync.Mutex<World>>): branchline.remote.Bitbucket needs { std.sys.Clock } {
+    fn pull_request(account: str, repo: branchline.remote.Mapping, id: u64, details: bool) -> branchline.remote.PullRequest fails { branchline.remote.Failure } {
+        std.sync.Shared.with_mutex(w, { mut x => x.gets += 1; x.pr.clone() })
+    }
+    fn comments(account: str, pr: branchline.remote.PullRequest) -> Vec<branchline.remote.RemoteComment> fails { branchline.remote.Failure } {
+        let now = std.sync.Shared.with_mutex(w, { mut x => x.lists += 1; x.reading += 1; x.comments.clone() })
+        while std.sync.Shared.with_mutex(w, { mut x => x.hold_reads }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        now
+    }
+    fn add_comment(account: str, pr: branchline.remote.PullRequest, comment: branchline.remote.Inline) -> branchline.remote.RemoteComment fails { branchline.remote.Failure } {
+        check_recorded(w, .None, comment.body)
+        std.sync.Shared.with_mutex(w, { mut x => x.sent.push(comment.clone()) })
+        broken(w, "before create")?
+        wait_writes(w)
+        let made = std.sync.Shared.with_mutex(w, { mut x =>
+            let c = branchline.remote.RemoteComment { id: x.next, author_id: x.me.clone(), body: comment.body.clone(), path: comment.path.clone(), from: comment.from, to: comment.to, start_from: comment.start_from, start_to: comment.start_to }
+            x.next += 1
+            x.comments.push(c.clone())
+            if x.twice { x.comments.push(branchline.remote.RemoteComment { id: x.next, ..c.clone() }); x.next += 1 }
+            if !x.push_after.is_empty() { x.pr.source_hash = x.push_after.clone() }
+            c
+        })
+        broken(w, "after create")?
+        made
+    }
+    fn edit_comment(account: str, pr: branchline.remote.PullRequest, id: u64, body: str) -> branchline.remote.RemoteComment fails { branchline.remote.Failure } {
+        check_recorded(w, .Some(id), body)
+        broken(w, "edit")?
+        std.sync.Shared.with_mutex(w, { mut x =>
+            x.changes.push("update")
+            for c in mut x.comments { if c.id == id { c.body = body.clone() } }
+            x.comments[0].clone()
+        })
+    }
+    fn delete_comment(account: str, pr: branchline.remote.PullRequest, id: u64) fails { branchline.remote.Failure } {
+        check_recorded(w, .Some(id), "")
+        std.sync.Shared.with_mutex(w, { mut x => x.changes.push("delete"); for c in mut x.comments { if c.id == id { c.deleted = true } } })
+    }
+    fn resolve_comment(account: str, pr: branchline.remote.PullRequest, id: u64, resolved: bool) fails { branchline.remote.Failure } {
+        check_recorded(w, .Some(id), "")
+        std.sync.Shared.with_mutex(w, { mut x => x.changes.push(if resolved { "resolve" } else { "reopen" }); for c in mut x.comments { if c.id == id { c.resolved = resolved } } })
+    }
+    fn request_changes(account: str, pr: branchline.remote.PullRequest) fails { branchline.remote.Failure } {
+        std.sync.Shared.with_mutex(w, { mut x => x.asks += 1 })
+        broken(w, "ask")?
+    }
+    fn open_pull_requests(account: str, repo: branchline.remote.Mapping) -> Vec<branchline.remote.PullRequest> fails { branchline.remote.Failure } { fail unscripted() }
+    fn find_pull_requests(account: str, repo: branchline.remote.Mapping, branch: str, states: Vec<str>) -> Vec<branchline.remote.PullRequest> fails { branchline.remote.Failure } { fail unscripted() }
+    fn create_pull_request(account: str, repo: branchline.remote.Mapping, source: str, target: str, title: str, description: str) -> branchline.remote.PullRequest fails { branchline.remote.Failure } { fail unscripted() }
+    fn default_branch(account: str, repo: branchline.remote.Mapping) -> str fails { branchline.remote.Failure } { fail unscripted() }
+    fn branch(account: str, repo: branchline.remote.Mapping, name: str) -> Option<str> fails { branchline.remote.Failure } { fail unscripted() }
+    fn merge_base(account: str, repo: branchline.remote.Mapping, source: str, target: str) -> str fails { branchline.remote.Failure } { fail unscripted() }
+    fn conflicts(account: str, repo: branchline.remote.Mapping, source: str, target: str) -> Vec<branchline.remote.Conflict> fails { branchline.remote.Failure } { fail unscripted() }
+    fn changes(account: str, repo: branchline.remote.Mapping, base: str, head: str) -> Vec<branchline.remote.Changed> fails { branchline.remote.Failure } { fail unscripted() }
+    fn file(account: str, repo: branchline.remote.Mapping, commit: str, path: str, limit: u64) -> branchline.remote.Raw fails { branchline.remote.Failure } { fail unscripted() }
+    fn meta(account: str, repo: branchline.remote.Mapping, commit: str, path: str) -> Option<branchline.remote.Meta> fails { branchline.remote.Failure } { fail unscripted() }
+    fn pointers(account: str, repo: branchline.remote.Mapping, commit: str) -> Vec<branchline.remote.Pointer> fails { branchline.remote.Failure } { fail unscripted() }
+    fn approve(account: str, pr: branchline.remote.PullRequest) fails { branchline.remote.Failure } { fail unscripted() }
+    fn merge(account: str, pr: branchline.remote.PullRequest) -> branchline.remote.Merged fails { branchline.remote.Failure } { fail unscripted() }
+    fn merge_status(account: str, pr: branchline.remote.PullRequest, task: str) -> branchline.remote.Task fails { branchline.remote.Failure } { fail unscripted() }
+    fn check_write(account: str, repo: branchline.remote.Mapping) fails { branchline.remote.Failure } { fail unscripted() }
+    fn push_login(account: str) -> branchline.remote.Login fails { branchline.remote.Failure } { fail unscripted() }
+}
+
+priv layer Disk(w: std.sync.Shared<std.sync.Mutex<World>>): branchline.remote.Keeper {
+    fn keep(review: str, state: branchline.remote.ReviewState) fails { branchline.remote.Failure } {
+        let ok = std.sync.Shared.with_mutex(w, { mut x =>
+            let fits = true
+            if x.full is .Some(bad) { for p in state.publications.values_view() { if p.state == bad { fits = false } } }
+            if fits {
+                x.saved = .Some(state.clone())
+                let file = branchline.integrations.Saved { version: 1, projects: Map.new(), reviews: Map.new(), tickets: Map.new() }
+                file.reviews.insert("review", state.clone())
+                // A review that has no pull request yet isn't in the file.
+                if !state.pull_requests.is_empty() && (try branchline.integrations.check(file)) is .Err(e) { dbg(e.reason); x.unrecorded += 1000 }
+            }
+            fits
+        })
+        if !ok { fail branchline.remote.Failure.new("disk is full") }
+    }
+}
+
+priv layer Checks(w: std.sync.Shared<std.sync.Mutex<World>>): Branches needs { branchline.remote.Keeper } {
+    fn preflight(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, only: Option<Vec<str>>) -> Vec<str> fails { branchline.remote.Failure } {
+        std.sync.Shared.with_mutex(w, { mut x => x.checks += 1; x.blockers.clone() })
+    }
+    fn ensure(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, folders: Vec<str>, checked: bool) fails { branchline.remote.Failure } {
+        let made = std.sync.Shared.with_mutex(w, { mut x => x.opens.clone() })
+        let .Some(pr) = made else { fail unscripted() }
+        b.change({ mut s =>
+            s.pull_requests.push(pr.clone())
+            s.repositories = .Some([branchline.remote.BranchRow { repository: pr.repository.clone(), source_branch: pr.source_branch.clone(), target_branch: pr.target_branch.clone(), source_hash: .Some(pr.source_hash.clone()), target_hash: .Some(pr.target_hash.clone()), status: .PullRequest, pr_id: .Some(pr.id) }])
+            s.publications.for_each_mut({ _, p => if p.anchor.pr_key == branchline.remote.branch_key(".") { p.anchor.pr_key = pr.key() } })
+        })?
+    }
+}
+
+priv fn start() -> branchline.remote.ReviewState { branchline.remote.ReviewState { connection_id: "bb", pull_requests: [pull()] } }
+
+priv fn note_on(id: str, body: str) -> branchline.store.Comment {
+    branchline.store.Comment { id: id.clone(), file_id: "new.ts", path: "new.ts", side: .Additions, line_start: 1, line_end: 2, body: body.clone(), fingerprint: "version1", context: "new\nline", created_at: "2026-01-01T00:00:00.000Z" }
+}
+
+/// Adds a comment and records its place, as the app does when one is written.
+priv fn add(b: branchline.remote.Book, mut r: branchline.store.Review, c: branchline.store.Comment) needs { branchline.remote.Keeper } fails { branchline.remote.Failure } {
+    r.comments.push(c.clone())
+    save_anchors(b, r, files("version1"))?
+}
+
+/// Publishes, then takes over the edits as the app does.
+priv fn go(b: branchline.remote.Book, mut r: branchline.store.Review, version: str, ask: bool) -> Outcome needs { branchline.remote.Bitbucket, branchline.remote.Keeper, Branches, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { branchline.remote.Failure } {
+    let out = publish_with(b, r, branchline.remote.ProjectSettings {}, files(version), who(), ask, never)?
+    let _ = apply(mut r, out.preview.edits)
+    settle(b, r, out.preview.edits)?
+    out
+}
+
+priv fn look_again(b: branchline.remote.Book, mut r: branchline.store.Review) -> Preview needs { branchline.remote.Bitbucket, branchline.remote.Keeper, std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let out = preview(b, r, files("version1"), who(), never)?
+    let _ = apply(mut r, out.edits)
+    settle(b, r, out.edits)?
+    out
+}
+
+priv fn said<T>(r: Result<T, branchline.remote.Failure>) -> str { match r { .Ok(_) => "", .Err(e) => e.message.clone() } }
+priv fn publication(b: branchline.remote.Book, id: str) -> branchline.remote.Publication { b.read().publications.get_cloned_str(id) ?? branchline.remote.Publication { comment_id: "missing", anchor: branchline.remote.Anchor { pr_key: "", source_hash: "", target_hash: "", path: "", side: .Additions, line_start: 0, line_end: 0, fingerprint: "" }, state: .Failed } }
+priv fn on(version: str, line: u64) -> Lines { Lines { file_id: "new.ts", fingerprint: version.clone(), side: .Additions, line_start: line, line_end: line } }
+
+test "publishes exact ranges on both sides and whole files, once" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        add(b, mut r, branchline.store.Comment { side: .Deletions, line_end: 1, ..note_on("two", "Old-side note") })?
+        add(b, mut r, branchline.store.Comment { line_start: 0, line_end: 0, ..note_on("three", "File note") })?
+        let out = go(b, mut r, "version1", false)?
+        assert out.preview.items.is_empty() && out.warnings.is_empty() && !out.stopped
+        let sent = with(w, { x => x.sent.clone() })
+        assert sent.len() == 3
+        for i in sent {
+            let want = branchline.remote.Inline { body: i.body.clone(), path: "src/new.ts" }
+            match i.body { "Please check this" => { want.to = .Some(2); want.start_to = .Some(1) }, "Old-side note" => want.from = .Some(1), _ => {} }
+            assert i == want
+        }
+        for id in ["one", "two", "three"] { assert publication(b, id).state == .Synced }
+        let _ = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.sent.len() }) == 3 && with(w, { x => x.unrecorded }) == 0
+    }
+}
+
+test "a comment never mixes old and new lines" {
+    let a = branchline.remote.Anchor { pr_key: ".#7", source_hash: "a", target_hash: "b", path: "deleted.ts", side: .Deletions, line_start: 2, line_end: 4, fingerprint: "v" }
+    assert inline(a, "note") == branchline.remote.Inline { body: "note", path: "deleted.ts", from: .Some(4), start_from: .Some(2) }
+    assert count_lines("") == 0 && count_lines("a") == 1 && count_lines("a\n") == 1 && count_lines("a\n\nb") == 3
+}
+
+test "stale drafts wait for new lines, and published comments keep theirs" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        with(w, { x => x.pr.source_hash = h("d") })
+        b.change({ mut s => s.pull_requests[0].source_hash = h("d") })?
+        assert said(try go(b, mut r, "version2", false)).contains("changed") && with(w, { x => x.sent.len() }) == 0
+        let e = choose_lines(b.read(), r, files("version2"), "one", on("version2", 3))?
+        assert said(try choose_lines(b.read(), r, files("version2"), "one", on("version2", 9))).contains("not available")
+        assert said(try choose_lines(b.read(), r, files("version2"), "one", on("version1", 1))).contains("current file version")
+        // Nothing moves until the comment is saved on its new lines.
+        assert publication(b, "one").anchor.fingerprint == "version1"
+        assert apply(mut r, [e.clone()]) && r.comments[0].context == "last" && r.comments[0].context_before == .Some("new\nline")
+        settle(b, r, [e])?
+        let _ = go(b, mut r, "version2", false)?
+        let sent = with(w, { x => x.sent.clone() })
+        assert sent.len() == 1 && sent[0].to == .Some(3) && sent[0].start_to.is_none()
+        assert said(try choose_lines(b.read(), r, files("version2"), "one", on("version2", 1))).contains("original anchor")
+    }
+}
+
+test "a push between the preview and sending keeps the drafts" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        with(w, { x => x.pr.source_hash = h("d") })
+        let out = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.sent.len() }) == 0 && out.preview.items.len() == 1
+        assert publication(b, "one").error is .Some(e) && e.contains("changed")
+    }
+}
+
+test "a blocked branch check sends nothing and leaves the draft alone" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        with(w, { x => x.blockers = [".: the source branch changed. Refresh and review it."] })
+        assert said(try go(b, mut r, "version1", false)).contains("branch changed")
+        assert publication(b, "one").state == .Draft && with(w, { x => x.sent.len() }) == 0
+    }
+}
+
+test "edits, resolving and deleting change the same comment" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        r.comments[0].body = "Edited before publishing"
+        let _ = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.sent[0].body.clone() }) == "Edited before publishing"
+        r.comments[0].body = "Edited note"
+        r.comments[0].resolved = true
+        let waiting = look_again(b, mut r)?
+        assert waiting.items.len() == 1 && waiting.items[0].state == .Draft && waiting.items[0].action == .Update
+        let _ = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.changes.clone() }) == ["update", "resolve"]
+        r.comments[0].resolved = false
+        let _ = go(b, mut r, "version1", false)?
+        b.change({ mut s => keep_deleted(mut s, r.comments[0]) })?
+        r.comments = []
+        assert publication(b, "one").backup is .Some(c) && c.body == "Edited note"
+        let _ = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.changes.clone() }) == ["update", "resolve", "reopen", "delete"]
+        assert with(w, { x => x.sent.len() }) == 1 && with(w, { x => x.unrecorded }) == 0
+        assert publication(b, "one").acknowledged is .Some(a) && a.deleted
+        assert look_again(b, mut r)?.items.is_empty()
+    }
+}
+
+test "a comment that arrived before a timeout is found after a restart, not posted again" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        with(w, { x => x.fails.insert("after create", branchline.remote.Failure.new("connection interrupted")) })
+        let _ = go(b, mut r, "version1", false)?
+        assert publication(b, "one").state == .Unknown
+        with(w, { x => x.fails = Map.new() })
+        let again = branchline.remote.Book.new("review", with(w, { x => x.saved.clone() }) ?? start())
+        defer branchline.remote.Book.drop(move again)
+        let _ = go(again, mut r, "version1", false)?
+        assert with(w, { x => x.sent.len() }) == 1 && publication(again, "one").state == .Synced && publication(again, "one").remote_id == .Some(1)
+    }
+}
+
+test "an uncertain delivery is never repeated blindly" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        for status in [Option<u64>.None, .Some(500), .Some(408)] {
+            b.change({ mut s => edit_publication(mut s, "one", { p => p.state = .Draft; p.remote_id = .None }) })?
+            with(w, { x => x.sent = []; x.fails.insert("before create", branchline.remote.Failure { message: "timeout", status }) })
+            let _ = go(b, mut r, "version1", false)?
+            with(w, { x => x.fails = Map.new() })
+            assert publication(b, "one").state == .Unknown
+            assert said(try go(b, mut r, "version1", false)).contains("timeout") && with(w, { x => x.sent.len() }) == 1
+        }
+    }
+}
+
+test "a clear refusal can be tried again once its cause is fixed" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        with(w, { x => x.fails.insert("before create", branchline.remote.Failure { message: "permission denied", status: .Some(403) }) })
+        let _ = go(b, mut r, "version1", false)?
+        with(w, { x => x.fails = Map.new() })
+        let now = look_again(b, mut r)?
+        assert now.items[0].error == .Some("permission denied") && now.items[0].state == .Failed && now.blockers.is_empty()
+        let _ = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.comments.len() }) == 1 && with(w, { x => x.sent.len() }) == 2
+    }
+}
+
+test "Bitbucket's edits come here unless both sides changed" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        let _ = go(b, mut r, "version1", false)?
+        with(w, { x => x.comments[0].body = "Changed in Bitbucket" })
+        let edits = reconcile(b, r, who(), never)?
+        // Not taken over until the local copy is saved, so a crash here only finds it again.
+        assert edits.len() == 1 && last_agreed(publication(b, "one")).body == "Please check this"
+        assert reconcile(b, r, who(), never)? == edits
+        assert apply(mut r, edits) && r.comments[0].body == "Changed in Bitbucket"
+        settle(b, r, edits)?
+        settle(b, r, edits)?
+        assert publication(b, "one").state == .Synced && last_agreed(publication(b, "one")).body == "Changed in Bitbucket"
+        r.comments[0].body = "Local edit"
+        with(w, { x => x.comments[0].body = "Remote edit" })
+        let now = look_again(b, mut r)?
+        assert now.items[0].state == .Conflict && now.items[0].remote is .Some(v) && v.body == "Remote edit"
+        assert said(try go(b, mut r, "version1", false)).contains("changed in Bitbucket")
+        assert resolve_conflict(b, r, "one", .Local)?.is_empty()
+        let _ = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.comments[0].body.clone() }) == "Local edit"
+    }
+}
+
+test "a crash after saving the local copy but before settling finds both sides equal" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        let _ = go(b, mut r, "version1", false)?
+        with(w, { x => x.comments[0].body = "Changed in Bitbucket" })
+        assert apply(mut r, reconcile(b, r, who(), never)?)
+        assert reconcile(b, r, who(), never)?.is_empty() && publication(b, "one").state == .Synced
+        assert look_again(b, mut r)?.items.is_empty() && with(w, { x => x.changes.is_empty() })
+    }
+}
+
+test "a local edit made while Bitbucket is read becomes a conflict" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        let _ = go(b, mut r, "version1", false)?
+        with(w, { x => x.comments[0].body = "Edited in Bitbucket" })
+        let edits = reconcile(b, r, who(), never)?
+        r.comments[0].body = "Edited locally while syncing"
+        assert !apply(mut r, edits) && r.comments[0].body == "Edited locally while syncing"
+        settle(b, r, edits)?
+        let p = publication(b, "one")
+        assert p.state == .Conflict && p.remote is .Some(v) && v.body == "Edited in Bitbucket"
+    }
+}
+
+test "a slow answer can't undo a conflict the user settled meanwhile" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Initial comment"))?
+        let _ = go(b, mut r, "version1", false)?
+        r.comments[0].body = "Local edit"
+        with(w, { x => x.comments[0].body = "Chosen remote version" })
+        let _ = look_again(b, mut r)?
+        assert publication(b, "one").state == .Conflict
+        // The read starts before the choice and answers with an old version after it.
+        with(w, { x => x.comments[0].body = "Initial comment"; x.hold_reads = true; x.reading = 0 })
+        let before = r.clone()
+        let late: Vec<Edit> = []
+        let me = who()
+        scope {
+            let job = fork { reconcile(b, before, me, never)? }
+            while with(w, { x => x.reading }) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            let edits: Vec<Edit> = resolve_conflict(b, r, "one", .Remote) ?? []
+            assert apply(mut r, edits)
+            let _ = try settle(b, r, edits)
+            with(w, { x => x.hold_reads = false })
+            late = std.tasks.Task.join(move job)?
+        }
+        assert late.is_empty() && r.comments[0].body == "Chosen remote version"
+        assert publication(b, "one").state == .Synced && last_agreed(publication(b, "one")).body == "Chosen remote version"
+    }
+}
+
+test "taking Bitbucket's version brings back a comment deleted here" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        let _ = go(b, mut r, "version1", false)?
+        r.comments = []
+        with(w, { x => x.comments[0].body = "Remote edit"; x.comments[0].resolved = true })
+        assert look_again(b, mut r)?.items[0].state == .Conflict
+        let edits = resolve_conflict(b, r, "one", .Remote)?
+        assert apply(mut r, edits) && r.comments[0].body == "Remote edit" && r.comments[0].resolved && r.comments[0].line_end == 2
+        settle(b, r, edits)?
+        assert look_again(b, mut r)?.items.is_empty()
+        // A comment deleted in Bitbucket can only be accepted as deleted.
+        r.comments[0].body = "Local edit"
+        with(w, { x => x.comments = [] })
+        assert look_again(b, mut r)?.items[0].state == .Conflict
+        assert said(try resolve_conflict(b, r, "one", .Local)).contains("was deleted")
+        let gone = resolve_conflict(b, r, "one", .Remote)?
+        assert apply(mut r, gone) && r.comments.is_empty()
+        settle(b, r, gone)?
+        assert look_again(b, mut r)?.items.is_empty()
+        assert said(try resolve_conflict(b, r, "one", .Remote)).contains("Refresh feedback")
+    }
+}
+
+test "another account's comment can't be changed, and resolved notes stay here" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        let _ = go(b, mut r, "version1", false)?
+        r.comments[0].body = "Edited"
+        let other = branchline.remote.Connection { account_id: "different-user", ..who() }
+        assert said(try publish_with(b, r, branchline.remote.ProjectSettings {}, files("version1"), other, false, never)).contains("another Bitbucket account")
+        assert with(w, { x => x.changes.is_empty() })
+        let wrong = branchline.remote.Connection { id: "other", ..who() }
+        assert said(try publish_with(b, r, branchline.remote.ProjectSettings {}, files("version1"), wrong, false, never)).contains("opened with")
+        add(b, mut r, note_on("two", "Local resolved note"))?
+        r.comments[1].resolved = true
+        for i in look_again(b, mut r)?.items { assert i.comment_id != "two" }
+    }
+}
+
+test "saying a comment never arrived allows another try only when none matches" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        with(w, { x => x.fails.insert("before create", branchline.remote.Failure.new("timeout")) })
+        let _ = go(b, mut r, "version1", false)?
+        with(w, { x => x.fails = Map.new() })
+        assert settle_unknown(b, r, who(), "one", .None, never)?.is_empty() && publication(b, "one").state == .Draft
+        let _ = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.comments.len() }) == 1 && with(w, { x => x.sent.len() }) == 2
+    }
+}
+
+test "two matching comments need the user to pick one" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        with(w, { x => x.twice = true; x.fails.insert("after create", branchline.remote.Failure.new("timeout")) })
+        let _ = go(b, mut r, "version1", false)?
+        with(w, { x => x.fails = Map.new() })
+        assert said(try settle_unknown(b, r, who(), "one", .None, never)).contains("Matching comments exist")
+        assert said(try settle_unknown(b, r, who(), "one", .Some(999), never)).contains("does not match")
+        let _ = settle_unknown(b, r, who(), "one", .Some(2), never)?
+        let _ = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.sent.len() }) == 1 && publication(b, "one").remote_id == .Some(2)
+    }
+}
+
+test "a partial publish keeps what arrived and sends the rest later" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "First"))?
+        add(b, mut r, note_on("two", "Second"))?
+        with(w, { x => x.from_send = 2; x.fails.insert("before create", branchline.remote.Failure { message: "rate limited", status: .Some(429) }) })
+        let _ = go(b, mut r, "version1", false)?
+        with(w, { x => x.fails = Map.new() })
+        add(b, mut r, note_on("three", "Third"))?
+        let _ = go(b, mut r, "version1", false)?
+        let bodies = with(w, { x => [c.body.clone() for c in x.comments] })
+        bodies.sort()
+        assert bodies == ["First", "Second", "Third"]
+        for id in ["one", "two", "three"] { assert publication(b, id).state == .Synced }
+    }
+}
+
+priv fn left_sending(mut s: branchline.remote.ReviewState, old: Vec<u64>) {
+    edit_publication(mut s, "one", { p =>
+        p.state = .Sending
+        p.action = .Some(.Create)
+        p.intended = .Some(branchline.remote.Published { body: "Please check this" })
+        p.baseline_ids = .Some(old.clone())
+    })
+}
+
+test "a send left unfinished by a crash is looked up before anything is posted" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        with(w, { x => x.comments.push(branchline.remote.RemoteComment { id: 100, author_id: "reviewer", body: "Please check this", path: "src/new.ts", to: .Some(2), start_to: .Some(1) }) })
+        // The comment was already there when sending began, so it isn't ours.
+        b.change({ mut s => left_sending(mut s, [100]) })?
+        assert said(try go(b, mut r, "version1", false)).contains("unknown") && with(w, { x => x.sent.len() }) == 0
+        b.change({ mut s => left_sending(mut s, []) })?
+        let _ = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.sent.len() }) == 0 && publication(b, "one").remote_id == .Some(100)
+    }
+}
+
+test "a push after delivery is flagged, and cleared once Bitbucket confirms the comment" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        with(w, { x => x.push_after = h("d") })
+        let _ = go(b, mut r, "version1", false)?
+        assert publication(b, "one").state == .Failed
+        b.change({ mut s => s.pull_requests[0].source_hash = h("d") })?
+        assert look_again(b, mut r)?.items.is_empty() && publication(b, "one").state == .Synced
+        let _ = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.sent.len() }) == 1
+    }
+}
+
+test "three comments go out at once, frozen as they were" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        for i in 0..6 { add(b, mut r, note_on("c$i", "note $i"))? }
+        with(w, { x => x.hold_writes = true })
+        let frozen = r.clone()
+        scope {
+            let job = fork { publish_with(b, frozen, branchline.remote.ProjectSettings {}, files("version1"), who(), false, never)? }
+            let until = std.perf.now_ns() + 3_000_000_000
+            while with(w, { x => x.active }) < 3 && std.perf.now_ns() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+            std.sys.Clock.sleep(std.time.millis(20))
+            assert with(w, { x => x.active }) == 3
+            r.comments[0].body = "edited during delivery"
+            let _ = try add(b, mut r, note_on("next", "Next batch"))
+            with(w, { x => x.hold_writes = false })
+            let _ = std.tasks.Task.join(move job)?
+        }
+        assert with(w, { x => x.peak }) == 3 && with(w, { x => x.sent.len() }) == 6 && with(w, { x => x.unrecorded }) == 0
+        assert last_agreed(publication(b, "c0")).body == "note 0"
+        let items = look_again(b, mut r)?.items
+        assert items.len() == 2 && items[0].comment_id == "c0" && items[0].action == .Update && items[1].action == .Create
+    }
+}
+
+test "asks for changes once per pull request with new feedback" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        add(b, mut r, note_on("two", "Second note"))?
+        let out = go(b, mut r, "version1", true)?
+        assert with(w, { x => x.asks }) == 1 && out.requested == [7] && out.warnings.is_empty() && out.preview.items.is_empty()
+        assert asked(b.read().pull_requests[0], "reviewer")
+    }
+}
+
+test "doesn't ask for changes when off, already asked, or on the reviewer's own pull request" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        let _ = go(b, mut r, "version1", false)?
+        with(w, { x => x.pr.participants = [branchline.remote.Participant { id: "reviewer", approved: false, changes_requested: .Some(true) }] })
+        add(b, mut r, note_on("two", "Already requested"))?
+        assert go(b, mut r, "version1", true)?.requested == [7]
+        with(w, { x => x.pr.participants = []; x.pr.author.id = "reviewer" })
+        add(b, mut r, note_on("three", "Own PR"))?
+        assert go(b, mut r, "version1", true)?.requested.is_empty()
+        assert with(w, { x => x.asks }) == 0
+    }
+}
+
+test "asking for changes waits for every comment, and needs new feedback" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "First"))?
+        add(b, mut r, note_on("two", "Second"))?
+        with(w, { x => x.from_send = 2; x.fails.insert("before create", branchline.remote.Failure { message: "Forbidden", status: .Some(403) }) })
+        let out = go(b, mut r, "version1", true)?
+        assert out.requested.is_empty() && out.warnings == ["Changes were not requested because some feedback did not publish."]
+        with(w, { x => x.fails = Map.new() })
+        let _ = go(b, mut r, "version1", false)?
+        r.comments[0].resolved = true
+        let _ = go(b, mut r, "version1", true)?
+        assert with(w, { x => x.changes.clone() }) == ["resolve"] && with(w, { x => x.asks }) == 0
+    }
+}
+
+test "feedback stays published when asking for changes fails" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        with(w, { x => x.fails.insert("ask", branchline.remote.Failure.new("Bitbucket unavailable")) })
+        let out = go(b, mut r, "version1", true)?
+        assert publication(b, "one").state == .Synced && out.requested.is_empty()
+        assert out.warnings.len() == 1 && out.warnings[0].contains("requesting changes on PR #7 failed: Bitbucket unavailable")
+    }
+}
+
+test "reads each pull request once before and once after its writes" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        for i in 0..6 { add(b, mut r, note_on("c$i", "note $i"))? }
+        let _ = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.sent.len() }) == 6 && with(w, { x => x.lists }) == 1 && with(w, { x => x.gets }) == 2
+        let most: u64 = 0
+        for p in b.read().publications.values_view() { if p.baseline_ids is .Some(ids) && ids.len() > most { most = ids.len() } }
+        assert most > 0
+    }
+}
+
+test "the quick preview reads nothing, and the full one flags new commits" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        r.comments.push(note_on("one", "Please check this"))
+        let quick = preview_local(b.read(), r, files("version1"), who())
+        assert quick.items.len() == 1 && quick.blockers.is_empty() && with(w, { x => x.gets + x.lists }) == 0
+        // A comment on an older version of the file can't be placed.
+        let old = preview_local(b.read(), r, files("version2"), who())
+        assert old.items[0].state == .Failed && old.blockers[0].contains("re-anchored")
+        with(w, { x => x.pr.source_hash = h("d") })
+        let full = look_again(b, mut r)?
+        assert full.blockers[0].contains("New commits were pushed to PR #7") && full.items[0].error is .Some(e) && e.contains("New commits")
+        with(w, { x => x.pr.source_hash = h("a"); x.pr.state = "MERGED" })
+        assert look_again(b, mut r)?.blockers[0].contains("no longer open")
+        assert said(try preview(b, r, files("version1"), who(), { => true })) == "Stopped."
+    }
+}
+
+test "a target branch that moved is followed, and only drafts have to move" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        let _ = go(b, mut r, "version1", false)?
+        r.comments[0].body = "Edited after main moved"
+        add(b, mut r, note_on("two", "Drafted before main moved"))?
+        with(w, { x => x.pr.target_hash = h("e") })
+        let now = look_again(b, mut r)?
+        assert b.read().pull_requests[0].target_hash == h("e") && now.items.len() == 2
+        assert now.items[0].error.is_none() && now.items[1].error is .Some(e) && e.contains("Move this draft")
+        r.comments.truncate(1)
+        let _ = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.changes.clone() }) == ["update"] && with(w, { x => x.comments[0].body.clone() }) == "Edited after main moved"
+    }
+}
+
+test "publishing opens the pull request a comment needs first" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let row = branchline.remote.BranchRow { repository: pull().repository, source_branch: "APP-123-feature", target_branch: "main", source_hash: .Some(h("a")), target_hash: .Some(h("b")), status: .Changes }
+    let b = branchline.remote.Book.new("review", branchline.remote.ReviewState { connection_id: "bb", repositories: .Some([row.clone()]) })
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        assert publication(b, "one").anchor.pr_key == ".#branch"
+        let quick = preview_local(b.read(), r, files("version1"), who())
+        assert quick.items[0].creates_pr && quick.items[0].pr_id.is_none() && quick.blockers.is_empty()
+        with(w, { x => x.opens = .Some(pull()) })
+        let _ = go(b, mut r, "version1", false)?
+        assert publication(b, "one").state == .Synced && publication(b, "one").anchor.pr_key == ".#7" && with(w, { x => x.checks }) == 2
+        b.change({ mut s => s.repositories = .Some([branchline.remote.BranchRow { creation: .Some(branchline.remote.Creation { state: .Unknown, source_hash: h("a"), target_hash: h("b"), started_at: "", marker: "" }), ..row.clone() }]) })?
+        r.comments[0].body = "Edited"
+        assert said(try go(b, mut r, "version1", false)).contains("PR creation is unconfirmed")
+    }
+}
+
+test "nothing is sent when its intent can't be saved" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        with(w, { x => x.full = .Some(.Sending) })
+        let _ = try go(b, mut r, "version1", false)
+        assert with(w, { x => x.sent.len() }) == 0 && publication(b, "one").state == .Draft
+    }
+}
+
+test "a comment whose result can't be saved is found again, not posted again" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        with(w, { x => x.full = .Some(.Synced) })
+        let _ = try go(b, mut r, "version1", false)
+        assert publication(b, "one").state == .Unknown && with(w, { x => x.comments.len() }) == 1
+        with(w, { x => x.full = .None })
+        let _ = go(b, mut r, "version1", false)?
+        assert publication(b, "one").state == .Synced && with(w, { x => x.sent.len() }) == 1
+    }
+}
+
+test "stopping lets the comments on their way finish and keeps the rest as drafts" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        for i in 0..6 { add(b, mut r, note_on("c$i", "note $i"))? }
+        with(w, { x => x.hold_writes = true })
+        let seen: u64 = 0
+        let out = publish_with(b, r, branchline.remote.ProjectSettings {}, files("version1"), who(), true, { =>
+            // Asks to stop once three are on their way, and lets them through a little later.
+            if with(w, { x => x.active }) == 3 { seen += 1 }
+            if seen > 2 { with(w, { x => x.hold_writes = false }) }
+            seen > 0
+        })?
+        assert out.stopped && with(w, { x => x.sent.len() }) == 3 && out.preview.items.len() == 3 && with(w, { x => x.asks }) == 0
+        for i in out.preview.items { assert i.state == .Draft }
+        let _ = go(b, mut r, "version1", false)?
+        assert with(w, { x => x.comments.len() }) == 6
+    }
+}
+
+test "stopping while a pull request is checked sends nothing" {
+    let w = world()
+    defer std.sync.Shared.release_mutex(move w)
+    let b = branchline.remote.Book.new("review", start())
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Host, std.tasks.PoolTasks, Fake(w), Disk(w), Checks(w) } {
+        let r = empty_review()
+        add(b, mut r, note_on("one", "Please check this"))?
+        with(w, { x => x.hold_reads = true })
+        let asked: u64 = 0
+        let out = publish_with(b, r, branchline.remote.ProjectSettings {}, files("version1"), who(), false, { =>
+            if with(w, { x => x.reading }) > 0 { asked += 1 }
+            if asked > 2 { with(w, { x => x.hold_reads = false }) }
+            asked > 0
+        })?
+        assert out.stopped && with(w, { x => x.sent.len() }) == 0 && publication(b, "one").state == .Draft
+    }
+}
+
+test "a crew runs dependents last, stops on the first problem and never deadlocks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Crew.new()
+        c.open(3, [[1, 2]])
+        assert c.next() == .Some(1) && c.next() == .Some(2)
+        c.done(1, .None)
+        c.done(2, .None)
+        assert c.next() == .Some(0)
+        c.done(0, .Some("failed"))
+        assert c.next().is_none() && c.reason() == .Some("failed") && c.stopped()
+        c.open(2, [[1], [0]])
+        assert c.next().is_none() && c.reason() is .Some(why) && why.contains("cannot advance")
+        c.open(1, [])
+        c.halt()
+        assert c.next().is_none() && c.reason().is_none() && c.stopped()
+        c.drop()
+    }
+}

@@ -1,0 +1,446 @@
+/// Moves a parent repository's submodule pointers to their merged commits, and deletes merged source
+/// branches. All of it happens in bare repositories the app owns, so the user's checkout, index, refs
+/// and hooks are never involved. Every push names the exact commit it replaces, so a push or a
+/// rollback by somebody else always wins.
+///
+/// The login only ever travels in the child's environment. It is never part of a URL, an argument,
+/// a file or a message.
+namespace branchline.pointers
+
+/// A `git` process still running after this long is stopped.
+pub const TIMEOUT_NS: u64 = 120_000_000_000
+/// The `status` of a failure that happened before anything was sent, so trying again is safe.
+pub const NOT_SENT: u64 = 0
+
+const SECOND_NS: u64 = 1_000_000_000
+const SIGTERM: i32 = 15
+const PRIVATE_DIR: u32 = 448
+const USER: str = "x-bitbucket-api-token-auth"
+/// Git asks this for a login. It answers for Bitbucket over HTTPS only, from the environment.
+const HELPER: str = r#"!f() { if test "$1" = get; then protocol=; host=; while IFS="=" read -r key value; do test -n "$key" || break; case "$key" in protocol) protocol="$value" ;; host) host="$value" ;; esac; done; if test "$protocol" = https && test "$host" = bitbucket.org; then printf "username=x-bitbucket-api-token-auth\npassword=%s\n" "$BRANCHLINE_GIT_API_TOKEN"; fi; fi; }; f"#
+
+@derive(Eq, Show)
+pub struct Identity { pub name: str, pub email: str }
+
+/// A branch in Bitbucket at the exact commit the user reviewed.
+@derive(Eq, Show)
+pub struct Tip {
+    pub repository: branchline.remote.Mapping
+    pub branch: str
+    pub head: str
+}
+
+/// A pointer update to make on top of `at`.
+@derive(Eq)
+pub struct Plan {
+    pub at: Tip
+    /// Submodule path to its new commit.
+    pub updates: Map<str, str>
+    pub identity: Identity
+    /// The saved operation this belongs to, so a resumed one finds its commit again.
+    pub operation: str
+}
+
+/// Where the app keeps its bare repositories, and the environment `git` runs in.
+pub struct Bench {
+    priv root: str
+    priv env: Vec<str>
+    /// A local repository standing in for Bitbucket. Only this module's tests can set it.
+    priv stand_in: str = ""
+    priv limit: u64 = TIMEOUT_NS
+}
+
+/// `root` is a folder only this app uses. Call this on the main thread, which is the only place
+/// Blood allows reading the environment.
+pub fn Bench.new(root: str) -> Bench needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    for fixed in ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_ATTR_NOSYSTEM=1", "GIT_PAGER=cat"] {
+        env.push(fixed.clone())
+    }
+    Bench { root: root.clone(), env: move env }
+}
+
+/// What merging needs from Git. Every call blocks and may run on any thread. `halt` stops anything
+/// but a push that has started. A failure's `status` is set when the push certainly didn't happen.
+pub shareable service Pointers {
+    /// The user's name and email for commits, from `repo_path`'s Git settings.
+    fn identity(repo_path: str, halt: std.sync.Atomic<bool>) -> Identity fails { branchline.remote.Failure }
+    /// Makes the pointer commit without pushing it, and answers its id. The same plan always gives
+    /// the same commit. When nothing would change, that is `plan.at.head`.
+    fn prepare(plan: Plan, login: branchline.remote.Login, halt: std.sync.Atomic<bool>) -> str fails { branchline.remote.Failure }
+    /// Pushes a commit [[Pointers.prepare]] made. Safe to repeat.
+    fn push(plan: Plan, commit: str, login: branchline.remote.Login, halt: std.sync.Atomic<bool>) fails { branchline.remote.Failure }
+    /// Deletes the branch if it is still at `tip.head`. A branch that is already gone is fine.
+    fn delete_branch(tip: Tip, login: branchline.remote.Login, halt: std.sync.Atomic<bool>) fails { branchline.remote.Failure }
+}
+
+pub layer Pointers.Live(move bench: Bench): Pointers needs { std.sys.Process, std.sys.Fs } {
+    fn identity(repo_path: str, halt: std.sync.Atomic<bool>) -> Identity fails { branchline.remote.Failure } { identity(bench, repo_path, { => halt.load(.Acquire) })? }
+    fn prepare(plan: Plan, login: branchline.remote.Login, halt: std.sync.Atomic<bool>) -> str fails { branchline.remote.Failure } { prepare_until(bench, plan, login, halt)? }
+    fn push(plan: Plan, commit: str, login: branchline.remote.Login, halt: std.sync.Atomic<bool>) fails { branchline.remote.Failure } { push(bench, plan, commit, login, { => halt.load(.Acquire) })? }
+    fn delete_branch(tip: Tip, login: branchline.remote.Login, halt: std.sync.Atomic<bool>) fails { branchline.remote.Failure } { delete_branch(bench, tip, login, { => halt.load(.Acquire) })? }
+}
+
+/// The checker refuses this closure when it is written inside the layer.
+priv fn prepare_until(w: Bench, plan: Plan, login: branchline.remote.Login, halt: std.sync.Atomic<bool>) -> str needs { std.sys.Process, std.sys.Fs } fails { branchline.remote.Failure } {
+    prepare(w, plan, login, { => halt.load(.Acquire) })?
+}
+
+// ---- Running git ----
+
+priv struct Ask {
+    dir: str
+    args: Vec<str>
+    input: str = ""
+    env: Vec<str> = []
+    /// Read the user's own Git settings.
+    personal: bool = false
+    /// Finish once started, whatever `halt` says.
+    finish: bool = false
+}
+
+priv struct Said { ok: bool, out: str, err: str }
+
+priv fn unsent(message: str) -> branchline.remote.Failure { branchline.remote.Failure { message: message.clone(), status: .Some(NOT_SENT) } }
+
+/// Hides the token, plain or as an HTTP header would carry it.
+priv fn redact(text: str, token: str) -> str {
+    if token.is_empty() { return text.clone() }
+    let pair = std.bytes.of_str("$USER:$token")
+    text.replace(token, "[redacted]").replace(std.enc.base64_str(pair, .Standard), "[redacted]")
+}
+
+/// Asks a child to stop, so `git` removes its own lock files, and only then kills it.
+priv fn stop(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let c = move child
+    let pid = c.pid()
+    if pid > 0 { let _ = try std.sys.Process.kill(pid.to_u64(), SIGTERM) }
+    let _ = try c.wait_within(5 * SECOND_NS)
+    std.sys.IoChild.abort(move c)
+}
+
+/// Runs `git` and answers what it said, also when it reports an error.
+priv fn run(w: Bench, ask: Ask, token: str, halt: () -> bool) -> Said needs { std.sys.Process } fails { branchline.remote.Failure } {
+    if halt() { fail unsent("Stopped.") }
+    let cmd = std.sys.command("git")
+    cmd.cwd = ask.dir.clone()
+    for setting in [
+        "core.hooksPath=/dev/null", "core.fsmonitor=false", "core.quotePath=false", "core.attributesFile=/dev/null", "commit.gpgSign=false", "push.gpgSign=false"
+        "gc.auto=0", "maintenance.auto=false", "fetch.writeCommitGraph=false", "safe.bareRepository=all", "protocol.allow=never", "protocol.https.allow=always"
+        "http.followRedirects=false", "credential.helper=", "credential.interactive=false", "credential.useHttpPath=true"
+    ] { cmd.args.push("-c"); cmd.args.push(setting.clone()) }
+    if !w.stand_in.is_empty() { cmd.args.push("-c"); cmd.args.push("protocol.file.allow=always") }
+    let env = w.env.clone()
+    if !ask.personal { env.push("GIT_CONFIG_GLOBAL=/dev/null"); env.push("GIT_DIR=${ask.dir}") }
+    for e in ask.env { env.push(e.clone()) }
+    if !token.is_empty() {
+        cmd.args.push("-c")
+        cmd.args.push("credential.helper=$HELPER")
+        env.push("BRANCHLINE_GIT_API_TOKEN=$token")
+    }
+    for a in ask.args { cmd.args.push(a.clone()) }
+    cmd.env = .Some(move env)
+    let options = std.sys.SpawnOptions { stdin: if ask.input.is_empty() { .Null } else { .Pipe }, ..std.sys.SpawnOptions.piped() }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { kind, .. } => fail unsent("Couldn't run git: ${kind.message()}") }
+    if !ask.input.is_empty() {
+        // A child that stops reading early reports why itself.
+        let _ = try child.write_all(std.bytes.of_str(ask.input))
+        child.close_stdin()
+    }
+    let until = std.perf.now_ns() + w.limit
+    loop {
+        let seen = try child.wait_within(20_000_000)
+        if seen is .Ok(.Some(code)) {
+            let ok = code is .Code(0)
+            let out = std.bytes.Bytes.new()
+            let err = std.bytes.Bytes.new()
+            // A helper left behind can hold a pipe open, so this waits only briefly for the end.
+            let _ = try { while child.read_stdout_within(mut out, SECOND_NS / 4)? > 0 {} }
+            let _ = try { while child.read_stderr_within(mut err, SECOND_NS / 4)? > 0 {} }
+            std.sys.IoChild.abort(move child)
+            return Said { ok, out: std.text.from_utf8_lossy(out.view_of()), err: redact(std.text.from_utf8_lossy(err.view_of()).trim(), token) }
+        }
+        let why: str = if seen is .Err(_) { "Git stopped unexpectedly." } else if halt() && !ask.finish { "Stopped." } else if std.perf.now_ns() > until { "Git took too long and was stopped." } else { continue }
+        stop(move child)
+        if !ask.finish { fail unsent(why) }
+        fail branchline.remote.Failure.new("$why Check the result in Bitbucket before trying again.")
+    }
+}
+
+/// Runs a command that sends nothing, and fails unless it succeeds.
+priv fn read(w: Bench, ask: Ask, token: str, halt: () -> bool) -> str needs { std.sys.Process } fails { branchline.remote.Failure } {
+    let said = run(w, ask, token, halt)?
+    if !said.ok { fail unsent(if said.err.is_empty() { "Git stopped without an explanation." } else { said.err }) }
+    said.out.clone()
+}
+
+priv fn line(w: Bench, dir: str, args: Vec<str>, halt: () -> bool) -> str needs { std.sys.Process } fails { branchline.remote.Failure } {
+    read(w, Ask { dir: dir.clone(), args: args.clone() }, "", halt)?.trim()
+}
+
+// ---- Checking what we were given ----
+
+priv fn is_commit(hash: str) -> bool {
+    if hash.len() != 40 { return false }
+    let zero = true
+    for i in 0..40 {
+        let c = hash.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+        if c != '0' { zero = false }
+    }
+    !zero
+}
+
+priv fn check_commit(hash: str) fails { branchline.remote.Failure } {
+    if !is_commit(hash) { fail unsent("This needs a complete, nonzero Git commit id.") }
+}
+
+priv fn usable(value: str) -> bool {
+    if value.trim().is_empty() || value.len() > 320 { return false }
+    for i in 0..value.len() { let c = value.byte(i); if c == 0 || c == '\r' || c == '\n' || c == '<' || c == '>' { return false } }
+    true
+}
+
+priv fn check_identity(who: Identity) fails { branchline.remote.Failure } {
+    if !usable(who.name) || !usable(who.email) || !who.email.contains("@") { fail unsent("Set a valid Git user.name and user.email before updating submodule pointers.") }
+}
+
+/// The plan's updates in path order.
+priv fn updates_of(plan: Plan) -> Vec<(str, str)> fails { branchline.remote.Failure } {
+    check_identity(plan.identity)?
+    if plan.operation.is_empty() || plan.operation.len() > 512 { fail unsent("Updating submodule pointers needs a saved operation.") }
+    if plan.updates.is_empty() { fail unsent("Choose at least one submodule pointer to update.") }
+    let all = plan.updates.entries()
+    all.sort_by({ (a: (str, str), b: (str, str)) -> Ordering => a.0.cmp(b.0) })
+    for u in all {
+        let bad = u.0.contains("\0") || u.0.contains("\\")
+        for part in u.0.split("/") { if part.is_empty() || part == "." || part == ".." || std.text.ascii_lower_str(part) == ".git" { bad = true } }
+        if bad { fail unsent("A submodule path must be a plain path inside its repository.") }
+        check_commit(u.1)?
+    }
+    all
+}
+
+priv fn is_slug(value: str) -> bool {
+    if value.is_empty() || value.contains("..") { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let word = c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        if !word && (i == 0 || !(c == '_' || c == '.' || c == '-')) { return false }
+    }
+    true
+}
+
+priv fn digest(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hash = std.crypto.sha256(std.bytes.of_str(text))
+    for i in 0..32 {
+        out.push_byte(std.enc.hex_digit_lower((hash[i] >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((hash[i] & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// The app's repository for one Bitbucket repository, and the address it talks to.
+priv struct Site { dir: str, url: str }
+
+/// Checks `tip` and gets its bare repository ready.
+priv fn site(w: Bench, tip: Tip, halt: () -> bool) -> Site needs { std.sys.Process, std.sys.Fs } fails { branchline.remote.Failure } {
+    let place = tip.repository
+    if !is_slug(place.workspace) || !is_slug(place.repo_slug) { fail unsent("Choose a valid Bitbucket workspace and repository.") }
+    check_commit(tip.head)?
+    if tip.branch.is_empty() || tip.branch.starts_with("-") || tip.branch.contains("\0") { fail unsent("A valid source branch is required.") }
+    let name = "${place.workspace}/${place.repo_slug}"
+    let dir = std.path.join(w.root, digest(name))
+    try {
+        if !std.sys.Fs.exists(dir)? {
+            std.sys.Fs.make_dir_all(w.root)?
+            std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)?
+        }
+    } catch { std.sys.IoError { kind, .. } => fail unsent("Couldn't prepare the pointer workspace: ${kind.message()}") }
+    let bare: Vec<str> = ["rev-parse", "--is-bare-repository"]
+    // Setting it up again is harmless, and repairs one left half made.
+    if (line(w, dir, bare, halt) ?? "") != "true" { let _ = line(w, dir, ["init", "--quiet", "--bare", "--template="], halt)? }
+    if line(w, dir, bare, halt)? != "true" { fail unsent("The pointer workspace must be a bare repository.") }
+    if !run(w, Ask { dir: dir.clone(), args: ["check-ref-format", "refs/heads/${tip.branch}"] }, "", halt)?.ok { fail unsent("The source branch name isn't valid.") }
+    Site { dir, url: if w.stand_in.is_empty() { "https://bitbucket.org/$name.git" } else { w.stand_in.clone() } }
+}
+
+priv fn check_token(login: branchline.remote.Login) fails { branchline.remote.Failure } {
+    let t = login.token
+    if t.is_empty() || t.contains("\0") || t.contains("\r") || t.contains("\n") { fail unsent("A valid Bitbucket API token is required.") }
+}
+
+// ---- The remote branch ----
+
+priv fn remote_head(w: Bench, at: Site, branch: str, token: str, halt: () -> bool) -> Option<str> needs { std.sys.Process } fails { branchline.remote.Failure } {
+    let name = "refs/heads/$branch"
+    let out = read(w, Ask { dir: at.dir.clone(), args: ["ls-remote", "--heads", "--", at.url.clone(), name.clone()] }, token, halt)?
+    for row in out.lines() {
+        let parts = row.split("\t")
+        if parts.len() == 2 && parts[1] == name { return .Some(parts[0].clone()) }
+    }
+    .None
+}
+
+/// Turns a failed push into words, and into a certain refusal when Git says it was one.
+priv fn refusal(said: Said) -> branchline.remote.Failure {
+    for row in said.out.lines() {
+        if !row.starts_with("!") { continue }
+        if row.contains("(stale info)") { return branchline.remote.Failure { message: "The source branch changed just before the push, so nothing was replaced.", status: .Some(409) } }
+        if row.contains("[remote rejected]") || row.contains("[rejected]") {
+            // `!<tab>refs<tab>[remote rejected] (the reason)`
+            let why = row.split("\t")
+            return branchline.remote.Failure { message: "Bitbucket refused the push: ${why[why.len() - 1]}", status: .Some(403) }
+        }
+    }
+    let low = std.text.ascii_lower_str(said.err)
+    for sign in ["permission denied", "authentication failed", "could not read username", "access denied", "not permitted", "not allowed", "returned error: 401", "returned error: 403"] {
+        if low.contains(sign) { return branchline.remote.Failure { message: said.err.clone(), status: .Some(403) } }
+    }
+    branchline.remote.Failure.new(if said.err.is_empty() { "Git stopped without an explanation." } else { said.err })
+}
+
+/// Points the branch at `commit`, or deletes it when that is empty, only if it is still at
+/// `tip.head`. The lease is what stops a concurrent push from being lost: reading the branch first
+/// can't.
+priv fn replace(w: Bench, at: Site, tip: Tip, commit: str, token: str) needs { std.sys.Process } fails { branchline.remote.Failure } {
+    let name = "refs/heads/${tip.branch}"
+    let said = run(w, Ask {
+        dir: at.dir.clone(), finish: true
+        args: ["push", "--porcelain", "--no-verify", "--force-with-lease=$name:${tip.head}", "--", at.url.clone(), "$commit:$name"]
+    }, token, { => false })?
+    if !said.ok { fail refusal(said) }
+    // The push went through, so failing to look again must not read as "nothing was sent".
+    let now = try { remote_head(w, at, tip.branch, token, { => false })? } catch { branchline.remote.Failure { message, .. } => fail branchline.remote.Failure.new(message) }
+    if commit.is_empty() {
+        if now is .Some(_) { fail branchline.remote.Failure.new("The branch was deleted, but it exists again. It was kept; check Bitbucket before continuing.") }
+    } else if now != .Some(commit.clone()) {
+        fail branchline.remote.Failure.new("The pointers were pushed, but the branch changed again. Refresh the pull request before continuing.")
+    }
+}
+
+priv fn delete_branch(w: Bench, tip: Tip, login: branchline.remote.Login, halt: () -> bool) needs { std.sys.Process, std.sys.Fs } fails { branchline.remote.Failure } {
+    check_token(login)?
+    let at = site(w, tip, halt)?
+    // Already gone: an earlier deletion went through and its answer was lost.
+    let .Some(now) = remote_head(w, at, tip.branch, login.token, halt)? else { return }
+    if now != tip.head { fail branchline.remote.Failure { message: "The source branch changed, so it was kept.", status: .Some(409) } }
+    if halt() { fail unsent("Stopped.") }
+    replace(w, at, tip, "", login.token)?
+}
+
+// ---- Pointer commits ----
+
+priv fn identity(w: Bench, repo_path: str, halt: () -> bool) -> Identity needs { std.sys.Process } fails { branchline.remote.Failure } {
+    // Reading settings runs no hooks or helpers and never refreshes the checkout's index.
+    let name = run(w, Ask { dir: repo_path.clone(), args: ["config", "--includes", "--get", "user.name"], personal: true }, "", halt)?
+    let email = run(w, Ask { dir: repo_path.clone(), args: ["config", "--includes", "--get", "user.email"], personal: true }, "", halt)?
+    let who = Identity { name: name.out.trim(), email: email.out.trim() }
+    check_identity(who)?
+    who
+}
+
+/// Where the commit for exactly this plan is kept, so preparing it again finds it.
+priv fn prepared_ref(plan: Plan) -> str fails { branchline.remote.Failure } {
+    let parts: Vec<str> = [plan.operation.clone(), plan.at.branch.clone(), plan.at.head.clone(), plan.identity.name.clone(), plan.identity.email.clone()]
+    for u in updates_of(plan)? { parts.push(u.0.clone()); parts.push(u.1.clone()) }
+    "refs/branchline/prepared/${digest(std.json.encode(parts))}"
+}
+
+/// Fails unless `tree` differs from the reviewed commit only by the planned pointers.
+priv fn check_tree(w: Bench, dir: str, plan: Plan, tree: str, halt: () -> bool) needs { std.sys.Process } fails { branchline.remote.Failure } {
+    let raw = read(w, Ask { dir: dir.clone(), args: ["diff-tree", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames", "-z", "-r", plan.at.head.clone(), tree.clone()] }, "", halt)?
+    let parts = raw.split("\0")
+    let i: u64 = 0
+    while i + 1 < parts.len() && !parts[i].is_empty() {
+        let f = parts[i].split(" ")
+        let fine = f.len() == 5 && f[0] == ":160000" && f[1] == "160000" && f[4] == "M" && plan.updates.get_cloned_str(parts[i + 1]) == .Some(f[3].clone())
+        if !fine { fail unsent("The pointer commit would change something other than the chosen submodules.") }
+        i += 2
+    }
+    for u in updates_of(plan)? {
+        let entry = read(w, Ask { dir: dir.clone(), args: ["ls-tree", "-z", tree.clone(), "--", ":(literal)${u.0}"] }, "", halt)?
+        if entry != "160000 commit ${u.1}\t${u.0}\0" { fail unsent("The pointer for ${u.0} doesn't match the merged commit.") }
+    }
+}
+
+priv fn check_prepared(w: Bench, dir: str, plan: Plan, commit: str, halt: () -> bool) needs { std.sys.Process } fails { branchline.remote.Failure } {
+    check_commit(commit)?
+    if commit != plan.at.head && line(w, dir, ["show", "-s", "--format=%P", commit.clone()], halt)? != plan.at.head {
+        fail unsent("The pointer commit must follow directly from the reviewed commit.")
+    }
+    check_tree(w, dir, plan, commit, halt)?
+}
+
+priv fn prepare(w: Bench, plan: Plan, login: branchline.remote.Login, halt: () -> bool) -> str needs { std.sys.Process, std.sys.Fs } fails { branchline.remote.Failure } {
+    let updates = updates_of(plan)?
+    check_token(login)?
+    let head = plan.at.head
+    let at = site(w, plan.at, halt)?
+    let kept = prepared_ref(plan)?
+    let known = line(w, at.dir, ["rev-parse", "--verify", "--quiet", kept.clone()], halt) ?? ""
+    if !known.is_empty() { check_prepared(w, at.dir, plan, known, halt)?; return known }
+    let fetched = "refs/branchline/source/${digest(plan.at.branch)}"
+    let _ = read(w, Ask { dir: at.dir.clone(), args: ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", at.url.clone(), "+refs/heads/${plan.at.branch}:$fetched"] }, login.token, halt)?
+    if line(w, at.dir, ["rev-parse", "--verify", "$fetched^{commit}"], halt)? != head {
+        fail unsent("The parent's source branch changed. Refresh and review it before updating submodule pointers.")
+    }
+    for u in updates {
+        let entry = read(w, Ask { dir: at.dir.clone(), args: ["ls-tree", "-z", head.clone(), "--", ":(literal)${u.0}"] }, "", halt)?
+        if !entry.starts_with("160000 commit ") || !entry.ends_with("\t${u.0}\0") { fail unsent("${u.0} is not an existing submodule.") }
+    }
+    let index = std.path.join(at.dir, "pointer-index-${std.sys.Process.pid()}-${std.perf.now_ns()}")
+    defer drop_index(index)
+    let made = write_tree(w, at.dir, index, head, updates, halt)?
+    check_tree(w, at.dir, plan, made, halt)?
+    let commit = head.clone()
+    if made != line(w, at.dir, ["rev-parse", "$head^{tree}"], halt)? {
+        // A fixed date gives the same commit again if the app stops before its ref is saved.
+        let date = line(w, at.dir, ["show", "-s", "--format=%ct", head.clone()], halt)?
+        let time = std.num.parse_u64(date) catch { _ => fail unsent("The parent commit has an invalid date.") }
+        let who = plan.identity
+        commit = read(w, Ask {
+            dir: at.dir.clone(), args: ["commit-tree", made.clone(), "-p", head.clone()], input: "Update submodule pointers\n"
+            env: [
+                "GIT_AUTHOR_NAME=${who.name}", "GIT_AUTHOR_EMAIL=${who.email}", "GIT_AUTHOR_DATE=@${time + 1} +0000"
+                "GIT_COMMITTER_NAME=${who.name}", "GIT_COMMITTER_EMAIL=${who.email}", "GIT_COMMITTER_DATE=@${time + 1} +0000"
+            ]
+        }, "", halt)?.trim()
+    }
+    let _ = line(w, at.dir, ["update-ref", kept, commit.clone()], halt)?
+    commit
+}
+
+priv fn drop_index(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+    let _ = try std.sys.Fs.remove("$path.lock")
+}
+
+/// The reviewed tree with the new pointers, built in a throwaway index.
+priv fn write_tree(w: Bench, dir: str, index: str, head: str, updates: Vec<(str, str)>, halt: () -> bool) -> str needs { std.sys.Process } fails { branchline.remote.Failure } {
+    let env: Vec<str> = ["GIT_INDEX_FILE=$index"]
+    let _ = read(w, Ask { dir: dir.clone(), args: ["read-tree", head.clone()], env: env.clone() }, "", halt)?
+    let rows = std.bytes.Bytes.new()
+    for u in updates { rows.push_str("160000 ${u.1}\t${u.0}\0") }
+    let _ = read(w, Ask { dir: dir.clone(), args: ["update-index", "-z", "--index-info"], env: env.clone(), input: rows.to_str() ?? "" }, "", halt)?
+    read(w, Ask { dir: dir.clone(), args: ["write-tree"], env }, "", halt)?.trim()
+}
+
+priv fn push(w: Bench, plan: Plan, commit: str, login: branchline.remote.Login, halt: () -> bool) needs { std.sys.Process, std.sys.Fs } fails { branchline.remote.Failure } {
+    check_token(login)?
+    let at = site(w, plan.at, halt)?
+    if commit.is_empty() || (line(w, at.dir, ["rev-parse", "--verify", "--quiet", prepared_ref(plan)?], halt) ?? "") != commit {
+        fail unsent("Prepare and save this pointer update before pushing it.")
+    }
+    check_prepared(w, at.dir, plan, commit, halt)?
+    let now = remote_head(w, at, plan.at.branch, login.token, halt)?
+    // Already there: an earlier push went through and its answer was lost.
+    if now == .Some(commit.clone()) { return }
+    if now != .Some(plan.at.head.clone()) { fail branchline.remote.Failure { message: "The parent's source branch changed, so the pointer update was not pushed.", status: .Some(409) } }
+    if halt() { fail unsent("Stopped.") }
+    replace(w, at, plan.at, commit, login.token)?
+}

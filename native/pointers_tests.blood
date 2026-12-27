@@ -1,0 +1,413 @@
+/// Tests against local bare repositories only, from `tests/pointer-service.test.ts`.
+namespace branchline.pointers
+
+priv const OLD: str = "1111111111111111111111111111111111111111"
+priv const MERGED: str = "2222222222222222222222222222222222222222"
+priv const NESTED: str = "3333333333333333333333333333333333333333"
+priv const BRANCH: str = "feature/TICKET-12"
+priv const TOKEN: str = "fake-test-api-token"
+
+priv fn never() -> bool { false }
+
+/// Runs `git` with a fixed identity and none of the user's settings, and answers its output as is.
+priv fn raw_git(dir: str, words: Vec<str>) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = dir.clone()
+    cmd.args = ["-c", "protocol.file.allow=always"]
+    for w in words { cmd.args.push(w.clone()) }
+    let env: Vec<str> = ["PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+    for who in ["AUTHOR", "COMMITTER"] { env.push("GIT_${who}_NAME=Pointer Test"); env.push("GIT_${who}_EMAIL=pointers@example.com") }
+    cmd.env = .Some(move env)
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code(0)) { std.sys.Stdio.eprintln("git ${std.text.join(words, " ")}: ${out.stderr}") }
+    assert out.status is .Code(0)
+    out.stdout.clone()
+}
+
+priv fn git_in(dir: str, words: Vec<str>) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } { raw_git(dir, words)?.trim() }
+
+priv struct Fix { root: str, local: str, remote: str, bench: Bench, base: str, plan: Plan }
+
+priv fn login() -> branchline.remote.Login { branchline.remote.Login { email: "personal@example.com", token: TOKEN.clone() } }
+
+priv fn one(path: str, hash: str) -> Map<str, str> { let m: Map<str, str> = Map.new(); m.insert(path.clone(), hash.clone()); m }
+
+/// A parent with one submodule pointer on `main`, and a feature branch, pushed to `remote.git`.
+priv fn fixture(root: str) -> Fix needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let local = "$root/local"
+    let remote = "$root/remote.git"
+    let link = "160000,$OLD,packages/child"
+    let _ = git_in(root, ["init", "-q", "-b", "main", local.clone()])?
+    let _ = git_in(local, ["config", "user.name", "Pointer Test"])?
+    let _ = git_in(local, ["config", "user.email", "pointers@example.com"])?
+    std.sys.write_text("$local/ordinary.txt", "unchanged source\n")?
+    std.sys.write_text("$local/.gitmodules", "[submodule \"child\"]\n\tpath = packages/child\n\turl = https://bitbucket.org/example/child.git\n")?
+    let _ = git_in(local, ["add", "."])?
+    let _ = git_in(local, ["update-index", "--add", "--cacheinfo", link.clone()])?
+    let _ = git_in(local, ["commit", "-qm", "parent with submodule"])?
+    let _ = git_in(local, ["checkout", "-q", "-b", BRANCH.clone()])?
+    std.sys.write_text("$local/feature.txt", "reviewed feature\n")?
+    let _ = git_in(local, ["add", "feature.txt"])?
+    let _ = git_in(local, ["commit", "-qm", "feature changes"])?
+    let base = git_in(local, ["rev-parse", "HEAD"])?
+    let _ = git_in(root, ["clone", "-q", "--bare", local.clone(), remote.clone()])?
+    let _ = git_in(remote, ["symbolic-ref", "HEAD", "refs/heads/main"])?
+    let bench = Bench { stand_in: remote.clone(), ..Bench.new("$root/workspace") }
+    let repo = branchline.remote.Mapping { relative_path: ".", workspace: "example", repo_slug: "parent" }
+    let plan = Plan {
+        at: Tip { repository: repo, branch: BRANCH.clone(), head: base.clone() }, updates: one("packages/child", MERGED)
+        identity: Identity { name: "Pointer Test", email: "pointers@example.com" }, operation: "saved-merge-1"
+    }
+    Fix { root: root.clone(), local, remote, bench: move bench, base, plan: move plan }
+}
+
+priv fn tip(f: Fix) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } { git_in(f.remote, ["rev-parse", BRANCH.clone()])? }
+
+/// Everything in the user's checkout that an operation must leave alone.
+priv fn checkout(f: Fix) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let index = std.enc.base64_str(std.sys.Fs.read("${f.local}/.git/index")?, .Standard)
+    let head = std.enc.base64_str(std.sys.Fs.read("${f.local}/.git/HEAD")?, .Standard)
+    "$index\n$head\n${raw_git(f.local, ["for-each-ref"])?}\n${raw_git(f.local, ["status", "--porcelain=v1"])?}\n${digest(std.enc.base64_str(std.sys.Fs.read("${f.local}/ordinary.txt")?, .Standard))}"
+}
+
+priv fn dirty(f: Fix) needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("${f.local}/ordinary.txt", "staged user changes\n")?
+    let _ = git_in(f.local, ["add", "ordinary.txt"])?
+    std.sys.write_text("${f.local}/ordinary.txt", "unstaged user changes\n")?
+    std.sys.write_text("${f.local}/untracked.txt", "untracked user file\n")?
+}
+
+/// Why it failed, or an empty string when it didn't.
+priv fn why(r: Result<str, branchline.remote.Failure>) -> str { match r { .Ok(_) => "", .Err(e) => e.message.clone() } }
+priv fn why_not(r: Result<(), branchline.remote.Failure>) -> str { match r { .Ok(_) => "", .Err(e) => e.message.clone() } }
+priv fn certain(r: Result<(), branchline.remote.Failure>) -> bool { match r { .Ok(_) => false, .Err(e) => e.status is .Some(_) } }
+
+priv fn moved(p: Plan, updates: Map<str, str>) -> Plan { let q = p.clone(); q.updates = updates.clone(); q }
+
+test "reads the Git identity, including included settings, without touching the checkout" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        let before = checkout(f)?
+        assert identity(f.bench, f.local, never)? == f.plan.identity
+        assert checkout(f)? == before
+        let _ = git_in(f.local, ["config", "--unset", "user.name"])?
+        let _ = git_in(f.local, ["config", "--unset", "user.email"])?
+        std.sys.write_text("${f.root}/identity.gitconfig", "[user]\n\tname = Pointer Test\n\temail = pointers@example.com\n")?
+        let _ = git_in(f.local, ["config", "include.path", "${f.root}/identity.gitconfig"])?
+        assert identity(f.bench, f.local, never)? == f.plan.identity
+        let _ = git_in(f.local, ["config", "--unset", "include.path"])?
+        let _ = git_in(f.local, ["config", "user.name", "Pointer Test"])?
+        let _ = git_in(f.local, ["config", "user.email", "invalid"])?
+        let bad = try identity(f.bench, f.local, never)
+        assert bad is .Err(e) && e.message.contains("valid Git user.name and user.email")
+    }
+}
+
+test "pushes one commit with only the pointer, and leaves the checkout alone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        dirty(f)?
+        let before = checkout(f)?
+        let commit = prepare(f.bench, f.plan, login(), never)?
+        assert commit != f.base && tip(f)? == f.base
+        push(f.bench, f.plan, commit, login(), never)?
+        assert tip(f)? == commit
+        assert git_in(f.remote, ["show", "-s", "--format=%P", commit.clone()])? == f.base
+        assert git_in(f.remote, ["diff-tree", "--no-commit-id", "--name-only", "-r", f.base.clone(), commit.clone()])? == "packages/child"
+        assert git_in(f.remote, ["ls-tree", commit.clone(), "packages/child"])? == "160000 commit $MERGED\tpackages/child"
+        assert git_in(f.remote, ["show", "$commit:.gitmodules"])? == git_in(f.remote, ["show", "${f.base}:.gitmodules"])?
+        assert checkout(f)? == before
+    }
+}
+
+test "a restart finds the same commit, and repeated pushes change nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        let commit = prepare(f.bench, f.plan, login(), never)?
+        let again = Bench { stand_in: f.remote.clone(), ..Bench.new("${f.root}/workspace") }
+        assert prepare(again, f.plan, login(), never)? == commit
+        push(again, f.plan, commit, login(), never)?
+        assert prepare(again, f.plan, login(), never)? == commit
+        push(again, f.plan, commit, login(), never)?
+        assert git_in(f.remote, ["rev-list", "--count", BRANCH.clone()])? == "3"
+        // The app stopped after making the commit but before saving its ref.
+        std.sys.Fs.remove_tree("${f.root}/workspace")?
+        let _ = git_in(f.remote, ["update-ref", "refs/heads/$BRANCH", f.base.clone()])?
+        assert prepare(again, f.plan, login(), never)? == commit
+    }
+}
+
+test "pointers that already match need no commit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        let same = moved(f.plan, one("packages/child", OLD))
+        assert prepare(f.bench, same, login(), never)? == f.base
+        push(f.bench, same, f.base, login(), never)?
+        assert tip(f)? == f.base
+    }
+}
+
+test "updates several pointers, with unusual paths taken literally" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        let odd = "nested/child\twith a newline\n"
+        let _ = git_in(f.local, ["update-index", "--add", "--cacheinfo", "160000,$OLD,$odd"])?
+        let _ = git_in(f.local, ["commit", "-qm", "another pointer"])?
+        let base = git_in(f.local, ["rev-parse", "HEAD"])?
+        let _ = git_in(f.local, ["push", "-q", f.remote.clone(), "HEAD:refs/heads/$BRANCH"])?
+        let plan = moved(f.plan, one("packages/child", MERGED))
+        plan.updates.insert(odd.clone(), NESTED.clone())
+        plan.at.head = base.clone()
+        let commit = prepare(f.bench, plan, login(), never)?
+        push(f.bench, plan, commit, login(), never)?
+        assert raw_git(f.remote, ["ls-tree", "-z", commit.clone(), "--", ":(literal)$odd"])? == "160000 commit $NESTED\t$odd\0"
+        let names = raw_git(f.remote, ["diff-tree", "--no-commit-id", "--name-only", "-z", "-r", base, commit])?.split("\0")
+        assert names.len() == 3 && names.contains("packages/child") && names.contains(odd)
+    }
+}
+
+test "refuses paths that aren't submodules, unsafe paths and bad commit ids" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        for path in ["ordinary.txt", ".gitmodules", "missing/module"] {
+            assert why(try prepare(f.bench, moved(f.plan, one(path, MERGED)), login(), never)).contains("not an existing submodule")
+        }
+        for path in ["../child", "/child", "packages//child", "packages/./child", ".git/config", "a/.GIT/b", "packages\\child"] {
+            assert why(try prepare(f.bench, moved(f.plan, one(path, MERGED)), login(), never)).contains("plain path inside")
+        }
+        for hash in ["abc", "gggggggggggggggggggggggggggggggggggggggg", "0000000000000000000000000000000000000000", "$MERGED; touch bad"] {
+            assert why(try prepare(f.bench, moved(f.plan, one("packages/child", hash)), login(), never)).contains("complete, nonzero")
+        }
+    }
+}
+
+test "a source that moved before or after preparing is never replaced" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        let previous = git_in(f.remote, ["rev-parse", "${f.base}^"])?
+        let old = f.plan.clone()
+        old.at.head = previous.clone()
+        assert why(try prepare(f.bench, old, login(), never)).contains("source branch changed")
+        let commit = prepare(f.bench, f.plan, login(), never)?
+        let _ = git_in(f.remote, ["update-ref", "refs/heads/$BRANCH", previous.clone()])?
+        let r = try push(f.bench, f.plan, commit, login(), never)
+        assert why_not(r).contains("source branch changed") && certain(r)
+        assert tip(f)? == previous
+    }
+}
+
+test "the lease refuses a rollback or an advance that races the last read" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        let commit = prepare(f.bench, f.plan, login(), never)?
+        let at = site(f.bench, f.plan.at, never)?
+        let _ = git_in(f.local, ["commit", "-q", "--allow-empty", "-m", "concurrent work"])?
+        let ahead = git_in(f.local, ["rev-parse", "HEAD"])?
+        let _ = git_in(f.local, ["push", "-q", f.remote.clone(), "HEAD:refs/heads/object-fixture"])?
+        let back = git_in(f.remote, ["rev-parse", "${f.base}^"])?
+        for other in [ahead, back] {
+            // `replace` is the step after the last read, so this is a branch that moved in between.
+            let _ = git_in(f.remote, ["update-ref", "refs/heads/$BRANCH", other.clone()])?
+            for next in [commit.clone(), ""] {
+                let r = try replace(f.bench, at, f.plan.at, next, TOKEN)
+                assert why_not(r).contains("changed just before the push") && certain(r)
+                assert tip(f)? == other
+            }
+        }
+    }
+}
+
+test "pushes only the commit it prepared" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        let _ = prepare(f.bench, f.plan, login(), never)?
+        for wrong in [f.base.clone(), "", MERGED.clone()] {
+            assert why_not(try push(f.bench, f.plan, wrong, login(), never)).contains("Prepare and save")
+        }
+        assert tip(f)? == f.base
+    }
+}
+
+test "runs no hooks or helpers, and leaves no login or index behind" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        let marker = "${f.root}/hook-ran"
+        std.sys.Fs.make_dir_all("${f.root}/hooks")?
+        std.sys.write_text("${f.root}/hooks/pre-push", "#!/bin/sh\nprintf broken > '$marker'\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["755", "${f.root}/hooks/pre-push"]
+        let _ = std.sys.Process.run_status(chmod)?
+        let _ = git_in(f.local, ["config", "core.hooksPath", "${f.root}/hooks"])?
+        let _ = git_in(f.local, ["config", "credential.helper", "!printf broken > '$marker'"])?
+        let _ = identity(f.bench, f.local, never)?
+        let commit = prepare(f.bench, f.plan, login(), never)?
+        push(f.bench, f.plan, commit, login(), never)?
+        assert !std.sys.Fs.exists(marker)?
+        let dirs = std.sys.Fs.list("${f.root}/workspace")?
+        assert dirs.len() == 1
+        let dir = "${f.root}/workspace/${dirs[0].name}"
+        for e in std.sys.Fs.list(dir)? { assert !e.name.starts_with("pointer-index-") }
+        let config = std.sys.Fs.read_text("$dir/config")?
+        assert !config.contains(TOKEN) && !config.contains("credential")
+    }
+}
+
+test "refuses unsafe repositories and branch names, and stops when asked" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        for name in ["../escape", "evil.org/path", "user@evil", "https:", ""] {
+            let p = f.plan.clone()
+            p.at.repository.workspace = name.clone()
+            assert why(try prepare(f.bench, p, login(), never)).contains("valid Bitbucket workspace")
+        }
+        for name in ["--upload-pack=bad", "feature..old", "feature:other", ""] {
+            let p = f.plan.clone()
+            p.at.branch = name.clone()
+            assert !why(try prepare(f.bench, p, login(), never)).is_empty()
+            assert !why_not(try delete_branch(f.bench, p.at, login(), never)).is_empty()
+        }
+        assert why(try prepare(f.bench, f.plan, login(), { => true })) == "Stopped."
+        let r = try delete_branch(f.bench, f.plan.at, login(), { => true })
+        assert why_not(r) == "Stopped." && certain(r) && tip(f)? == f.base
+        for token in ["", "two\nlines"] {
+            assert why_not(try delete_branch(f.bench, f.plan.at, branchline.remote.Login { email: "a@b.c", token: token.clone() }, never)).contains("valid Bitbucket API token")
+        }
+    }
+}
+
+test "deletes only the expected branch, without fetching or touching the checkout" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        dirty(f)?
+        let before = checkout(f)?
+        let target = git_in(f.remote, ["rev-parse", "main"])?
+        let other = f.plan.at.clone()
+        other.head = target.clone()
+        let r = try delete_branch(f.bench, other, login(), never)
+        assert why_not(r).contains("so it was kept") && certain(r) && tip(f)? == f.base
+        delete_branch(f.bench, f.plan.at, login(), never)?
+        assert git_in(f.remote, ["for-each-ref", "--format=%(refname)"])? == "refs/heads/main"
+        assert git_in(f.remote, ["rev-parse", "main"])? == target && checkout(f)? == before
+        let dir = "${f.root}/workspace/${std.sys.Fs.list("${f.root}/workspace")?[0].name}"
+        assert git_in(dir, ["count-objects"])?.starts_with("0 objects") && git_in(dir, ["for-each-ref"])? == ""
+        // Already gone counts as done, without another push.
+        delete_branch(f.bench, f.plan.at, login(), never)?
+    }
+}
+
+test "the live service works on another thread and can be stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        let halt = std.sync.Atomic.new(true)
+        let bench = Bench { stand_in: f.remote.clone(), ..Bench.new("${f.root}/workspace") }
+        let plan = f.plan.clone()
+        let local = f.local.clone()
+        provide { Pointers.Live(move bench) } {
+            assert why_not(try Pointers.delete_branch(plan.at, login(), halt)) == "Stopped."
+            halt.store(false, .Release)
+            let done: Vec<str> = []
+            scope {
+                let job = fork { all_steps(local, plan, halt)? }
+                done = std.tasks.Task.join(move job)?
+            }
+            assert done.len() == 1 && git_in(f.remote, ["for-each-ref", "--format=%(refname)"])? == "refs/heads/main"
+            assert git_in(f.remote, ["cat-file", "-t", done[0].clone()])? == "commit"
+        }
+    }
+}
+
+/// Everything merging asks of Git, in its order.
+priv fn all_steps(local: str, plan: Plan, halt: std.sync.Atomic<bool>) -> Vec<str> needs { Pointers } fails { branchline.remote.Failure } {
+    let who = Pointers.identity(local, halt)?
+    let next = Plan { identity: who, ..plan.clone() }
+    let commit = Pointers.prepare(next, login(), halt)?
+    Pointers.push(next, commit, login(), halt)?
+    Pointers.delete_branch(Tip { head: commit.clone(), ..plan.at.clone() }, login(), halt)?
+    [commit]
+}
+
+test "a push that was refused, or never sent, says so" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = fixture(std.path.resolve(t.path())?)?
+        let _ = git_in(f.remote, ["config", "receive.denyDeletes", "true"])?
+        let r = try delete_branch(f.bench, f.plan.at, login(), never)
+        assert why_not(r).contains("refused the push") && certain(r) && tip(f)? == f.base
+        let gone = Bench { stand_in: "${f.root}/nowhere.git", ..Bench.new("${f.root}/workspace") }
+        assert certain(try delete_branch(gone, f.plan.at, login(), never))
+        let lost = refusal(Said { ok: false, out: "", err: "fatal: the remote end hung up unexpectedly" })
+        assert lost.status.is_none()
+        assert refusal(Said { ok: false, out: "", err: "The requested URL returned error: 403" }).status == .Some(403)
+    }
+}
+
+test "the login stays out of arguments and messages" {
+    provide { std.sys.Host } {
+        let header = std.enc.base64_str(std.bytes.of_str("$USER:$TOKEN"), .Standard)
+        assert redact("bad $TOKEN and $header", TOKEN) == "bad [redacted] and [redacted]"
+        assert !HELPER.contains(TOKEN)
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // An alias shows what a child sees: its arguments must not hold the token, its environment must.
+        let w = Bench.new(t.path())
+        let ask = Ask { dir: t.path().clone(), args: ["-c", "alias.peek=!ps -o command= -p $$PPID; echo \"env:$$BRANCHLINE_GIT_API_TOKEN\"", "peek"], personal: true }
+        let said = run(w, ask, TOKEN, never)?
+        assert said.ok && said.out.contains("env:$TOKEN") && said.out.split("env:")[0].contains("credential.helper") && !said.out.split("env:")[0].contains(TOKEN)
+    }
+}
+
+test "the helper answers only for Bitbucket over HTTPS" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = Bench.new(t.path())
+        for host in ["bitbucket.org", "example.com"] {
+            let said = run(w, Ask { dir: t.path().clone(), args: ["credential", "fill"], personal: true, input: "protocol=https\nhost=$host\n\n" }, TOKEN, never)?
+            assert said.out.contains("password=$TOKEN") == (host == "bitbucket.org")
+        }
+    }
+}
+
+test "a git that hangs is stopped, and a finished push is never cut short by the user" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pointers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = Bench { limit: 200_000_000, ..Bench.new(t.path()) }
+        let nap = Ask { dir: t.path().clone(), args: ["-c", "alias.nap=!sleep 20", "nap"], personal: true }
+        let slow = try run(w, nap, "", never)
+        assert slow is .Err(e) && e.message.contains("too long") && e.status is .Some(_)
+        let sent = Ask { finish: true, ..nap.clone() }
+        let lost = try run(w, sent, "", never)
+        assert lost is .Err(e) && e.message.contains("Check the result in Bitbucket") && e.status.is_none()
+        let from = std.perf.now_ns()
+        let kept = Ask { dir: t.path().clone(), args: ["-c", "alias.nap=!sleep 0.1", "nap"], personal: true, finish: true }
+        assert run(w, kept, "", { => std.perf.now_ns() > from + 30_000_000 })?.ok
+    }
+}

@@ -1,0 +1,2091 @@
+/// Merging against a scripted Bitbucket, from `tests/merge-service.test.ts`,
+/// `tests/merge-read-budget.test.ts` and `tests/mergeProgress.test.ts`.
+namespace branchline.merge
+
+priv const SOURCE: str = "feature/TEST-12"
+priv const MINUTE_NS: u64 = 60_000_000_000
+
+/// A commit id that is easy to recognise.
+priv fn hash(n: u64) -> str {
+    let digits = "$n"
+    let out: str = ""
+    for _ in digits.len()..40 { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn repo_of(id: u64, folder: str, parent: str, path: str) -> branchline.remote.Mapping {
+    let m = branchline.remote.Mapping { relative_path: folder.clone(), workspace: "example", repo_slug: "repo-$id" }
+    if !parent.is_empty() { m.parent_relative_path = .Some(parent.clone()); m.submodule_path = .Some(path.clone()) }
+    m
+}
+
+priv fn pr_in(id: u64, folder: str, parent: str, path: str) -> branchline.remote.PullRequest {
+    branchline.remote.PullRequest {
+        id, repository: repo_of(id, folder, parent, path), title: "Change $id", url: "https://bitbucket.org/example/repo-$id/pull-requests/$id"
+        source_branch: SOURCE.clone(), target_branch: "main", source_hash: hash(id), target_hash: hash(id + 100)
+        author: branchline.remote.Person { id: "author", name: "Author" }, state: "OPEN", merge_strategies: ["merge_commit"]
+    }
+}
+
+priv fn alone(id: u64, folder: str) -> branchline.remote.PullRequest { pr_in(id, folder, "", "") }
+
+/// A root and one submodule in it.
+priv fn pair() -> Vec<branchline.remote.PullRequest> { [alone(1, "."), pr_in(2, "packages/child", ".", "packages/child")] }
+
+priv fn row_of(pr: branchline.remote.PullRequest, status: branchline.remote.RowStatus) -> branchline.remote.BranchRow {
+    branchline.remote.BranchRow {
+        repository: pr.repository.clone(), source_branch: pr.source_branch.clone(), target_branch: pr.target_branch.clone(), source_hash: .Some(pr.source_hash.clone())
+        target_hash: .Some(pr.target_hash.clone()), merge_base_hash: .Some(pr.target_hash.clone()), status, pr_id: if status is .PullRequest { .Some(pr.id) } else { .None }
+    }
+}
+
+priv fn linked(prs: Vec<branchline.remote.PullRequest>) -> Vec<branchline.remote.BranchRow> { [row_of(p, .PullRequest) for p in prs] }
+
+/// What a push elsewhere does to a pull request while a call runs. Empty means unchanged.
+priv struct Push { id: u64, source: str = "", target: str = "" }
+
+priv struct World {
+    live: Vec<branchline.remote.PullRequest>
+    pointers_on: bool = false
+    /// Writes and task checks, in order: `approve:1`, `merge:1`, `status:1:task`, `delete:folder`, `push:folder`.
+    calls: Vec<str> = []
+    /// Every call as method and folder.
+    log: Vec<(str, str)> = []
+    counts: Map<str, u64> = Map.new()
+    /// Failures and pushes by call, such as `merge:1` or `read:1:2` for the second read of 1.
+    fails: Map<str, branchline.remote.Failure> = Map.new()
+    pushes_at: Map<str, Push> = Map.new()
+    hold: Vec<str> = []
+    waiting: Vec<str> = []
+    peak: u64 = 0
+    /// Merges Bitbucket takes on as a task, by id.
+    tasks: Map<str, str> = Map.new()
+    status: Map<str, branchline.remote.Task> = Map.new()
+    /// Merges are accepted without saying how they went.
+    vague: bool = false
+    /// The task check at which the merge is there.
+    lands_at: Map<str, u64> = Map.new()
+    branches: Map<str, str> = Map.new()
+    entries: Map<str, Vec<branchline.remote.Pointer>> = Map.new()
+    prepared: Vec<branchline.pointers.Plan> = []
+    pushed: Vec<branchline.pointers.Plan> = []
+    deleted: Vec<branchline.pointers.Tip> = []
+    /// Whether a push or deletion that fails arrived anyway, or what the branch became.
+    push_arrives: bool = true
+    becomes: Map<str, str> = Map.new()
+    conflicts: Map<str, str> = Map.new()
+    conflicts_once_approved: bool = false
+    mains: Map<str, str> = Map.new()
+    unmerged: Vec<str> = []
+    also_open: Vec<str> = []
+    /// Where unmerged branches left their target, for the real branch checks.
+    bases: Map<str, str> = Map.new()
+    /// Blockers by folder, `*` for the whole group; and every check that ran, with the item's phase.
+    blockers: Map<str, str> = Map.new()
+    checked: Vec<str> = []
+    phases: Vec<Option<branchline.remote.Phase>> = []
+    creates: Vec<branchline.remote.PullRequest> = []
+    next_id: u64 = 370
+    saved: branchline.remote.ReviewState
+    history: Vec<branchline.remote.ReviewState> = []
+    /// What was on disk when each write went out.
+    at_write: Vec<(str, branchline.remote.ReviewState)> = []
+    /// Refuses one save: `swept` when a branch is first recorded gone, `sending` for a merge intent.
+    full: str = ""
+    /// Writes without a saved intent, and saved states the app could not open again.
+    wrong: Vec<str> = []
+    reports: u64 = 0
+    halt: bool = false
+    now: u64 = 1_000_000_000
+    polling: Polling = Polling { attempts: 2, interval_ns: 0 }
+    reads: u64 = 0
+}
+
+priv fn world(prs: Vec<branchline.remote.PullRequest>, rows: Vec<branchline.remote.BranchRow>) -> std.sync.Shared<std.sync.Mutex<World>> {
+    let state = branchline.remote.ReviewState { connection_id: "bb", pull_requests: prs.clone() }
+    if !rows.is_empty() { state.repositories = .Some(rows.clone()) }
+    let w = World { live: prs.clone(), saved: state }
+    for r in rows {
+        let folder = r.repository.relative_path
+        if r.source_hash is .Some(h) { w.branches.insert("$folder:${r.source_branch}", h.clone()) }
+        if r.target_hash is .Some(h) { w.branches.insert("$folder:${r.target_branch}", h.clone()) }
+    }
+    for parent in prs {
+        let entries: Vec<branchline.remote.Pointer> = []
+        for c in prs { if holds(parent.repository, c.repository) { entries.push(branchline.remote.Pointer { path: c.repository.submodule_path.clone() ?? "", hash: hash(c.id + 500) }) } }
+        w.entries.insert(parent.repository.relative_path.clone(), move entries)
+    }
+    std.sync.Shared.new_mutex(move w)
+}
+
+priv fn with<R>(w: std.sync.Shared<std.sync.Mutex<World>>, f: |mut World| -> R from {}) -> R { std.sync.Shared.with_mutex(w, f) }
+
+priv fn refuse(status: u64, message: str) -> branchline.remote.Failure { branchline.remote.Failure { message: message.clone(), status: .Some(status) } }
+priv fn lost(message: str) -> branchline.remote.Failure { branchline.remote.Failure.new(message) }
+priv fn unscripted() -> branchline.remote.Failure { lost("not scripted") }
+
+/// Runs the script for one call: logs it, applies pushes, waits while it is held, then fails it.
+priv fn event(w: std.sync.Shared<std.sync.Mutex<World>>, name: str, folder: str, method: str) needs { std.tasks.Tasks } fails { branchline.remote.Failure } {
+    let numbered = std.sync.Shared.with_mutex(w, { mut x =>
+        let n = (x.counts.get_cloned_str(name) ?? 0) + 1
+        x.counts.insert(name.clone(), n)
+        x.log.push((method.clone(), folder.clone()))
+        for key in [name.clone(), "$name:$n"] {
+            if x.pushes_at.get_cloned_str(key) is .Some(p) {
+                for l in mut x.live {
+                    if l.id != p.id { continue }
+                    if !p.source.is_empty() { l.source_hash = p.source.clone() }
+                    if !p.target.is_empty() { l.target_hash = p.target.clone() }
+                }
+            }
+        }
+        x.waiting.push(name.clone())
+        if x.hold.contains(name) && x.waiting.len() > x.peak { x.peak = x.waiting.len() }
+        "$name:$n"
+    })
+    while std.sync.Shared.with_mutex(w, { mut x => x.hold.contains(name) }) { let _ = try std.tasks.sleep(std.time.millis(1)) }
+    let e = std.sync.Shared.with_mutex(w, { mut x =>
+        for i in 0..x.waiting.len() { if x.waiting[i] == name { let _ = x.waiting.try_remove(i); break } }
+        if x.fails.get_cloned_str(numbered) is .Some(e) { Option<branchline.remote.Failure>.Some(e.clone()) } else { x.fails.get_cloned_str(name) }
+    })
+    if e is .Some(why) { fail why.clone() }
+}
+
+/// Logs a write with what was on disk, and whether its intent was there.
+priv fn wrote(w: std.sync.Shared<std.sync.Mutex<World>>, call: str, recorded: bool) {
+    std.sync.Shared.with_mutex(w, { mut x =>
+        x.calls.push(call.clone())
+        x.at_write.push((call.clone(), x.saved.clone()))
+        if !recorded { x.wrong.push("$call was not saved first") }
+    })
+}
+
+priv fn on_disk(w: std.sync.Shared<std.sync.Mutex<World>>) -> branchline.remote.ReviewState { std.sync.Shared.with_mutex(w, { mut x => x.saved.clone() }) }
+
+priv fn current(x: World, folder: str, id: u64) -> branchline.remote.PullRequest fails { branchline.remote.Failure } {
+    for p in x.live { if p.id == id && p.repository.relative_path == folder { return p.clone() } }
+    fail refuse(404, "PR #$id does not exist.")
+}
+
+priv fn land(mut x: World, id: u64) {
+    for p in mut x.live {
+        if p.id != id { continue }
+        p.state = "MERGED"
+        p.merge_commit = .Some(hash(id + 1000))
+        let target = "${p.repository.relative_path}:${p.target_branch}"
+        if x.branches.contains_str(target) { x.branches.insert(target, hash(id + 1000)) }
+    }
+}
+
+priv layer Fake(w: std.sync.Shared<std.sync.Mutex<World>>): branchline.remote.Bitbucket needs { std.tasks.Tasks } {
+    fn pull_request(account: str, repo: branchline.remote.Mapping, id: u64, details: bool) -> branchline.remote.PullRequest fails { branchline.remote.Failure } {
+        event(w, "read:$id", repo.relative_path, "pull_request")?
+        let r = std.sync.Shared.with_mutex(w, { mut x => try current(x, repo.relative_path, id) })
+        match r { .Ok(p) => p.clone(), .Err(e) => fail e.clone() }
+    }
+    fn approve(account: str, pr: branchline.remote.PullRequest) fails { branchline.remote.Failure } {
+        wrote(w, "approve:${pr.id}", item(on_disk(w), pr.key()) is .Some(i) && i.phase == .Some(.Approving))
+        event(w, "approve:${pr.id}", pr.repository.relative_path, "approve")?
+        std.sync.Shared.with_mutex(w, { mut x => for p in mut x.live { if p.id == pr.id { p.participants = [branchline.remote.Participant { id: "me", approved: true }] } } })
+    }
+    fn merge(account: str, pr: branchline.remote.PullRequest) -> branchline.remote.Merged fails { branchline.remote.Failure } {
+        wrote(w, "merge:${pr.id}", item(on_disk(w), pr.key()) is .Some(i) && i.merge is .Sending && i.source_hash == pr.source_hash && i.task_id.is_none())
+        event(w, "merge:${pr.id}", pr.repository.relative_path, "merge")?
+        let task = std.sync.Shared.with_mutex(w, { mut x => x.tasks.get_cloned_str("${pr.id}") })
+        if task is .Some(t) { return branchline.remote.Merged { task: .Some(t.clone()) } }
+        let r = std.sync.Shared.with_mutex(w, { mut x => land(mut x, pr.id); try current(x, pr.repository.relative_path, pr.id) })
+        if std.sync.Shared.with_mutex(w, { mut x => x.vague }) { return branchline.remote.Merged {} }
+        match r { .Ok(p) => branchline.remote.Merged { pr: .Some(p.clone()) }, .Err(e) => fail e.clone() }
+    }
+    fn merge_status(account: str, pr: branchline.remote.PullRequest, task: str) -> branchline.remote.Task fails { branchline.remote.Failure } {
+        std.sync.Shared.with_mutex(w, { mut x => x.calls.push("status:${pr.id}:$task") })
+        event(w, "status:${pr.id}", pr.repository.relative_path, "merge_status")?
+        std.sync.Shared.with_mutex(w, { mut x =>
+            let id = "${pr.id}"
+            if x.lands_at.get_cloned_str(id) is .Some(n) && (x.counts.get_cloned_str("status:$id") ?? 0) >= n { land(mut x, pr.id); branchline.remote.Task.Success }
+            else { x.status.get_cloned_str(id) ?? branchline.remote.Task.Pending }
+        })
+    }
+    fn conflicts(account: str, repo: branchline.remote.Mapping, source: str, target: str) -> Vec<branchline.remote.Conflict> fails { branchline.remote.Failure } {
+        event(w, "conflicts:${repo.relative_path}", repo.relative_path, "conflicts")?
+        std.sync.Shared.with_mutex(w, { mut x =>
+            let out: Vec<branchline.remote.Conflict> = []
+            let approved = false
+            for p in x.live { if p.repository.relative_path == repo.relative_path && !p.participants.is_empty() { approved = true } }
+            if x.conflicts.get_cloned_str(repo.relative_path) is .Some(path) && (approved || !x.conflicts_once_approved) { out.push(branchline.remote.Conflict { path: path.clone() }) }
+            out
+        })
+    }
+    fn default_branch(account: str, repo: branchline.remote.Mapping) -> str fails { branchline.remote.Failure } {
+        event(w, "main:${repo.relative_path}", repo.relative_path, "default_branch")?
+        std.sync.Shared.with_mutex(w, { mut x => x.mains.get_cloned_str(repo.relative_path) ?? "main" })
+    }
+    fn branch(account: str, repo: branchline.remote.Mapping, name: str) -> Option<str> fails { branchline.remote.Failure } {
+        event(w, "branch:${repo.relative_path}", repo.relative_path, "branch")?
+        std.sync.Shared.with_mutex(w, { mut x => x.branches.get_cloned_str("${repo.relative_path}:$name") })
+    }
+    fn merge_base(account: str, repo: branchline.remote.Mapping, source: str, target: str) -> str fails { branchline.remote.Failure } {
+        event(w, "base:${repo.relative_path}", repo.relative_path, "merge_base")?
+        std.sync.Shared.with_mutex(w, { mut x =>
+            let merged = false
+            for p in x.live { if p.repository.relative_path == repo.relative_path && p.state == "MERGED" && p.source_hash == source { merged = true } }
+            if x.unmerged.contains(repo.relative_path) { hash(998) } else if merged { source.clone() } else { x.bases.get_cloned_str(repo.relative_path) ?? source.clone() }
+        })
+    }
+    fn find_pull_requests(account: str, repo: branchline.remote.Mapping, branch: str, states: Vec<str>) -> Vec<branchline.remote.PullRequest> fails { branchline.remote.Failure } {
+        event(w, "find:${repo.relative_path}", repo.relative_path, "find_pull_requests")?
+        std.sync.Shared.with_mutex(w, { mut x =>
+            let out = [p.clone() for p in x.live if p.repository.relative_path == repo.relative_path && p.source_branch == branch && states.contains(p.state)]
+            if x.also_open.contains(repo.relative_path) { out.push(branchline.remote.PullRequest { target_branch: "other-target", ..alone(20, repo.relative_path) }) }
+            out
+        })
+    }
+    fn create_pull_request(account: str, repo: branchline.remote.Mapping, source: str, target: str, title: str, description: str) -> branchline.remote.PullRequest fails { branchline.remote.Failure } {
+        let folder = repo.relative_path
+        wrote(w, "create:$folder", row(on_disk(w), folder) is .Some(r) && r.creation is .Some(c) && c.state is .Sending)
+        event(w, "create:$folder", folder, "create_pull_request")?
+        std.sync.Shared.with_mutex(w, { mut x =>
+            x.next_id += 1
+            let made = branchline.remote.PullRequest { repository: repo.clone(), author: branchline.remote.Person { id: "me", name: "Me" }, title: title.clone(), source_hash: x.branches.get_cloned_str("$folder:$source") ?? "", target_hash: x.branches.get_cloned_str("$folder:$target") ?? "", ..alone(x.next_id, folder) }
+            x.live.push(made.clone())
+            made
+        })
+    }
+    fn pointers(account: str, repo: branchline.remote.Mapping, commit: str) -> Vec<branchline.remote.Pointer> fails { branchline.remote.Failure } {
+        event(w, "pointers:${repo.relative_path}", repo.relative_path, "pointers")?
+        std.sync.Shared.with_mutex(w, { mut x => x.entries.get_cloned_str(repo.relative_path) ?? [] })
+    }
+    fn check_write(account: str, repo: branchline.remote.Mapping) fails { branchline.remote.Failure } { event(w, "write:${repo.relative_path}", repo.relative_path, "check_write")? }
+    fn push_login(account: str) -> branchline.remote.Login fails { branchline.remote.Failure } { branchline.remote.Login { email: "account@example.com", token: "fake-token" } }
+    fn open_pull_requests(account: str, repo: branchline.remote.Mapping) -> Vec<branchline.remote.PullRequest> fails { branchline.remote.Failure } { fail unscripted() }
+    fn changes(account: str, repo: branchline.remote.Mapping, base: str, head: str) -> Vec<branchline.remote.Changed> fails { branchline.remote.Failure } { fail unscripted() }
+    fn file(account: str, repo: branchline.remote.Mapping, commit: str, path: str, limit: u64) -> branchline.remote.Raw fails { branchline.remote.Failure } { fail unscripted() }
+    fn meta(account: str, repo: branchline.remote.Mapping, commit: str, path: str) -> Option<branchline.remote.Meta> fails { branchline.remote.Failure } { fail unscripted() }
+    fn comments(account: str, pr: branchline.remote.PullRequest) -> Vec<branchline.remote.RemoteComment> fails { branchline.remote.Failure } { fail unscripted() }
+    fn add_comment(account: str, pr: branchline.remote.PullRequest, comment: branchline.remote.Inline) -> branchline.remote.RemoteComment fails { branchline.remote.Failure } { fail unscripted() }
+    fn edit_comment(account: str, pr: branchline.remote.PullRequest, id: u64, body: str) -> branchline.remote.RemoteComment fails { branchline.remote.Failure } { fail unscripted() }
+    fn delete_comment(account: str, pr: branchline.remote.PullRequest, id: u64) fails { branchline.remote.Failure } { fail unscripted() }
+    fn resolve_comment(account: str, pr: branchline.remote.PullRequest, id: u64, resolved: bool) fails { branchline.remote.Failure } { fail unscripted() }
+    fn request_changes(account: str, pr: branchline.remote.PullRequest) fails { branchline.remote.Failure } { fail unscripted() }
+}
+
+priv fn arrive(mut x: World, plan: branchline.pointers.Plan, commit: str) {
+    let folder = plan.at.repository.relative_path
+    for p in mut x.live { if p.repository.relative_path == folder { p.source_hash = commit.clone(); p.participants = [] } }
+    if x.branches.contains_str("$folder:$SOURCE") { x.branches.insert("$folder:$SOURCE", commit.clone()) }
+    let entries = x.entries.get_cloned_str(folder) ?? []
+    for e in mut entries { if plan.updates.get_cloned_str(e.path) is .Some(h) { e.hash = h.clone() } }
+    x.entries.insert(folder.clone(), entries)
+}
+
+priv layer Git(w: std.sync.Shared<std.sync.Mutex<World>>): branchline.pointers.Pointers needs { std.tasks.Tasks } {
+    fn identity(repo_path: str, halt: std.sync.Atomic<bool>) -> branchline.pointers.Identity fails { branchline.remote.Failure } {
+        event(w, "identity", ".", "identity")?
+        branchline.pointers.Identity { name: "Reviewer", email: "reviewer@example.com" }
+    }
+    fn prepare(plan: branchline.pointers.Plan, login: branchline.remote.Login, halt: std.sync.Atomic<bool>) -> str fails { branchline.remote.Failure } {
+        std.sync.Shared.with_mutex(w, { mut x =>
+            x.prepared.push(plan.clone())
+            let id: u64 = 0
+            for p in x.live { if p.repository.relative_path == plan.at.repository.relative_path { id = p.id } }
+            hash(id + 2000)
+        })
+    }
+    fn push(plan: branchline.pointers.Plan, commit: str, login: branchline.remote.Login, halt: std.sync.Atomic<bool>) fails { branchline.remote.Failure } {
+        let folder = plan.at.repository.relative_path
+        let s = on_disk(w)
+        let known = false
+        if s.operation is .Some(op) { for i in op.items { if i.pointer_state == .Some(.Pushing) && i.pointer_commit == .Some(commit.clone()) && i.pointer_base == .Some(plan.at.head.clone()) { known = true } } }
+        wrote(w, "push:$folder", known)
+        std.sync.Shared.with_mutex(w, { mut x => x.pushed.push(plan.clone()) })
+        let r = try event(w, "push:$folder", folder, "push")
+        std.sync.Shared.with_mutex(w, { mut x => if r is .Ok(_) || x.push_arrives { arrive(mut x, plan, commit) } })
+        if r is .Err(e) { fail e.clone() }
+    }
+    fn delete_branch(tip: branchline.pointers.Tip, login: branchline.remote.Login, halt: std.sync.Atomic<bool>) fails { branchline.remote.Failure } {
+        let folder = tip.repository.relative_path
+        let known = row(on_disk(w), folder) is .Some(r) && r.cleanup is .Some(c) && c.state is .Sending && c.expected_head == .Some(tip.head.clone())
+        let all = true
+        if on_disk(w).operation is .Some(op) { for i in op.items { if !(i.merge is .Merged) { all = false } } }
+        wrote(w, "delete:$folder", known && all)
+        std.sync.Shared.with_mutex(w, { mut x => x.deleted.push(tip.clone()) })
+        let r = try event(w, "delete:$folder", folder, "delete_branch")
+        std.sync.Shared.with_mutex(w, { mut x =>
+            let key = "$folder:${tip.branch}"
+            if r is .Ok(_) { let _ = x.branches.remove(key) } else if x.becomes.get_cloned_str(folder) is .Some(next) {
+                if next.is_empty() { let _ = x.branches.remove(key) } else { x.branches.insert(key, next.clone()) }
+            }
+        })
+        if r is .Err(e) { fail e.clone() }
+    }
+}
+
+priv layer Disk(w: std.sync.Shared<std.sync.Mutex<World>>): branchline.remote.Keeper {
+    fn keep(review: str, state: branchline.remote.ReviewState) fails { branchline.remote.Failure } {
+        let ok = std.sync.Shared.with_mutex(w, { mut x =>
+            let bad = false
+            if state.operation is .Some(op) {
+                for i in op.items { if x.full == "swept" && i.cleanup == .Some(.Deleted) || x.full == "sending" && i.merge is .Sending || x.full == "merged" && i.merge is .Merged { bad = true } }
+            }
+            if bad { x.full = "" } else {
+                let file = branchline.integrations.Saved { version: 1, projects: Map.new(), reviews: Map.new(), tickets: Map.new() }
+                file.reviews.insert("review", state.clone())
+                if (try branchline.integrations.check(file)) is .Err(e) { x.wrong.push(e.reason.clone()) }
+                x.saved = state.clone()
+                x.history.push(state.clone())
+            }
+            !bad
+        })
+        if !ok { fail lost("The disk is full") }
+    }
+}
+
+priv layer Checks(w: std.sync.Shared<std.sync.Mutex<World>>): branchline.publish.Branches needs { branchline.remote.Keeper } {
+    fn preflight(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, only: Option<Vec<str>>) -> Vec<str> fails { branchline.remote.Failure } {
+        let s = b.read()
+        std.sync.Shared.with_mutex(w, { mut x =>
+            let out: Vec<str> = []
+            let folders: Vec<str> = if only is .Some(f) { f.clone() } else { ["*"] }
+            for folder in folders {
+                x.checked.push(folder.clone())
+                if s.operation is .Some(op) { for i in op.items { if folder != "*" && i.pr_key.starts_with("$folder#") { x.phases.push(i.phase) } } }
+                let n = [c.clone() for c in x.checked if c == folder].len()
+                if x.blockers.get_cloned_str(folder) is .Some(why) { out.push(why.clone()) }
+                if x.blockers.get_cloned_str("$folder:$n") is .Some(why) { out.push(why.clone()) }
+            }
+            out
+        })
+    }
+    fn ensure(b: branchline.remote.Book, review: branchline.store.Review, settings: branchline.remote.ProjectSettings, snap: branchline.remote.RemoteSnapshot, folders: Vec<str>, checked: bool) fails { branchline.remote.Failure } {
+        let made = std.sync.Shared.with_mutex(w, { mut x =>
+            for p in x.creates { if folders.contains(p.repository.relative_path) { x.live.push(p.clone()) } }
+            for f in folders { x.calls.push("create:$f") }
+            x.creates.clone()
+        })
+        b.change({ mut s =>
+            for p in made {
+                s.pull_requests.push(p.clone())
+                edit_rows(mut s, { mut r => if r.repository.relative_path == p.repository.relative_path { r.status = .PullRequest; r.pr_id = .Some(p.id) } })
+            }
+        })?
+    }
+}
+
+/// Time that only moves when somebody sleeps.
+priv layer Ticks(w: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Clock {
+    fn now() -> u64 { std.sync.Shared.with_mutex(w, { mut x => x.now }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_790_000_000_000_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { std.sync.Shared.with_mutex(w, { mut x => x.now += d.ns.to_u64() }) }
+}
+
+priv fn who() -> branchline.remote.Connection { branchline.remote.Connection { id: "bb", kind: .Bitbucket, label: "BB", email: "account@example.com", account_id: "me", display_name: "Me" } }
+
+priv fn a_review() -> branchline.store.Review {
+    branchline.store.Review { id: "review", project_id: "project", kind: .Saved, name: "Change", repo_path: "/unchanged/local/checkout", base_branch: "main", feature_branch: SOURCE.clone(), include_working_tree: false, created_at: "2026-01-01T00:00:00.000Z" }
+}
+
+priv fn mappings(s: branchline.remote.ReviewState) -> Vec<branchline.remote.Mapping> {
+    if s.repositories is .Some(all) { [r.repository.clone() for r in all] } else { [p.repository.clone() for p in s.pull_requests] }
+}
+
+priv fn settings_of(w: std.sync.Shared<std.sync.Mutex<World>>, s: branchline.remote.ReviewState) -> branchline.remote.ProjectSettings {
+    branchline.remote.ProjectSettings { bitbucket_connection_id: .Some("bb"), repositories: mappings(s), update_submodule_pointers: with(w, { x => x.pointers_on }) }
+}
+
+priv fn files_of(s: branchline.remote.ReviewState) -> branchline.remote.RemoteSnapshot {
+    branchline.remote.RemoteSnapshot { repos: [branchline.remote.RemoteRepo { folder: m.relative_path.clone() } for m in mappings(s)], fingerprint: "snapshot" }
+}
+
+priv fn go(w: std.sync.Shared<std.sync.Mutex<World>>, b: branchline.remote.Book, action: branchline.remote.Act) -> branchline.remote.ReviewState needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { branchline.remote.Failure } {
+    let s = b.read()
+    let settings = settings_of(w, s)
+    let snap = files_of(s)
+    let me = who()
+    let r = a_review()
+    run_with(Given { b, action, review: r, settings, snap, who: me, polling: with(w, { x => x.polling }) }, { => with(w, { x => x.halt }) }, { _ => with(w, { x => x.reports += 1 }) })?
+}
+
+priv fn ask(w: std.sync.Shared<std.sync.Mutex<World>>, b: branchline.remote.Book, action: branchline.remote.Act) -> Preview needs { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, branchline.publish.Branches, std.tasks.Tasks, std.sys.Clock } fails { branchline.remote.Failure } {
+    let s = b.read()
+    let settings = settings_of(w, s)
+    let snap = files_of(s)
+    let me = who()
+    let r = a_review()
+    preview_with(Given { b, action, review: r, settings, snap, who: me, polling: Polling {} }, { => false }, { _ => () })?
+}
+
+priv fn book(w: std.sync.Shared<std.sync.Mutex<World>>) -> branchline.remote.Book { branchline.remote.Book.new("review", on_disk(w)) }
+
+/// What the app reads back after a crash.
+priv fn restart(w: std.sync.Shared<std.sync.Mutex<World>>) -> branchline.remote.Book {
+    let file = branchline.integrations.Saved { version: 1, projects: Map.new(), reviews: Map.new(), tickets: Map.new() }
+    file.reviews.insert("review", on_disk(w))
+    branchline.integrations.repair(mut file)
+    branchline.remote.Book.new("review", file.reviews.get_cloned("review") ?? on_disk(w))
+}
+
+/// The user refreshes and looks at what Bitbucket has now.
+priv fn refresh(w: std.sync.Shared<std.sync.Mutex<World>>, b: branchline.remote.Book) needs { branchline.remote.Keeper } fails { branchline.remote.Failure } {
+    let live = with(w, { x => x.live.clone() })
+    b.change({ mut s =>
+        for p in mut s.pull_requests { for l in live { if l.key() == p.key() { p = l.clone() } } }
+        edit_rows(mut s, { mut r => for l in live { if l.repository.relative_path == r.repository.relative_path { r.source_hash = .Some(l.source_hash.clone()); r.target_hash = .Some(l.target_hash.clone()) } } })
+    })?
+}
+
+/// Waits for something the crew does.
+priv fn until(w: std.sync.Shared<std.sync.Mutex<World>>, seen: |mut World| -> bool from {}) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..3000 {
+        if std.sync.Shared.with_mutex(w, seen) { return true }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    false
+}
+
+priv fn op(s: branchline.remote.ReviewState) -> branchline.remote.Operation { if s.operation is .Some(o) { o.clone() } else { branchline.remote.Operation { action: .Merge, state: .Running, updated_at: "missing" } } }
+priv fn why(s: branchline.remote.ReviewState) -> str { op(s).error ?? "" }
+priv fn it(s: branchline.remote.ReviewState, id: u64) -> branchline.remote.MergeItem {
+    for i in op(s).items { if i.pr_key.ends_with("#$id") { return i.clone() } }
+    branchline.remote.MergeItem { pr_key: "missing", source_hash: "", target_hash: "" }
+}
+priv fn sweep_of(s: branchline.remote.ReviewState, folder: str) -> Option<branchline.remote.CleanupState> { if row(s, folder) is .Some(r) && r.cleanup is .Some(c) { .Some(c.state) } else { .None } }
+priv fn said<T>(r: Result<T, branchline.remote.Failure>) -> str { match r { .Ok(_) => "", .Err(e) => e.message.clone() } }
+priv fn calls(w: std.sync.Shared<std.sync.Mutex<World>>) -> Vec<str> { std.sync.Shared.with_mutex(w, { mut x => x.calls.clone() }) }
+priv fn sorted(w: std.sync.Shared<std.sync.Mutex<World>>) -> Vec<str> { let c = calls(w); c.sort(); c }
+priv fn count(w: std.sync.Shared<std.sync.Mutex<World>>, start: str) -> u64 { let n: u64 = 0; for c in calls(w) { if c.starts_with(start) { n += 1 } }; n }
+priv fn sound(w: std.sync.Shared<std.sync.Mutex<World>>) -> bool { let bad = with(w, { x => x.wrong.clone() }); if !bad.is_empty() { dbg(std.text.join(bad, "; ")) }; bad.is_empty() }
+priv fn break_at(w: std.sync.Shared<std.sync.Mutex<World>>, call: str, e: branchline.remote.Failure) { with(w, { x => x.fails.insert(call.clone(), e.clone()) }) }
+priv fn mend(w: std.sync.Shared<std.sync.Mutex<World>>) { with(w, { x => x.fails = Map.new() }) }
+priv fn hold(w: std.sync.Shared<std.sync.Mutex<World>>, names: Vec<str>) { with(w, { x => x.hold = names.clone() }) }
+priv fn release(w: std.sync.Shared<std.sync.Mutex<World>>, name: str) { with(w, { x => x.hold = [h.clone() for h in x.hold if h != name] }) }
+priv fn mark(w: std.sync.Shared<std.sync.Mutex<World>>, id: u64) { with(w, { x => land(mut x, id) }) }
+
+priv fn saved_item(pr: branchline.remote.PullRequest) -> branchline.remote.MergeItem { branchline.remote.MergeItem { pr_key: pr.key(), source_hash: pr.source_hash.clone(), target_hash: pr.target_hash.clone() } }
+priv fn started(items: Vec<branchline.remote.MergeItem>) -> branchline.remote.Operation { branchline.remote.Operation { action: .Merge, state: .Running, items: items.clone(), updated_at: "2026-01-01T00:00:00.000Z" } }
+
+test "approves and merges independent repositories, and pauses while an old review's branch is still there" {
+    let w = world([alone(1, "."), pr_in(2, "packages/child", ".", "packages/child"), pr_in(3, "packages/child/nested", "packages/child", "nested")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.branches.insert("packages/child:$SOURCE", hash(2)) })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && why(s).contains("cleanup is incomplete")
+        assert sorted(w) == ["approve:1", "approve:2", "approve:3", "merge:1", "merge:2", "merge:3"]
+        assert it(s, 3).cleanup == .Some(.Deleted) && it(s, 2).cleanup == .Some(.Retained) && it(s, 1).merge_commit == .Some(hash(1001))
+        assert with(w, { x => x.prepared.is_empty() && x.deleted.is_empty() })
+        assert sound(w)
+    }
+}
+
+test "approving doesn't merge, and never repeats an approval" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.live[0].participants = [branchline.remote.Participant { id: "me", approved: true }] })
+        let s = go(w, b, .Approve)?
+        assert op(s).state == .Complete && calls(w) == ["approve:2"]
+        assert it(s, 1).merge == .Pending && it(s, 1).approval == .Approved && it(s, 2).approval == .Approved
+        for i in op(s).items { assert i.phase.is_none() }
+        assert sound(w)
+    }
+}
+
+test "saves approving, merging and the confirmed merge before looking at the branch" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        let s = go(w, b, .Merge)?
+        let phases: Vec<branchline.remote.Phase> = []
+        let confirmed_first = false
+        for h in with(w, { x => x.history.clone() }) {
+            let i = it(h, 1)
+            if i.phase is .Some(p) && (phases.is_empty() || phases[phases.len() - 1] != p) { phases.push(p) }
+            // Approving never sends the row back to waiting.
+            if i.approval is .Approved && i.merge is .Pending { assert i.phase == .Some(.Merging) }
+            if i.merge is .Merged && i.cleanup.is_none() && i.phase.is_none() { confirmed_first = true }
+        }
+        assert phases == [.Checking, .Approving, .Merging] && confirmed_first
+        assert op(s).state == .Complete && it(s, 1).cleanup == .Some(.Deleted) && it(s, 1).skipped != .Some(true)
+        assert with(w, { x => x.reports }) > 0 && s == on_disk(w)
+        assert sound(w)
+    }
+}
+
+test "pull requests merged elsewhere are skipped, whatever happened to their branches" {
+    let w = world([alone(1, "."), pr_in(2, "child", ".", "child"), pr_in(3, "other", ".", "other")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        for id in [1u64, 2, 3] { mark(w, id) }
+        with(w, { x => x.branches.insert("child:$SOURCE", hash(2)) })
+        break_at(w, "branch:other", lost("Cleanup lookup unavailable"))
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && calls(w).is_empty()
+        assert it(s, 1).cleanup == .Some(.Deleted) && it(s, 2).cleanup == .Some(.Retained) && it(s, 3).cleanup == .Some(.Unknown)
+        for i in op(s).items { assert i.skipped == .Some(true) && i.merge is .Merged && i.phase.is_none() }
+        assert sound(w)
+    }
+}
+
+test "a restart keeps a confirmed merge and finishes its clean-up" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        mark(w, 1)
+        b.change({ mut s => s.operation = .Some(started([branchline.remote.MergeItem { approval: .Approved, merge: .Merged, phase: .Some(.Cleanup), merge_commit: .Some(hash(1001)), ..saved_item(s.pull_requests[0]) }])) })?
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        assert op(again.read()).state == .Paused && it(again.read(), 1).merge is .Merged && it(again.read(), 1).phase.is_none()
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && it(s, 1).cleanup == .Some(.Deleted) && it(s, 1).skipped != .Some(true) && calls(w).is_empty()
+        assert sound(w)
+    }
+}
+
+test "failing to save the clean-up never undoes a saved merge" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.full = "swept" })
+        assert op(go(w, b, .Merge)?).state == .Paused
+        assert it(b.read(), 1).merge is .Merged && it(b.read(), 1).merge_commit == .Some(hash(1001)) && it(b.read(), 1).cleanup.is_none()
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && it(s, 1).cleanup == .Some(.Deleted) && calls(w) == ["approve:1", "merge:1"]
+        assert sound(w)
+    }
+}
+
+test "nothing is merged when its intent can't be saved" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.full = "sending" })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && why(s).contains("disk is full") && calls(w) == ["approve:1"] && it(s, 1).merge is .Pending
+        assert op(go(w, b, .Merge)?).state == .Complete && count(w, "merge:") == 1
+        assert sound(w)
+    }
+}
+
+test "a merge whose result can't be saved is looked up, not sent again" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.full = "merged" })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && it(s, 1).merge is .Unknown
+        assert op(go(w, b, .Merge)?).state == .Complete && count(w, "merge:") == 1
+        assert sound(w)
+    }
+}
+
+test "pointer updates need every submodule's parent" {
+    let w = world([alone(1, "."), alone(2, "packages/child")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true })
+        assert said(try go(w, b, .Merge)).contains("parent repository and submodule path") && calls(w).is_empty()
+        assert sound(w)
+    }
+}
+
+test "changed project settings can't alter a saved review's hierarchy" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        let s = b.read()
+        let settings = branchline.remote.ProjectSettings { update_submodule_pointers: true, repositories: [s.pull_requests[0].repository.clone(), repo_of(2, "packages/child", "packages", "child")] }
+        let snap = files_of(s)
+        let me = who()
+        let r = a_review()
+        let out = try run_with(Given { b, action: .Merge, review: r, settings, snap, who: me, polling: Polling {} }, { => false }, { _ => () })
+        assert said(out).contains("parent mapping") && said(out).contains("changed") && calls(w).is_empty()
+        let other = branchline.remote.Connection { id: "another", ..who() }
+        assert said(try run_with(Given { b, action: .Merge, review: r, settings, snap, who: other, polling: Polling {} }, { => false }, { _ => () })).contains("opened with")
+        assert sound(w)
+    }
+}
+
+test "other merge strategies, drafts and unloaded files stop everything before the first write" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.live[0].merge_strategies = ["squash"] })
+        assert said(try go(w, b, .Merge)).contains("does not permit standard merge commits")
+        with(w, { x => x.live[0].merge_strategies = ["merge_commit"]; x.live[0].draft = true })
+        assert said(try go(w, b, .Merge)).contains("draft")
+        with(w, { x => x.live[0].draft = false })
+        let s = b.read()
+        let settings = settings_of(w, s)
+        let me = who()
+        let r = a_review()
+        let none = branchline.remote.RemoteSnapshot {}
+        assert said(try run_with(Given { b, action: .Merge, review: r, settings, snap: none, who: me, polling: Polling {} }, { => false }, { _ => () })).contains("Open and refresh")
+        let partial = files_of(s)
+        partial.repos[0].error = "Access was lost"
+        assert said(try run_with(Given { b, action: .Merge, review: r, settings, snap: partial, who: me, polling: Polling {} }, { => false }, { _ => () })).contains("could not be loaded")
+        let arriving = files_of(s)
+        branchline.remote_files.begin(mut arriving, ["."])
+        assert said(try run_with(Given { b, action: .Merge, review: r, settings, snap: arriving, who: me, polling: Polling {} }, { => false }, { _ => () })).contains("finish loading")
+        assert calls(w).is_empty() && b.read().operation.is_none()
+        assert sound(w)
+    }
+}
+
+test "known conflicts block merging but not approving" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "empty"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.conflicts.insert(".", "src/example.ts") })
+        let p = ask(w, b, .Merge)?
+        let text = std.text.join(p.blockers, "\n")
+        assert text.contains("merge conflicts in src/example.ts") && text.contains("Resolve conflicts in Bitbucket")
+        assert row(b.read(), ".") is .Some(r) && r.check is .Some(c) && c.state is .Failed
+        assert !said(try go(w, b, .Merge)).is_empty() && calls(w).is_empty()
+        let s = go(w, b, .Approve)?
+        assert op(s).state == .Complete && calls(w) == ["approve:1"]
+        assert sound(w)
+    }
+}
+
+test "a conflict check that fails block merging but not approving" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "empty"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        break_at(w, "conflicts:.", refuse(403, "Conflict details require repository access"))
+        let p = ask(w, b, .Merge)?
+        let text = std.text.join(p.blockers, "\n")
+        assert text.contains("could not check merge conflicts") && text.contains("repository access")
+        assert row(b.read(), ".") is .Some(r) && r.check is .Some(c) && c.state is .Failed
+        assert !said(try go(w, b, .Merge)).is_empty() && calls(w).is_empty()
+        let s = go(w, b, .Approve)?
+        assert op(s).state == .Complete && calls(w) == ["approve:1"]
+        assert sound(w)
+    }
+}
+
+test "a changed branch is checked for conflicts before its pull request is opened" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "child"), .Changes)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.conflicts.insert("child", "child.txt") })
+        assert said(try go(w, b, .Merge)).contains("child.txt")
+        assert row(b.read(), "child") is .Some(r) && r.check is .Some(c) && c.state is .Failed
+        with(w, { x => x.conflicts = Map.new() })
+        break_at(w, "conflicts:child", lost("Conflict response unavailable"))
+        assert said(try go(w, b, .Merge)).contains("could not check merge conflicts") && calls(w).is_empty()
+        assert sound(w)
+    }
+}
+
+test "a conflict that appears after approving stops the merge and the clean-up" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "empty"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.conflicts.insert(".", "changed.ts"); x.conflicts_once_approved = true })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && why(s).contains("changed.ts") && it(s, 1).phase.is_none()
+        assert with(w, { x => x.counts.get_cloned_str("conflicts:.") }) == .Some(2)
+        assert calls(w) == ["approve:1"] && with(w, { x => x.branches.len() }) == 4
+        assert sound(w)
+    }
+}
+
+test "a refused approval stops before merging that pull request or its parent" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true })
+        break_at(w, "approve:2", refuse(403, "Missing pull request write permission"))
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && why(s).contains("permission") && calls(w) == ["approve:2"]
+        assert it(s, 2).approval is .Failed && it(s, 2).phase.is_none() && it(s, 1).approval is .Pending
+        assert sound(w)
+    }
+}
+
+test "notices commits pushed before approving, and between approving and merging" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pushes_at.insert("read:1:2", Push { id: 1, source: hash(9000) }) })
+        assert op(go(w, b, .Merge)?).state == .Paused && calls(w).is_empty()
+        refresh(w, b)?
+        with(w, { x => x.pushes_at = Map.new(); x.pushes_at.insert("approve:1", Push { id: 1, target: hash(9001) }) })
+        let s = go(w, b, .Merge)?
+        assert why(s).contains("changed after approval") && calls(w) == ["approve:1"]
+        assert it(s, 1).source_hash == hash(9000)
+        assert sound(w)
+    }
+}
+
+test "resumes after a clear failure without repeating what is done" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        break_at(w, "merge:1", refuse(409, "Merge conflict"))
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && it(s, 1).merge is .Failed
+        // The sibling had no reason to stop unless the failure came first.
+        if it(s, 2).merge is .Merged { assert count(w, "merge:2") == 1 }
+        mend(w)
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && count(w, "merge:1") == 2 && count(w, "merge:2") == 1 && count(w, "approve:") == 2
+        assert it(s, 2).skipped != .Some(true)
+        assert sound(w)
+    }
+}
+
+test "an unknown merge is never sent again, even after new commits" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        break_at(w, "merge:1", lost("Connection timed out after sending"))
+        assert op(go(w, b, .Merge)?).state == .Paused && it(b.read(), 1).merge is .Unknown
+        let sent = it(b.read(), 1).source_hash
+        mend(w)
+        with(w, { x => x.live[0].source_hash = hash(8000) })
+        refresh(w, b)?
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Paused && it(s, 1).source_hash == sent && count(w, "merge:") == 1
+        mark(w, 1)
+        assert op(go(w, again, .Merge)?).state == .Complete && count(w, "merge:") == 1
+        assert sound(w)
+    }
+}
+
+test "server errors and timeouts leave a merge unknown, clear refusals don't" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        for status in [500u64, 502, 408] {
+            b.change({ mut s => s.operation = .None })?
+            break_at(w, "merge:1", refuse(status, "Bitbucket had a problem"))
+            assert it(go(w, b, .Merge)?, 1).merge is .Unknown
+        }
+        b.change({ mut s => s.operation = .None })?
+        break_at(w, "merge:1", refuse(400, "Not allowed"))
+        assert it(go(w, b, .Merge)?, 1).merge is .Failed
+        assert sound(w)
+    }
+}
+
+test "an unreadable answer after an accepted merge is never a clear failure" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        // The merge is taken on as a task, and the reads that follow are refused.
+        with(w, { x => x.tasks.insert("1", "task-1") })
+        break_at(w, "read:1:4", refuse(403, "Access expired"))
+        assert it(go(w, b, .Merge)?, 1).merge is .Unknown && count(w, "merge:") == 1
+        assert sound(w)
+    }
+}
+
+test "a refused read after an accepted merge is not a refused merge" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.vague = true })
+        break_at(w, "read:1:4", refuse(403, "Access expired"))
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && it(s, 1).merge is .Unknown
+        mend(w)
+        assert op(go(w, b, .Merge)?).state == .Complete && count(w, "merge:") == 1
+        assert sound(w)
+    }
+}
+
+test "a merge interrupted while sending is uncertain, with or without a restart" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        b.change({ mut s => s.operation = .Some(started([branchline.remote.MergeItem { approval: .Approved, merge: .Sending, ..saved_item(s.pull_requests[0]) }])) })?
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        assert it(again.read(), 1).merge is .Unknown
+        assert op(go(w, again, .Merge)?).state == .Paused && it(again.read(), 1).merge is .Unknown
+        assert op(go(w, b, .Merge)?).state == .Paused && it(b.read(), 1).merge is .Unknown && calls(w).is_empty()
+        assert sound(w)
+    }
+}
+
+test "a merge Bitbucket works on later is confirmed by the pull request itself" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.tasks.insert("2", "task-2") })
+        assert op(go(w, b, .Merge)?).state == .Paused && it(b.read(), 2).merge is .Merging
+        let _ = go(w, b, .Merge)?
+        assert count(w, "merge:2") == 1 && calls(w).contains("status:2:task-2")
+        mark(w, 2)
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Complete && it(s, 2).merge_commit == .Some(hash(1002)) && count(w, "merge:2") == 1
+        assert sound(w)
+    }
+}
+
+test "an accepted task finishes a child and its parent in one go" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true; x.entries.insert(".", [branchline.remote.Pointer { path: "packages/child", hash: hash(1002) }]); x.tasks.insert("2", "async-child"); x.lands_at.insert("2", 2) })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Complete && it(s, 2).merge_commit == .Some(hash(1002)) && it(s, 2).cleanup == .Some(.Deleted)
+        assert calls(w) == ["approve:2", "merge:2", "status:2:async-child", "status:2:async-child", "approve:1", "merge:1"]
+        assert sound(w)
+    }
+}
+
+test "a finished task without a merged pull request never lets the parent go on" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true; x.tasks.insert("2", "task-success"); x.status.insert("2", .Success) })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && it(s, 2).merge is .Merging && it(s, 2).merge_commit.is_none() && it(s, 2).phase.is_none()
+        assert count(w, "approve:") == 1 && count(w, "merge:") == 1
+        assert sound(w)
+    }
+}
+
+test "watching a task pauses on failures without sending the merge again" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        for kind in ["task", "permission", "network"] {
+            with(w, { x => x.calls = []; x.pointers_on = true; x.tasks.insert("2", "task-$kind"); x.status = Map.new(); x.live[1].participants = [] })
+            b.change({ mut s => s.operation = .None })?
+            mend(w)
+            match kind {
+                "task" => with(w, { x => x.status.insert("2", .Failed { reason: "Merge check failed" }) })
+                "permission" => break_at(w, "status:2", refuse(403, "Status permission expired"))
+                _ => break_at(w, "status:2", lost("Status connection lost"))
+            }
+            let s = go(w, b, .Merge)?
+            assert op(s).state == .Paused && it(s, 2).phase.is_none()
+            assert it(s, 2).merge == (if kind == "task" { branchline.remote.Merging.Failed } else { branchline.remote.Merging.Unknown })
+            if kind != "task" { let _ = go(w, b, .Merge)? }
+            assert count(w, "approve:") == 1 && count(w, "merge:") == 1
+        }
+        assert sound(w)
+    }
+}
+
+test "a push seen while watching pauses before the parent" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true; x.tasks.insert("2", "task-push"); x.pushes_at.insert("status:2", Push { id: 2, source: hash(9000) }) })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && why(s).contains("changed while Bitbucket was merging")
+        assert it(s, 2).merge is .Merging && it(s, 2).source_hash == hash(2)
+        assert count(w, "status:") == 1 && count(w, "approve:") == 1 && count(w, "merge:") == 1
+        assert sound(w)
+    }
+}
+
+test "watching ends at its deadline, and a restart picks the task up again" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.polling = Polling { attempts: 100, interval_ns: 10_000_000, timeout_ns: 10_000_000 }; x.tasks.insert("2", "task-restart") })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && it(s, 2).merge is .Merging && count(w, "status:") == 1
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        with(w, { x => x.lands_at.insert("2", 1) })
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && it(s, 2).merge_commit == .Some(hash(1002)) && count(w, "merge:2") == 1 && count(w, "merge:1") == 1
+        assert sound(w)
+    }
+}
+
+test "a failed task is forgotten before trying again" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.tasks.insert("1", "old-failed-task") })
+        let _ = go(w, b, .Merge)?
+        with(w, { x => x.status.insert("1", .Failed { reason: "First task failed" }) })
+        let _ = go(w, b, .Merge)?
+        assert count(w, "merge:") == 1 && it(b.read(), 1).merge is .Failed
+        break_at(w, "merge:1", lost("New request delivery lost"))
+        let _ = go(w, b, .Merge)?
+        assert count(w, "merge:") == 2 && it(b.read(), 1).merge is .Unknown && it(b.read(), 1).task_id.is_none()
+        let _ = go(w, b, .Merge)?
+        assert count(w, "merge:") == 2
+        assert sound(w)
+    }
+}
+
+test "pointer updates need the parent's pull request" {
+    let w = world([pr_in(2, "packages/child", ".", "packages/child")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true })
+        assert said(try go(w, b, .Merge)).contains("existing parent PR") && calls(w).is_empty()
+        assert sound(w)
+    }
+}
+
+test "pointer updates need an existing pointer, a Git identity and write access" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true; x.entries.insert(".", []) })
+        assert said(try go(w, b, .Merge)).contains("existing submodule pointer")
+        with(w, { x => x.entries.insert(".", [branchline.remote.Pointer { path: "packages/child", hash: hash(502) }]) })
+        break_at(w, "identity", lost("Configure a Git identity"))
+        assert said(try go(w, b, .Merge)).contains("Git identity")
+        mend(w)
+        break_at(w, "write:.", refuse(403, "Parent repository requires write access"))
+        assert said(try go(w, b, .Merge)).contains("write access") && calls(w).is_empty()
+        assert sound(w)
+    }
+}
+
+test "pushes the children's merge commits, waits for a review, then merges the parent" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && it(s, 1).pointer_state == .Some(.Review) && why(s).contains("pointer changes are ready for review")
+        let plans = with(w, { x => x.prepared.clone() })
+        assert plans[0].updates.len() == 1 && plans[0].updates.get_cloned_str("packages/child") == .Some(hash(1002)) && plans[0].at.head == hash(1)
+        assert calls(w) == ["approve:2", "merge:2", "push:."]
+        assert said(try go(w, b, .Merge)).contains("Refresh and review")
+        refresh(w, b)?
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Complete && finished(s) && it(s, 1).pointer_state == .Some(.Ready) && it(s, 1).source_hash == hash(2001)
+        assert with(w, { x => x.prepared.len() }) == 1 && calls(w) == ["approve:2", "merge:2", "push:.", "approve:1", "merge:1"]
+        assert sound(w)
+    }
+}
+
+test "nested pointers go up one level at a time" {
+    let w = world([alone(1, "."), pr_in(2, "packages/child", ".", "packages/child"), pr_in(3, "packages/child/nested", "packages/child", "nested")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true })
+        let s = go(w, b, .Merge)?
+        assert it(s, 2).pointer_state == .Some(.Review)
+        refresh(w, b)?
+        let s = go(w, b, .Merge)?
+        assert it(s, 2).merge is .Merged && it(s, 1).pointer_state == .Some(.Review)
+        refresh(w, b)?
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && finished(s)
+        let plans = with(w, { x => x.prepared.clone() })
+        assert plans.len() == 2 && plans[0].updates.get_cloned_str("nested") == .Some(hash(1003)) && plans[1].updates.get_cloned_str("packages/child") == .Some(hash(1002))
+        assert [c.clone() for c in calls(w) if c.starts_with("merge:")] == ["merge:3", "merge:2", "merge:1"]
+        assert sound(w)
+    }
+}
+
+test "an interrupted pointer push that arrived is not prepared twice" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true; x.push_arrives = true })
+        break_at(w, "push:.", lost("Pointer push interrupted"))
+        let _ = go(w, b, .Merge)?
+        assert it(b.read(), 1).pointer_state == .Some(.Pushing)
+        mend(w)
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        assert said(try go(w, again, .Merge)).contains("Refresh and review")
+        refresh(w, again)?
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && finished(s)
+        assert with(w, { x => x.prepared.len() }) == 1 && with(w, { x => x.pushed.len() }) == 1
+        assert sound(w)
+    }
+}
+
+test "an interrupted pointer push that never arrived is not prepared twice" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true; x.push_arrives = false })
+        break_at(w, "push:.", lost("Pointer push interrupted"))
+        let _ = go(w, b, .Merge)?
+        assert it(b.read(), 1).pointer_state == .Some(.Pushing)
+        mend(w)
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        assert op(go(w, again, .Merge)?).state == .Paused && it(again.read(), 1).pointer_state == .Some(.Review)
+        refresh(w, again)?
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && finished(s)
+        assert with(w, { x => x.prepared.len() }) == 1 && with(w, { x => x.pushed.len() }) == 2
+        assert sound(w)
+    }
+}
+
+test "a parent that moved during a pointer push needs a refresh" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true; x.push_arrives = false })
+        break_at(w, "push:.", lost("Pointer push interrupted"))
+        let _ = go(w, b, .Merge)?
+        mend(w)
+        with(w, { x => x.live[0].source_hash = hash(7000) })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && why(s).contains("changed during a pointer push") && with(w, { x => x.pushed.len() }) == 1
+        assert sound(w)
+    }
+}
+
+test "opens missing pull requests, merges, and cleans up every branch" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(pr_in(2, "packages/child", ".", "packages/child"), .Changes), row_of(pr_in(3, "packages/empty", ".", "packages/empty"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.creates = [pr_in(2, "packages/child", ".", "packages/child")] })
+        let p = ask(w, b, .Merge)?
+        assert p.blockers.is_empty() && std.text.join(p.warnings, "\n").contains("pull request will be created") && calls(w).is_empty()
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Complete && finished(s) && calls(w)[0] == "create:packages/child"
+        assert sorted(w) == ["approve:1", "approve:2", "create:packages/child", "delete:.", "delete:packages/child", "delete:packages/empty", "merge:1", "merge:2"]
+        for f in [".", "packages/child", "packages/empty"] { assert sweep_of(s, f) == .Some(.Deleted) }
+        assert s.pull_requests.len() == 2
+        for d in with(w, { x => x.deleted.clone() }) { if d.repository.relative_path == "packages/empty" { assert d.head == hash(3) } }
+        assert sound(w)
+    }
+}
+
+test "approving opens missing pull requests but merges and deletes nothing" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(pr_in(2, "child", ".", "child"), .Changes)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.creates = [pr_in(2, "child", ".", "child")] })
+        let s = go(w, b, .Approve)?
+        assert op(s).state == .Complete && sorted(w) == ["approve:1", "approve:2", "create:child"]
+        assert sweep_of(s, ".").is_none() && sweep_of(s, "child").is_none() && !finished(s)
+        assert sound(w)
+    }
+}
+
+test "one changed branch stops the whole group before anything is sent" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "empty"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.blockers.insert("*", "empty: the source branch changed. Refresh and review the new changes.") })
+        assert said(try go(w, b, .Merge)).contains("empty: the source branch changed") && calls(w).is_empty()
+        assert sound(w)
+    }
+}
+
+test "a branch without a pull request is checked again before it is deleted" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "empty"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.blockers.insert("empty", "empty: new branch work needs review.") })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && why(s).contains("new branch work")
+        let checked = with(w, { x => x.checked.clone() })
+        assert checked[0] == "*" && checked.contains("empty") && !calls(w).contains("delete:empty")
+        assert sound(w)
+    }
+}
+
+test "new pull requests have to allow standard merges before anything is approved" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "child"), .Changes)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.creates = [branchline.remote.PullRequest { merge_strategies: ["squash"], ..alone(2, "child") }] })
+        assert said(try go(w, b, .Merge)).contains("does not permit standard merge commits")
+        assert on_disk(w).pull_requests.len() == 2 && calls(w) == ["create:child"]
+        assert sound(w)
+    }
+}
+
+test "clean-up keeps a branch with unmerged commits" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "other"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.unmerged = ["other"] })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && !calls(w).contains("delete:other") && sweep_of(s, "other") == .Some(.Retained)
+        assert row(s, "other") is .Some(r) && r.cleanup is .Some(c) && c.error is .Some(_)
+        assert sound(w)
+    }
+}
+
+test "clean-up keeps a branch that changed" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "other"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.branches.insert("other:$SOURCE", hash(999)) })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && !calls(w).contains("delete:other") && sweep_of(s, "other") == .Some(.Retained)
+        assert row(s, "other") is .Some(r) && r.cleanup is .Some(c) && c.error is .Some(_)
+        assert sound(w)
+    }
+}
+
+test "clean-up keeps a branch that is the default" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "other"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.mains.insert("other", SOURCE.clone()) })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && !calls(w).contains("delete:other") && sweep_of(s, "other") == .Some(.Retained)
+        assert row(s, "other") is .Some(r) && r.cleanup is .Some(c) && c.error is .Some(_)
+        assert sound(w)
+    }
+}
+
+test "clean-up keeps a branch with another open pull request" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "other"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.also_open = ["other"] })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && !calls(w).contains("delete:other") && sweep_of(s, "other") == .Some(.Retained)
+        assert row(s, "other") is .Some(r) && r.cleanup is .Some(c) && c.error is .Some(_)
+        assert sound(w)
+    }
+}
+
+test "clean-up keeps a branch without a target" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "other"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => let _ = x.branches.remove("other:main") })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && !calls(w).contains("delete:other") && sweep_of(s, "other") == .Some(.Retained)
+        assert row(s, "other") is .Some(r) && r.cleanup is .Some(c) && c.error is .Some(_)
+        assert sound(w)
+    }
+}
+
+test "clean-up skips a branch that never existed" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), branchline.remote.BranchRow { source_hash: .None, merge_base_hash: .None, ..row_of(alone(2, "missing"), .MissingBranch) }])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Complete && sweep_of(s, "missing") == .Some(.Skipped) && calls(w) == ["approve:1", "merge:1", "delete:."] && finished(s)
+        assert sound(w)
+    }
+}
+
+test "a refused deletion can be tried again after a restart, without repeating the rest" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "a"), .NoChanges), row_of(alone(3, "b"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        break_at(w, "delete:b", refuse(403, "remote rejected: branch deletion not permitted"))
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && sweep_of(s, "b") == .Some(.Retained)
+        mend(w)
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && finished(s)
+        assert count(w, "delete:b") == 2 && count(w, "delete:a") == 1 && count(w, "delete:.") == 1 && count(w, "merge:") == 1
+        assert sound(w)
+    }
+}
+
+test "a deletion that was never sent can be tried again" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        break_at(w, "delete:.", refuse(branchline.pointers.NOT_SENT, "Couldn't reach Bitbucket"))
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && sweep_of(s, ".") == .Some(.Pending) && why(s).contains("Couldn't reach Bitbucket")
+        mend(w)
+        assert op(go(w, b, .Merge)?).state == .Complete
+        assert sound(w)
+    }
+}
+
+test "an uncertain deletion is never sent again while the branch is there" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "empty"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        break_at(w, "delete:empty", lost("connection reset after sending deletion"))
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && sweep_of(s, "empty") == .Some(.Unknown)
+        mend(w)
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Paused && count(w, "delete:empty") == 1 && why(s).contains("has not sent another deletion")
+        with(w, { x => let _ = x.branches.remove("empty:$SOURCE") })
+        assert op(go(w, again, .Merge)?).state == .Complete && count(w, "delete:empty") == 1
+        assert sound(w)
+    }
+}
+
+test "a deletion whose answer was lost is confirmed by looking" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "empty"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        break_at(w, "delete:empty", lost("connection reset"))
+        with(w, { x => x.becomes.insert("empty", "") })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Complete && sweep_of(s, "empty") == .Some(.Deleted)
+        assert sound(w)
+    }
+}
+
+test "a branch that moves during its deletion is kept" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "empty"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        break_at(w, "delete:empty", lost("connection reset"))
+        with(w, { x => x.becomes.insert("empty", hash(998)) })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && sweep_of(s, "empty") == .Some(.Retained)
+        assert with(w, { x => x.branches.get_cloned_str("empty:$SOURCE") }) == .Some(hash(998))
+        assert sound(w)
+    }
+}
+
+test "a branch made again after its clean-up is left alone" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Complete && finished(s) && it(s, 1).cleanup == .Some(.Deleted) && calls(w) == ["approve:1", "merge:1", "delete:."]
+        with(w, { x => x.branches.insert(".:$SOURCE", hash(1)) })
+        let s = go(w, b, .Merge)?
+        assert sweep_of(s, ".") == .Some(.Deleted) && count(w, "delete:") == 1
+        assert sound(w)
+    }
+}
+
+test "a parent branch that will get its pull request can take pointers" {
+    let w = world([pr_in(2, "child", ".", "child")], [row_of(alone(1, "."), .Changes), row_of(pr_in(2, "child", ".", "child"), .PullRequest)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true; x.creates = [alone(1, ".")]; x.entries.insert(".", [branchline.remote.Pointer { path: "child", hash: hash(700) }]) })
+        assert ask(w, b, .Merge)?.blockers.is_empty()
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && why(s).contains("pointer changes are ready for review")
+        assert calls(w) == ["create:.", "approve:2", "merge:2", "push:."]
+        assert with(w, { x => x.pushed[0].updates.get_cloned_str("child") }) == .Some(hash(1002))
+        assert sound(w)
+    }
+}
+
+test "a merge of commits nobody reviewed is recorded but stops everything else" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true; x.entries.insert(".", [branchline.remote.Pointer { path: "packages/child", hash: hash(1002) }]); x.pushes_at.insert("merge:2", Push { id: 2, source: hash(9002) }) })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && !finished(s) && it(s, 2).merge is .Merged && it(s, 2).merge_commit == .Some(hash(1002)) && why(s).contains("different source revision")
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        assert why(go(w, again, .Merge)?).contains("different source revision") && calls(w) == ["approve:2", "merge:2"]
+        refresh(w, again)?
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && finished(s) && calls(w) == ["approve:2", "merge:2", "approve:1", "merge:1"]
+        assert sound(w)
+    }
+}
+
+test "lost access never counts as a deleted branch" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "empty"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        break_at(w, "main:empty", refuse(404, "Repository no longer accessible"))
+        with(w, { x => let _ = x.branches.remove("empty:$SOURCE") })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && sweep_of(s, "empty") == .Some(.Pending) && why(s).contains("Repository no longer accessible") && !calls(w).contains("delete:empty")
+        assert sound(w)
+    }
+}
+
+test "a second crash while looking into a deletion can't make it retryable" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "empty"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        break_at(w, "delete:empty", lost("connection reset"))
+        let _ = go(w, b, .Merge)?
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        mend(w)
+        break_at(w, "main:empty", lost("read interrupted"))
+        with(w, { x => x.history = [] })
+        let _ = go(w, again, .Merge)?
+        for h in with(w, { x => x.history.clone() }) { assert sweep_of(h, "empty") == .Some(.Unknown) }
+        let third = restart(w)
+        defer branchline.remote.Book.drop(move third)
+        assert sweep_of(third.read(), "empty") == .Some(.Unknown)
+        mend(w)
+        let _ = go(w, third, .Merge)?
+        assert count(w, "delete:empty") == 1
+        assert sound(w)
+    }
+}
+
+test "checks four repositories at once and saves how far each one is" {
+    let w = world([alone(1, "repo-1"), alone(2, "repo-2"), alone(3, "repo-3"), alone(4, "repo-4"), alone(5, "repo-5"), alone(6, "repo-6")], linked([alone(1, "repo-1"), alone(2, "repo-2"), alone(3, "repo-3"), alone(4, "repo-4"), alone(5, "repo-5"), alone(6, "repo-6")]))
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        hold(w, ["read:1", "read:2", "read:3", "read:4", "read:5", "read:6"])
+        scope {
+            let job = fork { ask(w, b, .Merge)? }
+            assert until(w, { x => x.waiting.len() == 4 })
+            let states = [c.state for r in rows(b.read()) if r.check is .Some(c)]
+            assert [s for s in states if s is .Checking].len() == 4 && [s for s in states if s is .Queued].len() == 2
+            release(w, "read:1")
+            assert until(w, { x => x.waiting.contains("read:5") && x.waiting.len() == 4 })
+            hold(w, [])
+            assert std.tasks.Task.join(move job)?.blockers.is_empty()
+        }
+        assert with(w, { x => x.peak }) == 4
+        for r in rows(b.read()) { assert r.check is .Some(c) && c.state is .Ready }
+        assert sound(w)
+    }
+}
+
+test "merges at most four at once, parents included while pointers are off" {
+    let w = world([alone(1, "."), pr_in(2, "child-2", ".", "child-2"), pr_in(3, "child-3", ".", "child-3"), pr_in(4, "child-4", ".", "child-4"), pr_in(5, "child-5", ".", "child-5"), pr_in(6, "child-6", ".", "child-6"), pr_in(7, "child-7", ".", "child-7")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        hold(w, ["merge:1", "merge:2", "merge:3", "merge:4", "merge:5", "merge:6", "merge:7"])
+        scope {
+            let job = fork { go(w, b, .Merge)? }
+            assert until(w, { x => x.waiting.len() == 4 })
+            assert [i.pr_key.clone() for i in op(b.read()).items if i.phase == .Some(.Merging)].len() == 4 && count(w, "merge:") == 4
+            release(w, "merge:2")
+            assert until(w, { x => [c.clone() for c in x.calls if c.starts_with("merge:")].len() == 5 })
+            hold(w, [])
+            assert op(std.tasks.Task.join(move job)?).state == .Complete
+        }
+        assert with(w, { x => x.peak }) == 4 && count(w, "merge:") == 7
+        assert sound(w)
+    }
+}
+
+test "a failed merge starts nothing new but lets the others finish" {
+    let w = world([alone(1, "repo-1"), alone(2, "repo-2"), alone(3, "repo-3"), alone(4, "repo-4"), alone(5, "repo-5"), alone(6, "repo-6")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        hold(w, ["merge:1", "merge:2", "merge:3", "merge:4"])
+        break_at(w, "merge:1", refuse(409, "Merge checks failed"))
+        scope {
+            let job = fork { go(w, b, .Merge)? }
+            assert until(w, { x => x.waiting.len() == 4 })
+            release(w, "merge:1")
+            assert until(w, { x => it(x.saved, 1).merge is .Failed })
+            assert op(b.read()).state == .Running
+            for id in [2u64, 3, 4] { assert it(b.read(), id).phase == .Some(.Merging) }
+            hold(w, [])
+            let s = std.tasks.Task.join(move job)?
+            assert op(s).state == .Paused && why(s).contains("Merge checks failed")
+            for id in [2u64, 3, 4] { assert it(s, id).merge is .Merged }
+            for id in [5u64, 6] { assert it(s, id).merge is .Pending }
+        }
+        assert count(w, "merge:") == 4 && count(w, "approve:") == 4
+        assert sound(w)
+    }
+}
+
+test "siblings merge together, and the parent's pointers wait for all of them" {
+    let w = world([alone(1, "."), pr_in(2, "a", ".", "a"), pr_in(3, "b", ".", "b")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true })
+        hold(w, ["merge:2", "merge:3"])
+        scope {
+            let job = fork { go(w, b, .Merge)? }
+            assert until(w, { x => x.waiting.len() == 2 })
+            release(w, "merge:2")
+            assert until(w, { x => it(x.saved, 2).merge is .Merged })
+            assert with(w, { x => x.prepared.is_empty() }) && count(w, "approve:1") == 0
+            hold(w, [])
+            assert op(std.tasks.Task.join(move job)?).state == .Paused
+        }
+        let plans = with(w, { x => x.prepared.clone() })
+        assert plans.len() == 1 && plans[0].updates.len() == 2 && plans[0].updates.get_cloned_str("b") == .Some(hash(1003))
+        assert it(b.read(), 1).pointer_state == .Some(.Review) && count(w, "approve:1") == 0
+        assert sound(w)
+    }
+}
+
+test "a failed deletion starts nothing new but lets the others finish" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "z-2"), .NoChanges), row_of(alone(3, "z-3"), .NoChanges), row_of(alone(4, "z-4"), .NoChanges), row_of(alone(5, "z-5"), .NoChanges), row_of(alone(6, "z-6"), .NoChanges), row_of(alone(7, "z-7"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        hold(w, ["delete:z-2", "delete:z-3", "delete:z-4", "delete:z-5"])
+        break_at(w, "delete:z-2", refuse(403, "remote rejected: branch deletion not permitted"))
+        scope {
+            let job = fork { go(w, b, .Merge)? }
+            assert until(w, { x => x.waiting.len() == 4 }) && count(w, "merge:") == 1
+            release(w, "delete:z-2")
+            assert until(w, { x => sweep_of(x.saved, "z-2") == .Some(.Retained) })
+            for n in [3u64, 4, 5] { assert sweep_of(b.read(), "z-$n") == .Some(.Sending) }
+            hold(w, [])
+            let s = std.tasks.Task.join(move job)?
+            assert op(s).state == .Paused
+            for n in [3u64, 4, 5] { assert sweep_of(s, "z-$n") == .Some(.Deleted) }
+            for n in [6u64, 7] { assert sweep_of(s, "z-$n").is_none() }
+        }
+        // `z-…` sorts after nothing deeper, and `.` comes last.
+        assert count(w, "delete:") == 4 && with(w, { x => x.peak }) == 4
+        assert sound(w)
+    }
+}
+
+test "the group is checked once, and each repository around its own steps" {
+    let w = world([alone(1, "repo-1"), alone(2, "repo-2"), alone(3, "repo-3"), alone(4, "repo-4"), alone(5, "repo-5"), alone(6, "repo-6")], linked([alone(1, "repo-1"), alone(2, "repo-2"), alone(3, "repo-3"), alone(4, "repo-4"), alone(5, "repo-5"), alone(6, "repo-6")]))
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        assert op(go(w, b, .Merge)?).state == .Complete
+        let checked = with(w, { x => x.checked.clone() })
+        assert [c.clone() for c in checked if c == "*"].len() == 1 && checked.len() == 13
+        for p in b.read().pull_requests { assert [c.clone() for c in checked if c == p.repository.relative_path].len() == 2 }
+        assert sound(w)
+    }
+}
+
+test "a check that fails after approving pauses, and resuming starts with a fresh check" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.blockers.insert(".:2", "The source branch could not be verified.") })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && it(s, 1).approval is .Approved && it(s, 1).merge is .Pending && it(s, 1).phase.is_none()
+        assert it(s, 1).error is .Some(e) && e.contains("could not be verified") && calls(w) == ["approve:1"]
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && it(s, 1).error.is_none() && calls(w) == ["approve:1", "merge:1", "delete:."]
+        assert with(w, { x => x.phases.clone() }) == [.Some(.Checking), .Some(.Merging), .Some(.Checking), .Some(.Merging)]
+        assert sound(w)
+    }
+}
+
+test "a parent doesn't wait for its child while pointers are off" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        hold(w, ["merge:2"])
+        scope {
+            let job = fork { go(w, b, .Merge)? }
+            assert until(w, { x => it(x.saved, 1).merge is .Merged && x.waiting.contains("merge:2") })
+            assert it(b.read(), 2).merge is .Sending && it(b.read(), 2).phase == .Some(.Merging) && op(b.read()).state == .Running
+            hold(w, [])
+            assert op(std.tasks.Task.join(move job)?).state == .Complete
+        }
+        assert sound(w)
+    }
+}
+
+test "no branch is deleted until every pull request has merged" {
+    let w = world([alone(1, "a-fast"), alone(2, "b-slow")], [row_of(alone(1, "a-fast"), .PullRequest), row_of(alone(2, "b-slow"), .PullRequest), row_of(alone(3, "c-empty"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        hold(w, ["merge:2"])
+        scope {
+            let job = fork { go(w, b, .Merge)? }
+            assert until(w, { x => it(x.saved, 1).merge is .Merged && x.waiting.contains("merge:2") })
+            assert it(b.read(), 1).phase.is_none() && count(w, "delete:") == 0 && with(w, { x => x.branches.len() }) == 6
+            hold(w, [])
+            let s = std.tasks.Task.join(move job)?
+            assert op(s).state == .Complete && finished(s)
+        }
+        assert count(w, "delete:") == 3
+        for d in with(w, { x => x.deleted.clone() }) { if d.repository.relative_path == "c-empty" { assert d.head == hash(3) } }
+        assert sound(w)
+    }
+}
+
+test "branches are deleted four at a time once merging is over" {
+    let w = world([alone(1, "a-pr"), alone(5, "e-pr")], [row_of(alone(1, "a-pr"), .PullRequest), row_of(alone(20, "b"), .NoChanges), row_of(alone(21, "c"), .NoChanges), row_of(alone(22, "d"), .NoChanges), row_of(alone(23, "f"), .NoChanges), row_of(alone(5, "e-pr"), .PullRequest)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        hold(w, ["delete:a-pr", "delete:b", "delete:c", "delete:d", "delete:e-pr", "delete:f"])
+        scope {
+            let job = fork { go(w, b, .Merge)? }
+            assert until(w, { x => x.waiting.len() == 4 }) && count(w, "merge:") == 2 && count(w, "delete:") == 4
+            release(w, "delete:b")
+            assert until(w, { x => [c.clone() for c in x.calls if c.starts_with("delete:")].len() == 5 && x.waiting.len() == 4 })
+            hold(w, [])
+            assert op(std.tasks.Task.join(move job)?).state == .Complete
+        }
+        assert with(w, { x => x.peak }) == 4
+        assert sound(w)
+    }
+}
+
+test "a partial failure keeps every branch, and resuming repeats no merge" {
+    let w = world([alone(1, "a-failing"), alone(2, "b-merging")], [row_of(alone(1, "a-failing"), .PullRequest), row_of(alone(2, "b-merging"), .PullRequest), row_of(alone(3, "c"), .NoChanges), row_of(alone(4, "d"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        hold(w, ["merge:1", "merge:2"])
+        break_at(w, "merge:1", refuse(409, "Required merge check failed"))
+        scope {
+            let job = fork { go(w, b, .Merge)? }
+            assert until(w, { x => x.waiting.len() == 2 })
+            release(w, "merge:1")
+            assert until(w, { x => it(x.saved, 1).merge is .Failed })
+            hold(w, [])
+            let s = std.tasks.Task.join(move job)?
+            assert op(s).state == .Paused && it(s, 2).merge is .Merged && it(s, 2).cleanup.is_none()
+        }
+        assert count(w, "delete:") == 0 && with(w, { x => x.branches.len() }) == 8
+        mend(w)
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        assert op(go(w, again, .Merge)?).state == .Complete && count(w, "merge:2") == 1 && count(w, "delete:") == 4
+        assert sound(w)
+    }
+}
+
+test "an unconfirmed task keeps every branch" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest), row_of(alone(2, "empty"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.tasks.insert("1", "pending-task") })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && it(s, 1).merge is .Merging && count(w, "delete:") == 0
+        mark(w, 1)
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        assert op(go(w, again, .Merge)?).state == .Complete && count(w, "merge:") == 1 && count(w, "delete:") == 2
+        assert sound(w)
+    }
+}
+
+test "resuming keeps old deletions and accepts branches that are already gone" {
+    let w = world([alone(1, "a-merged"), alone(2, "b-failed")], [row_of(alone(1, "a-merged"), .PullRequest), row_of(alone(2, "b-failed"), .PullRequest), row_of(alone(3, "c-deleted"), .NoChanges)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        break_at(w, "merge:2", refuse(409, "Merge conflict"))
+        assert op(go(w, b, .Merge)?).state == .Paused
+        mark(w, 1)
+        with(w, { x => let _ = x.branches.remove("a-merged:$SOURCE"); let _ = x.branches.remove("c-deleted:$SOURCE") })
+        b.change({ mut s => edit_rows(mut s, { mut r => if r.repository.relative_path == "c-deleted" { r.cleanup = .Some(branchline.remote.Cleanup { state: .Deleted }) } }) })?
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        mend(w)
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && count(w, "delete:") == 1 && calls(w).contains("delete:b-failed") && count(w, "merge:1") <= 1
+        for f in ["a-merged", "b-failed", "c-deleted"] { assert sweep_of(s, f) == .Some(.Deleted) }
+        assert sound(w)
+    }
+}
+
+test "a pointer review keeps both branches until the parent has merged" {
+    let w = world([alone(1, "."), pr_in(2, "child", ".", "child")], linked([alone(1, "."), pr_in(2, "child", ".", "child")]))
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && it(s, 2).merge is .Merged && it(s, 2).cleanup.is_none() && count(w, "delete:") == 0 && !finished(s)
+        assert it(s, 1).pointer_state == .Some(.Review) && count(w, "merge:1") == 0
+        refresh(w, b)?
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && finished(s) && count(w, "merge:2") == 1 && count(w, "delete:") == 2
+        assert it(s, 1).source_hash == hash(2001) && it(s, 1).pointer_state == .Some(.Ready)
+        // The parent's branch is deleted at the pointer commit it ended on.
+        for d in with(w, { x => x.deleted.clone() }) { if d.repository.relative_path == "." { assert d.head == hash(2001) } }
+        assert sound(w)
+    }
+}
+
+test "a confirmed merge can't turn lost access into a finished clean-up" {
+    let w = world([alone(1, ".")], [row_of(alone(1, "."), .PullRequest)])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        break_at(w, "main:.", refuse(404, "Repository access was revoked"))
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && it(s, 1).merge is .Merged && it(s, 1).cleanup != .Some(.Deleted)
+        assert sweep_of(s, ".") == .Some(.Pending) && why(s).contains("access was revoked") && count(w, "delete:") == 0
+        assert sound(w)
+    }
+}
+
+test "a pointer commit merged elsewhere while in review finishes after a refresh" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true })
+        assert op(go(w, b, .Merge)?).state == .Paused
+        b.change({ mut s => edit_operation(mut s, { mut o => for i in mut o.items { if i.pr_key == ".#1" { i.pointer_state = .Some(.Review) } } }) })?
+        mark(w, 1)
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && !finished(s)
+        refresh(w, b)?
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && finished(s) && it(s, 1).pointer_state == .Some(.Ready) && it(s, 1).source_hash == hash(2001)
+        assert calls(w) == ["approve:2", "merge:2", "push:."]
+        assert sound(w)
+    }
+}
+
+test "a pointer commit merged elsewhere while being pushed finishes after a refresh" {
+    let w = world(pair(), [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true })
+        assert op(go(w, b, .Merge)?).state == .Paused
+        b.change({ mut s => edit_operation(mut s, { mut o => for i in mut o.items { if i.pr_key == ".#1" { i.pointer_state = .Some(.Pushing) } } }) })?
+        mark(w, 1)
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Paused && !finished(s)
+        refresh(w, b)?
+        let again = restart(w)
+        defer branchline.remote.Book.drop(move again)
+        let s = go(w, again, .Merge)?
+        assert op(s).state == .Complete && finished(s) && it(s, 1).pointer_state == .Some(.Ready) && it(s, 1).source_hash == hash(2001)
+        assert calls(w) == ["approve:2", "merge:2", "push:."]
+        assert sound(w)
+    }
+}
+
+test "stopping finishes the merges on their way, starts nothing else and can be resumed" {
+    let w = world([alone(1, "repo-1"), alone(2, "repo-2"), alone(3, "repo-3"), alone(4, "repo-4"), alone(5, "repo-5"), alone(6, "repo-6")], linked([alone(1, "repo-1"), alone(2, "repo-2"), alone(3, "repo-3"), alone(4, "repo-4"), alone(5, "repo-5"), alone(6, "repo-6")]))
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        hold(w, ["merge:1", "merge:2", "merge:3", "merge:4"])
+        scope {
+            let job = fork { go(w, b, .Merge)? }
+            assert until(w, { x => x.waiting.len() == 4 })
+            with(w, { x => x.halt = true })
+            let _ = try std.tasks.sleep(std.time.millis(60))
+            hold(w, [])
+            let s = std.tasks.Task.join(move job)?
+            assert op(s).state == .Paused && why(s) == STOPPED
+            for id in [1u64, 2, 3, 4] { assert it(s, id).merge is .Merged && it(s, id).error.is_none() }
+            for id in [5u64, 6] { assert it(s, id).merge is .Pending }
+        }
+        assert count(w, "approve:") == 4 && count(w, "merge:") == 4 && count(w, "delete:") == 0
+        with(w, { x => x.halt = false })
+        assert op(go(w, b, .Merge)?).state == .Complete && count(w, "merge:") == 6
+        assert sound(w)
+    }
+}
+
+test "stopping while Bitbucket works on a merge keeps its task to resume" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.tasks.insert("1", "slow-task"); x.polling = Polling {} })
+        hold(w, ["status:1"])
+        scope {
+            let job = fork { go(w, b, .Merge)? }
+            assert until(w, { x => x.waiting.contains("status:1") })
+            with(w, { x => x.halt = true })
+            let _ = try std.tasks.sleep(std.time.millis(60))
+            hold(w, [])
+            let s = std.tasks.Task.join(move job)?
+            assert op(s).state == .Paused && it(s, 1).merge is .Merging && it(s, 1).task_id == .Some("slow-task") && count(w, "status:") == 1
+        }
+        with(w, { x => x.halt = false; x.lands_at.insert("1", 1) })
+        assert op(go(w, b, .Merge)?).state == .Complete && count(w, "merge:") == 1
+        assert sound(w)
+    }
+}
+
+test "stopping before anything started leaves no operation behind" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        hold(w, ["read:1"])
+        with(w, { x => x.halt = true })
+        scope {
+            let job = fork { go(w, b, .Merge)? }
+            let _ = try std.tasks.sleep(std.time.millis(60))
+            hold(w, [])
+            assert said(std.tasks.Task.join(move job)) == STOPPED
+        }
+        assert b.read().operation.is_none() && calls(w).is_empty()
+        assert sound(w)
+    }
+}
+
+test "approving ignores merge rules but not new commits" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.pointers_on = true; x.live[0].merge_strategies = ["squash"] })
+        assert ask(w, b, .Approve)?.blockers.is_empty()
+        with(w, { x => x.live[0].source_hash = hash(77) })
+        assert ask(w, b, .Approve)?.blockers[0].contains("changed")
+        assert sound(w)
+    }
+}
+
+test "warns about the user's own approval, builds, tasks and unpublished notes" {
+    let w = world([alone(1, ".")], [])
+    defer std.sync.Shared.release_mutex(move w)
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), Checks(w) } {
+        with(w, { x => x.live[0].author.id = "me"; x.live[0].task_count = .Some(2); x.live[0].checks = .Some([branchline.remote.Check { name: "build", state: "FAILED" }]) })
+        let text = std.text.join(ask(w, b, .Merge)?.warnings, "\n")
+        assert text.contains("your own approval does not count") && text.contains("has 2 PR task(s)") && text.contains("unsuccessful build checks") && calls(w).is_empty()
+        assert sound(w)
+    }
+}
+
+test "a review is finished only when everything was confirmed" {
+    let pr = alone(7, ".")
+    let done = branchline.remote.ReviewState { connection_id: "bb", pull_requests: [pr.clone()], operation: .Some(branchline.remote.Operation { state: .Complete, ..started([branchline.remote.MergeItem { merge: .Merged, cleanup: .Some(.Deleted), ..saved_item(pr) }]) }) }
+    assert finished(done)
+    for n in 0..9 {
+        let s = done.clone()
+        edit_operation(mut s, { mut o =>
+            if n == 0 { o.action = .Approve }
+            if n == 1 { o.state = .Paused }
+            if n == 2 { o.items[0].merge = .Unknown }
+            if n == 3 { o.items[0].cleanup = .Some(.Retained) }
+            if n == 4 { o.items[0].cleanup = .Some(.Unknown) }
+            if n == 5 { o.items[0].error = .Some("Recheck the source revision") }
+            if n == 6 { o.items[0].pointer_state = .Some(.Review) }
+        })
+        if n == 7 { s.pull_requests[0].source_hash = hash(5) }
+        if n == 8 { s.repositories = .Some([branchline.remote.BranchRow { cleanup: .Some(branchline.remote.Cleanup { state: .Pending }), ..row_of(alone(8, "child"), .NoChanges) }]) }
+        assert !finished(s)
+    }
+    assert !finished(branchline.remote.ReviewState { connection_id: "bb" })
+}
+
+/// One linked pull request, three branches that need one and a branch that doesn't exist, with the
+/// real branch checks. Every write must follow fresh reads of its own repository.
+test "merging five repositories reads each one again before every write, and not much more" {
+    let folders: Vec<str> = ["a", "b", "c"]
+    let rows: Vec<branchline.remote.BranchRow> = [row_of(branchline.remote.PullRequest { id: 370, ..alone(1, ".") }, .PullRequest)]
+    for i in 0..3 { rows.push(row_of(alone(i + 2, folders[i]), .Changes)) }
+    rows.push(branchline.remote.BranchRow { source_hash: .None, merge_base_hash: .None, ..row_of(alone(5, "d"), .MissingBranch) })
+    let w = world([branchline.remote.PullRequest { id: 370, url: "https://bitbucket.org/example/repo-1/pull-requests/370", ..alone(1, ".") }], rows)
+    defer std.sync.Shared.release_mutex(move w)
+    for r in rows { if r.source_hash is .Some(_) { let at = r.target_hash.clone() ?? ""; let folder = r.repository.relative_path.clone(); with(w, { x => x.bases.insert(folder.clone(), at.clone()) }) } }
+    let b = book(w)
+    defer branchline.remote.Book.drop(move b)
+    provide { std.sys.Random.Live, std.tasks.PoolTasks, Ticks(w), Fake(w), Git(w), Disk(w), branchline.publish.Branches.Live } {
+        assert ask(w, b, .Merge)?.blockers.is_empty() && calls(w).is_empty()
+        let looked = with(w, { x => x.log.len() })
+        let s = go(w, b, .Merge)?
+        assert op(s).state == .Complete && finished(s)
+        for f in [".", "a", "b", "c"] { assert sweep_of(s, f) == .Some(.Deleted) }
+        assert sweep_of(s, "d") == .Some(.Skipped) && count(w, "create:") == 3 && count(w, "merge:") == 4 && count(w, "delete:") == 4
+        let log = with(w, { x => x.log.clone() })
+        for f in [".", "a", "b", "c", "d"] {
+            let since: Vec<str> = []
+            for i in looked..log.len() {
+                if log[i].1 != f { continue }
+                let first: Vec<str> = match log[i].0 {
+                    "create_pull_request" => ["find_pull_requests", "default_branch", "branch", "merge_base"]
+                    "approve" => ["pull_request", "branch"]
+                    "merge" => ["pull_request", "conflicts", "branch"]
+                    "delete_branch" => ["default_branch", "branch", "find_pull_requests", "merge_base"]
+                    _ => { since.push(log[i].0.clone()); continue }
+                }
+                for need in first { assert since.contains(need) }
+                since = []
+            }
+        }
+        // The Electron app's numbers, which it also holds itself to.
+        let most: Vec<(str, u64)> = [("default_branch", 27), ("pull_request", 24), ("find_pull_requests", 39), ("branch", 54), ("merge_base", 23), ("conflicts", 16)]
+        for m in most {
+            let n: u64 = 0
+            for l in log { if l.0 == m.0 { n += 1 } }
+            if n > m.1 { dbg("${m.0}: $n reads, at most ${m.1} expected") }
+            assert n <= m.1
+        }
+        assert sound(w)
+    }
+}
+
+// ---- Wording ----
+
+priv struct Shown { row: branchline.remote.BranchRow, pr: Option<branchline.remote.PullRequest>, item: Option<branchline.remote.MergeItem>, state: Option<branchline.remote.OperationState>, action: branchline.remote.Act = .Merge, checking: bool = false, running: bool = false }
+
+priv fn child_row() -> branchline.remote.BranchRow { branchline.remote.BranchRow { check: .Some(branchline.remote.RowCheck { state: .Ready }), ..row_of(alone(1, "child"), .PullRequest) } }
+priv fn base_item() -> branchline.remote.MergeItem { saved_item(alone(1, "child")) }
+priv fn shown() -> Shown { Shown { row: child_row(), pr: .Some(alone(1, "child")), item: .Some(base_item()), state: .Some(.Running) } }
+priv fn before(running: bool, checking: bool) -> Shown { Shown { item: .None, state: .None, running, checking, ..shown() } }
+priv fn words_for(s: Shown) -> Stage {
+    let o: Option<branchline.remote.Operation> = if s.state is .Some(state) { .Some(branchline.remote.Operation { action: s.action, state, ..started(if s.item is .Some(i) { [i.clone()] } else { [] }) }) } else { .None }
+    describe(s.row, s.pr, s.item, o, s.action, s.checking, s.running)
+}
+priv fn with_item(i: branchline.remote.MergeItem) -> Shown { Shown { item: .Some(i.clone()), ..shown() } }
+priv fn checked(r: branchline.remote.BranchRow, state: branchline.remote.CheckState) -> branchline.remote.BranchRow { branchline.remote.BranchRow { check: .Some(branchline.remote.RowCheck { state }), ..r.clone() } }
+priv fn swept(r: branchline.remote.BranchRow, state: branchline.remote.CleanupState) -> branchline.remote.BranchRow { branchline.remote.BranchRow { cleanup: .Some(branchline.remote.Cleanup { state }), ..r.clone() } }
+priv fn no_pr(status: branchline.remote.RowStatus) -> Shown { Shown { row: branchline.remote.BranchRow { status, pr_id: .None, ..child_row() }, pr: .None, item: .None, ..shown() } }
+
+test "steps keep their label while checks come and go inside them" {
+    let steps: Vec<(branchline.remote.Phase, str)> = [(.Checking, "Checking…"), (.Approving, "Approving…"), (.Merging, "Merging…"), (.Cleanup, "Deleting branch…"), (.UpdatingPointers, "Updating pointers…")]
+    for s in steps {
+        let i = branchline.remote.MergeItem { phase: .Some(s.0), ..base_item() }
+        if s.0 is .Merging { i.approval = .Approved }
+        if s.0 is .Cleanup { i.merge = .Merged }
+        for state in [branchline.remote.CheckState.Queued, .Checking, .Ready] {
+            let d = words_for(Shown { row: checked(child_row(), state), checking: true, ..with_item(i) })
+            assert d.label == s.1 && d.tone == .Active && !d.finished
+        }
+    }
+    for state in [branchline.remote.CheckState.Queued, .Checking, .Ready] {
+        let d = words_for(Shown { row: checked(child_row(), state), ..before(false, true) })
+        assert d.label == "Checking…" && !d.finished
+    }
+    assert words_for(before(false, false)).label == "Ready" && words_for(before(true, false)).label == "Checking…"
+}
+
+test "a finished clean-up stays done whatever the others do" {
+    let i = branchline.remote.MergeItem { merge: .Merged, phase: .Some(.Cleanup), ..base_item() }
+    for state in [branchline.remote.OperationState.Running, .Paused, .Complete] {
+        let d = words_for(Shown { row: swept(checked(child_row(), .Checking), .Deleted), state: .Some(state), checking: true, ..with_item(i) })
+        assert d.label == "Done" && d.tone == .Complete && d.finished && d.cleanup == .Some(.Deleted)
+    }
+    for status in [branchline.remote.RowStatus.NoChanges, .MissingBranch] {
+        assert !words_for(no_pr(status)).finished
+        let gone = no_pr(status)
+        gone.row = swept(gone.row, if status is .NoChanges { .Deleted } else { .Skipped })
+        let d = words_for(gone)
+        assert d.label == "Done" && d.finished && d.detail == (if status is .NoChanges { "Skipped · no changes" } else { "Skipped · branch missing" })
+    }
+    let old = words_for(Shown { row: branchline.remote.BranchRow { check: .None, ..child_row() }, pr: .Some(branchline.remote.PullRequest { state: "MERGED", ..alone(1, "child") }), ..with_item(branchline.remote.MergeItem { merge: .Merged, cleanup: .Some(.Deleted), skipped: .Some(true), ..base_item() }) })
+    assert old.label == "Done" && old.detail == "Skipped · already merged" && old.finished && old.cleanup == .Some(.Deleted)
+}
+
+test "a merge alone, or a kept branch, is not done" {
+    let i = branchline.remote.MergeItem { merge: .Merged, phase: .Some(.Cleanup), ..base_item() }
+    assert words_for(with_item(i)).label == "Deleting branch…" && !words_for(with_item(i)).finished
+    for state in [branchline.remote.CleanupState.Retained, .Unknown] {
+        let d = words_for(Shown { row: swept(child_row(), state), ..with_item(i) })
+        assert d.label == "Merged · cleanup paused" && d.tone == .Warning && !d.finished
+    }
+    let merged = branchline.remote.MergeItem { merge: .Merged, ..base_item() }
+    let d = words_for(with_item(merged))
+    assert d.label == "Merged · waiting for other merges" && d.tone == .Waiting && !d.finished
+    assert words_for(no_pr(.NoChanges)).label == "Waiting for merges"
+    for state in [branchline.remote.CleanupState.Checking, .Sending] { assert words_for(Shown { row: swept(child_row(), state), ..with_item(merged) }).label == "Deleting branch…" }
+}
+
+test "a merge confirmed later replaces an earlier refused approval" {
+    let i = branchline.remote.MergeItem { approval: .Failed, merge: .Merged, cleanup: .Some(.Deleted), ..base_item() }
+    let d = words_for(Shown { row: swept(child_row(), .Deleted), state: .Some(.Complete), ..with_item(i) })
+    assert d.label == "Done" && d.finished
+    assert !words_for(with_item(branchline.remote.MergeItem { error: .Some("The merged source was not reviewed"), ..i.clone() })).finished
+}
+
+test "problems stay visible while others are still working" {
+    let i = base_item()
+    let cases: Vec<(Shown, str, Option<str>)> = [
+        (with_item(branchline.remote.MergeItem { approval: .Failed, phase: .Some(.Approving), error: .Some("Approval refused"), ..i.clone() }), "Failed", .Some("Approval refused"))
+        (with_item(branchline.remote.MergeItem { merge: .Failed, phase: .Some(.Merging), error: .Some("Merge refused"), ..i.clone() }), "Failed", .Some("Merge refused"))
+        (with_item(branchline.remote.MergeItem { merge: .Unknown, phase: .Some(.Merging), ..i.clone() }), "Awaiting confirmation", .None)
+        (Shown { row: branchline.remote.BranchRow { check: .Some(branchline.remote.RowCheck { state: .Failed, error: .Some("Branch changed") }), ..child_row() }, ..shown() }, "Check failed", .Some("Branch changed"))
+        (Shown { row: branchline.remote.BranchRow { status: .Unavailable, ..child_row() }, ..shown() }, "Unavailable", .None)
+        (with_item(branchline.remote.MergeItem { phase: .Some(.Merging), error: .Some("Permission denied"), ..i.clone() }), "Paused", .Some("Permission denied"))
+        (Shown { state: .Some(.Paused), ..with_item(branchline.remote.MergeItem { merge: .Sending, ..i.clone() }) }, "Awaiting confirmation", .None)
+    ]
+    for c in cases {
+        let d = words_for(c.0)
+        assert d.label == c.1 && d.tone == .Warning && !d.finished && d.error == c.2
+    }
+    for state in [branchline.remote.OperationState.Running, .Paused] {
+        let d = words_for(Shown { state: .Some(state), checking: true, ..with_item(branchline.remote.MergeItem { phase: .Some(.UpdatingPointers), pointer_state: .Some(.Review), ..i.clone() }) })
+        assert d.label == "Needs review" && d.tone == .Warning && !d.finished
+    }
+}
+
+test "approving finishes without a clean-up, and retries show their new step" {
+    let i = branchline.remote.MergeItem { approval: .Approved, ..base_item() }
+    let d = words_for(Shown { action: .Approve, state: .Some(.Complete), ..with_item(i) })
+    assert d.label == "Approved" && d.finished && d.cleanup.is_none()
+    for action in [branchline.remote.Act.Merge, .Approve] { assert words_for(Shown { action, ..with_item(branchline.remote.MergeItem { phase: .Some(.Checking), ..i.clone() }) }).label == "Checking…" }
+    let empty = words_for(Shown { action: .Approve, state: .Some(.Complete), ..no_pr(.NoChanges) })
+    assert empty.label == "Skipped · no changes" && empty.finished
+    for old in [branchline.remote.MergeItem { approval: .Failed, ..base_item() }, branchline.remote.MergeItem { merge: .Failed, ..base_item() }] {
+        assert words_for(with_item(old)).label == "Failed"
+        assert words_for(with_item(branchline.remote.MergeItem { phase: .Some(.Checking), ..old.clone() })).label == "Checking…"
+        let d = words_for(with_item(branchline.remote.MergeItem { phase: .Some(.Approving), ..old.clone() }))
+        assert d.label == "Approving…" && !d.finished
+    }
+}
+
+test "opening a pull request shows before the operation exists" {
+    let steps: Vec<(branchline.remote.CreationState, str)> = [(.Sending, "Creating PR…"), (.Unknown, "PR creation unconfirmed"), (.Failed, "PR creation failed")]
+    for s in steps {
+        let c = no_pr(.Changes)
+        c.row.creation = .Some(branchline.remote.Creation { state: s.0, source_hash: hash(1), target_hash: hash(2), started_at: "", marker: "" })
+        c.state = .None
+        c.running = true
+        let d = words_for(c)
+        assert d.label == s.1 && d.tone == (if s.0 is .Sending { Tone.Active } else { Tone.Warning }) && !d.finished
+    }
+    assert words_for(Shown { state: .None, ..no_pr(.Changes) }).label == "Create PR, then merge"
+}
