@@ -394,13 +394,20 @@ priv fn frames(move state: desk.State, count: u64, script: str) -> str needs { u
         let _ = r.send(mut s, ui.app.MAIN, .View(.Scroll { dx: 0.0, dy: 97.0 }), desk.on)
         r.wake_now()
     }
+    // Where the slowest turns were, to tell a slow spot from a slow moment.
+    let worst = ""
+    for _k in 0..5 {
+        let at: u64 = 0
+        for i in 0..times.len() { if times[i] > times[at] && !worst.contains(" $i:") { at = i } }
+        if !worst.contains(" $at:") { worst = "$worst $at:${times[at] / 1000}" }
+    }
     times.sort()
     let n = times.len()
     if n == 0 { return "no frames\n" }
-    "frames $n p50_us ${times[n / 2] / 1000} p95_us ${times[n * 95 / 100] / 1000} max_us ${times[n - 1] / 1000}\n"
+    "frames $n p50_us ${times[n / 2] / 1000} p95_us ${times[n * 95 / 100] / 1000} max_us ${times[n - 1] / 1000} worst$worst\n"
 }
 
-const PREFS: str = "window.json"
+const PREFS: str = "workspace.json"
 
 priv fn read_prefs(dir: str) -> desk.Prefs needs { std.sys.Fs } {
     try { std.json.decode<desk.Prefs>(std.text.from_utf8(std.sys.Fs.read(std.path.join(dir, PREFS))?)?)? } catch { _ => desk.Prefs {} }
@@ -416,6 +423,19 @@ priv fn choose_folder(mut s: desk.State) -> str needs { std.sys.Fs, ui.desktop.H
     let root = root_of(paths[0])
     if root.len() == 0 { s.problem = "That folder isn't a Git repository" }
     root
+}
+
+/// Adds the Electron app's projects, reviews and comments, only reading its file. Bitbucket reviews
+/// need details and an account this app doesn't have, so they stay behind; answers how many.
+priv fn bring_over(mut data: store.State, home: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, store.Unreadable } {
+    let found = store.read_electron(store.electron_file(home))?
+    let .Some(old) = move found else { return 0 }
+    let other = move old
+    let before = other.reviews.len()
+    other.reviews.retain({ r => r.remote != .Some(true) })
+    let left = before - other.reviews.len()
+    let _ = store.merge(mut data, move other)
+    left
 }
 
 /// Keeps Jira's own page in step with its frame, and does what it asks of the app.
@@ -597,12 +617,11 @@ priv fn window(dir: str, extra: str, log: str, reel: Option<Reel>) needs { ui.Wi
             }
             if std.mem.replace(mut s.import, false) {
                 try {
-                    if store.read_electron(store.electron_file(home))? is .Some(other) {
-                        let _ = store.merge(mut s.view.data, other.clone())
-                        s.view.dirty = true
-                        s.dress()
-                        if s.view.data.projects.len() > 0 { let id = s.view.data.projects[0].id.clone(); s.open_project(id, "") }
-                    }
+                    let left = bring_over(mut s.view.data, home)?
+                    s.view.dirty = true
+                    s.dress()
+                    if s.view.data.projects.len() > 0 { let id = s.view.data.projects[0].id.clone(); s.open_project(id, "") }
+                    if left > 0 { s.problem = "${if left == 1 { "1 Bitbucket review stays" } else { "$left Bitbucket reviews stay" }} in the old app. Connect your account here, then open them again from Pull requests." }
                 } catch { _ => s.problem = "Your Branchline reviews couldn't be read. They haven't been changed." }
                 r.invalidate(ui.app.MAIN)
             }
@@ -759,6 +778,15 @@ pub fn main() -> u8 {
             if args.len() == 6 && args[0] == "--film" { std.sys.Stdio.write_out("frames ${play(open(args[1], args[2], args[3])?, args[4], args[5], true)?}\n")?; return 0 }
             if args.len() == 6 && args[0] == "--frames" {
                 std.sys.Stdio.write_out(frames(open(args[1], args[2], args[3])?, std.num.parse_u64(args[4]) ?? 300, args[5]))?
+                return 0
+            }
+            if args.len() == 1 && args[0] == "--import-check" {
+                // Counts only: what is in there is nobody else's business.
+                let data = store.State {}
+                let left = bring_over(mut data, std.sys.Env.var("HOME") ?? "/tmp")?
+                let comments: u64 = 0
+                for r in data.reviews { comments += r.comments.len(); for f in r.current_contexts.values_view() { comments += f.comments.len() } }
+                std.sys.Stdio.write_out("projects ${data.projects.len()} reviews ${data.reviews.len()} comments $comments left ${left}\n")?
                 return 0
             }
             if args.len() == 5 && args[0] == "--demo" { demonstrate(args[1], args[2], args[3], args[4])?; return 0 }

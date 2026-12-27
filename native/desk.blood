@@ -622,6 +622,7 @@ pub fn State.follow_cloud(mut s: State) {
     if s.view.remote { s.notices = s.cloud.notices() }
     if std.mem.replace(mut s.cloud.settings_wanted, false) { s.go(.Settings); let _ = branchline.settings.on(mut s.settings, .Go(.Bitbucket), mut s.view.data, s.ms) }
     if std.mem.replace(mut s.cloud.opened, .None) is .Some(o) { s.open_remote(o) }
+    if s.cloud.gone.len() > 0 { s.cloud.ticket = s.ticket.link.clone() }
     for id in std.mem.replace(mut s.cloud.gone, []) { s.drop_review(id) }
 }
 

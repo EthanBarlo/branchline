@@ -94,6 +94,8 @@ pub struct State {
     pub gone: Vec<str> = []
     /// A review to add or open, for the desk.
     pub opened: Option<branchline.inbox.Opened> = .None
+    /// The merged review's Jira ticket, kept for the last dialog.
+    pub ticket: Option<branchline.tickets.Link> = .None
     pub settings_wanted: bool = false
     pub stopping: bool = false
     /// The open review still has to load, once what is running ends.
@@ -771,6 +773,13 @@ priv fn verdict(mut v: ui.View<Msg>, s: State, c: branchline.closed.Check, i: u6
     }
 }
 
+priv fn done_foot(mut v: ui.View<Msg>, s: State) {
+    foot(mut v, s) { mut v =>
+        if s.ticket is .Some(t) { branchline.kit.button(mut v, s.look, "ticket", "Update ${t.key} in Jira", .Plain, true, .Url(t.url.clone())) }
+        branchline.kit.button(mut v, s.look, "close", "Done", .Primary, true, .Close)
+    }
+}
+
 /// Draws the open dialog.
 pub fn overlay(s: State, mut v: ui.View<Msg>) {
     let k = s.look
@@ -785,7 +794,7 @@ pub fn overlay(s: State, mut v: ui.View<Msg>) {
         .Cleanup => branchline.kit.dialog(mut v, k, "cleanup", "Clean up finished reviews", 600.0, .Close) { mut v => cleanup(mut v, s) }
         .Done => branchline.kit.dialog(mut v, k, "done", "Merged", 460.0, .Close) { mut v =>
             words(mut v, s, "words", "Every pull request is merged and its branches are deleted. The review has been put away.")
-            foot(mut v, s) { mut v => branchline.kit.button(mut v, k, "close", "Done", .Primary, true, .Close) }
+            done_foot(mut v, s)
         }
     }
 }
