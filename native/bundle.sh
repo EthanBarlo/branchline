@@ -29,6 +29,7 @@ else blood ${BRANCHLINE_DB:+--db "$BRANCHLINE_DB"} build branchline.main -o "$ap
 wait $drawing
 
 cp Info.plist "$app/Contents/Info.plist"
+cp -R licenses "$app/Contents/Resources/licenses"
 for key in CFBundleShortVersionString CFBundleVersion; do plutil -replace $key -string "$version" "$app/Contents/Info.plist"; done
 plutil -lint -s "$app/Contents/Info.plist"
 

@@ -10,7 +10,14 @@ blood test *.blood # every test
 mac/check.sh       # the Objective-C parts, in hidden windows
 ```
 
-`./bundle.sh --sign IDENTITY` makes a build that can be notarised and update itself.
+## Releasing a beta
+
+1. `./bundle.sh --sign IDENTITY` makes `release/Branchline-Native-VERSION-arm64.zip`, signed but not yet notarised.
+2. Create a draft prerelease named `native-vVERSION-beta.N` with that zip, then push the tag of the same name. Tags starting with `v` release the Electron app, so don't use those.
+3. The **Notarise native beta** workflow has Apple check the zip and puts the approved one back on the draft, with its checksum.
+4. Publish the draft, still as a prerelease. Neither app offers prereleases as updates.
+
+A later stable version must be higher than the beta's, since the version inside a beta is a plain number.
 
 ## Where things are
 
