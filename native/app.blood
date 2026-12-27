@@ -13,9 +13,6 @@ const DRAFT_H: f32 = 92.0
 const CODE_PT: f32 = 12.0
 const TAB: u64 = 4
 
-/// Branchline's dark palette, from `src/theme/appThemes.ts`.
-priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
-
 pub struct File {
     pub path: str
     /// The path inside its own repository, that repository's folder, and the exact version shown.
@@ -102,6 +99,7 @@ priv fn pair_up(rows: Vec<branchline.engine.Row>) -> Vec<Pair> {
 }
 
 pub struct State {
+    pub look: branchline.theme.Look = branchline.theme.Look.night()
     pub title: str
     pub files: Vec<File>
     /// The first list row of each file, with the row count last.
@@ -483,6 +481,12 @@ fn layout(mut s: State) {
 
 priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
+/// Switches between light and dark everywhere.
+pub fn State.set_look(mut s: State, dark: bool) {
+    s.look = branchline.theme.Look.of(dark)
+    s.git.look = s.look
+}
+
 pub fn matches(path: str, query: str) -> bool {
     let n = query.len()
     if n == 0 { return true }
@@ -720,17 +724,17 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
-priv fn tone_color(t: syntax.Tone) -> ui.Color {
+priv fn tone_color(k: branchline.theme.Look, t: syntax.Tone) -> ui.Color {
     match t {
-        .Keyword => rgb(0xc99bd6)
-        .StringLit => rgb(0xa7cd83)
-        .Comment => rgb(0x858585)
-        .Number | .Constant => rgb(0xd5b978)
-        .Type => rgb(0x86c1d4)
-        .Function => rgb(0x8fb4e8)
-        .Property | .Parameter => rgb(0xd3d3d3)
-        .Operator | .Punctuation => rgb(0xa3a3a3)
-        _ => rgb(0xe0e0e0)
+        .Keyword => k.code_keyword
+        .StringLit => k.code_string
+        .Comment => k.code_comment
+        .Number | .Constant => k.code_number
+        .Type => k.code_type
+        .Function => k.code_function
+        .Property | .Parameter => k.code_name
+        .Operator | .Punctuation => k.code_mark
+        _ => k.code_plain
     }
 }
 
@@ -749,15 +753,15 @@ priv fn columns(text: str, a: u64, b: u64) -> (u64, bool, bool) {
 
 /// Draws one line's highlighted spans, joining neighbours that share a colour. Code is monospaced,
 /// so plain runs get their width from their length instead of asking the system to measure them.
-priv fn code(mut v: ui.View<Msg>, text: str, from: u64, to: u64, spans: Vec<syntax.Span>, first: u64, last: u64, cell: f32, shift: u64) {
+priv fn code(mut v: ui.View<Msg>, k: branchline.theme.Look, text: str, from: u64, to: u64, spans: Vec<syntax.Span>, first: u64, last: u64, cell: f32, shift: u64) {
     let skip = shift
     let i = first
     while i < last {
-        let color = tone_color(spans[i].tone)
+        let color = tone_color(k, spans[i].tone)
         let a = from + spans[i].start
         let b = from + spans[i].end
         i += 1
-        while i < last && (tone_color(spans[i].tone) == color || spans[i].tone == .Space) {
+        while i < last && (tone_color(k, spans[i].tone) == color || spans[i].tone == .Space) {
             b = from + spans[i].end
             i += 1
         }
@@ -784,111 +788,102 @@ priv fn number(mut v: ui.View<Msg>, key: str, n: u32, st: ui.StyleId) {
     v.text_box(key, if n == 0 { "" } else { "$n" }, .Fixed(44.0), .Fixed(ROW_H), st)
 }
 
-/// A small pressable label.
-pub fn pill<M>(mut v: ui.View<M>, key: str, label: str, on: bool, move msg: M) {
-    let st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 4.0), radius: 5.0
-        bg: .Some(rgb(if on { 0x354638 } else { 0x2a2a2a })), hover_bg: .Some(rgb(if on { 0x3f5443 } else { 0x3d3d3d }))
-        color: .Some(rgb(if on { 0xb8d494 } else { 0xd3d3d3 }))
-    })
-    v.button_styled(key, label, st, move msg)
-}
-
 priv fn head(mut v: ui.View<Msg>, s: State, ix: u64, row: u64) {
+    let k = s.look
     let f = s.files[ix]
-    let st = v.style(ui.Style { bg: .Some(rgb(0x242424)), pad: ui.Insets.xy(14.0, 0.0), border_w: 1.0, border: .Some(rgb(0x333333)) })
-    let name = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(rgb(if f.reviewed { 0x959595 } else { 0xeeeeee })) })
-    let plus = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(rgb(0xa7cd83)) })
-    let minus = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(rgb(0xc78776)) })
+    let st = v.style(ui.Style { bg: .Some(k.surface), pad: ui.Insets.xy(14.0, 0.0), border_w: 1.0, border: .Some(k.interactive) })
+    let name = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(if f.reviewed { k.text_quiet } else { k.text_primary }) })
+    let plus = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(k.diff_added) })
+    let minus = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(k.diff_removed) })
     v.row_ix(row, ui.Box { h: .Fixed(HEAD_H), gap: 10.0, align: .Center, style: st }) { mut v =>
         v.text_box("path", if f.was.len() > 0 { "${f.was}  ->  ${f.path}" } else { f.path }, .Fill, .Fixed(18.0), name)
-        if f.working { v.text("working", "Uncommitted", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(rgb(0xd5b978)) })) }
+        if f.working { v.text("working", "Uncommitted", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(k.warning_strong) })) }
         v.text("add", "+${f.diff.added}", plus)
         v.text("del", "-${f.diff.removed}", minus)
-        pill(mut v, "done", if f.reviewed { "Reviewed" } else { "Mark reviewed" }, f.reviewed, .Review(ix))
+        branchline.kit.pill(mut v, k, "done", if f.reviewed { "Reviewed" } else { "Mark reviewed" }, f.reviewed, .Review(ix))
     }
 }
 
-priv fn tint(k: branchline.engine.RowKind) -> Option<ui.Color> {
-    match k {
-        .Added => .Some(rgb(0x222b1f))
-        .Removed => .Some(rgb(0x33221f))
-        .Gap => .Some(rgb(0x1e1e1e))
+priv fn tint(k: branchline.theme.Look, kind: branchline.engine.RowKind) -> Option<ui.Color> {
+    match kind {
+        .Added => .Some(k.added_line)
+        .Removed => .Some(k.removed_line)
+        .Gap => .Some(k.gap_line)
         .Context => .None
     }
 }
 
-priv fn gap(mut v: ui.View<Msg>, r: branchline.engine.Row) {
-    let quiet = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(0x858585)), pad: ui.Insets.xy(16.0, 0.0) })
+priv fn gap(mut v: ui.View<Msg>, k: branchline.theme.Look, r: branchline.engine.Row) {
+    let quiet = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(k.text_faint), pad: ui.Insets.xy(16.0, 0.0) })
     v.text("gap", if r.end == 1 { "1 unchanged line" } else { "${r.end} unchanged lines" }, quiet)
 }
 
 /// A line's sign and code, from whichever side it belongs to.
-priv fn body(mut v: ui.View<Msg>, f: File, r: branchline.engine.Row, cell: f32, shift: u64) {
+priv fn body(mut v: ui.View<Msg>, k: branchline.theme.Look, f: File, r: branchline.engine.Row, cell: f32, shift: u64) {
     let sign = match r.kind { .Added => "+", .Removed => "-", _ => " " }
-    let ink = match r.kind { .Added => rgb(0xa7cd83), .Removed => rgb(0xc78776), _ => rgb(0x6b6b6b) }
+    let ink = match r.kind { .Added => k.diff_added, .Removed => k.diff_removed, _ => k.sign }
     let mark = v.style(ui.Style { font: ui.Font.aligned(CODE_PT, ui.FACE_MONO, .Center), color: .Some(ink) })
     v.text_box("s", sign, .Fixed(24.0), .Fixed(ROW_H), mark)
     if r.kind == .Removed {
         let l = (r.old_no - 1).to_u64()
-        code(mut v, f.diff.old_text, r.start, r.end, f.old_spans, f.old_lines[l], f.old_lines[l + 1], cell, shift)
+        code(mut v, k, f.diff.old_text, r.start, r.end, f.old_spans, f.old_lines[l], f.old_lines[l + 1], cell, shift)
     } else {
         let l = (r.new_no - 1).to_u64()
-        code(mut v, f.diff.new_text, r.start, r.end, f.new_spans, f.new_lines[l], f.new_lines[l + 1], cell, shift)
+        code(mut v, k, f.diff.new_text, r.start, r.end, f.new_spans, f.new_lines[l], f.new_lines[l + 1], cell, shift)
     }
 }
 
-priv fn number_style(mut v: ui.View<Msg>) -> ui.StyleId {
-    v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right), color: .Some(rgb(0x6b6b6b)), hover_color: .Some(rgb(0xffffff)) })
+priv fn number_style(mut v: ui.View<Msg>, k: branchline.theme.Look) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right), color: .Some(k.sign), hover_color: .Some(k.text_strong) })
 }
 
-priv fn line(mut v: ui.View<Msg>, f: File, ix: u64, r: branchline.engine.Row, row: u64, cell: f32, shift: u64) {
-    let st = v.style(ui.Style { bg: tint(r.kind), hover_bg: if r.kind == .Gap { .Some(rgb(0x2a2a2a)) } else { .None }, clip_children: true })
-    let num = number_style(mut v)
+priv fn line(mut v: ui.View<Msg>, k: branchline.theme.Look, f: File, ix: u64, r: branchline.engine.Row, row: u64, cell: f32, shift: u64) {
+    let st = v.style(ui.Style { bg: tint(k, r.kind), hover_bg: if r.kind == .Gap { .Some(k.raised) } else { .None }, clip_children: true })
+    let num = number_style(mut v, k)
     v.row_ix(row, ui.Box { h: .Fixed(ROW_H), align: .Center, style: st }) { mut v =>
-        if r.kind == .Gap { gap(mut v, r) } else {
+        if r.kind == .Gap { gap(mut v, k, r) } else {
             if f.status != .Added { number(mut v, "o", r.old_no, num); if r.old_no > 0 { v.on_click(.Write { file: ix, removed: r.kind == .Removed, line: (if r.kind == .Removed { r.old_no } else { r.new_no }).to_u64() }) } }
             if f.status != .Deleted { number(mut v, "n", r.new_no, num); if r.new_no > 0 { v.on_click(.Write { file: ix, removed: false, line: r.new_no.to_u64() }) } }
-            body(mut v, f, r, cell, shift)
+            body(mut v, k, f, r, cell, shift)
         }
     }
 }
 
 /// One half of a side-by-side line. An empty half is shaded so the gap reads as deliberate.
-priv fn half(mut v: ui.View<Msg>, key: str, f: File, ix: u64, at: u32, left: bool, cell: f32, shift: u64) {
+priv fn half(mut v: ui.View<Msg>, k: branchline.theme.Look, key: str, f: File, ix: u64, at: u32, left: bool, cell: f32, shift: u64) {
     if at == NONE {
-        v.rect(key, ui.Box { h: .Fixed(ROW_H), style: v.style(ui.Style { bg: .Some(rgb(0x1c1c1c)) }) })
+        v.rect(key, ui.Box { h: .Fixed(ROW_H), style: v.style(ui.Style { bg: .Some(k.empty_half) }) })
         return
     }
     let r = f.diff.rows[at.to_u64()]
-    let st = v.style(ui.Style { bg: tint(r.kind), clip_children: true })
-    let num = number_style(mut v)
+    let st = v.style(ui.Style { bg: tint(k, r.kind), clip_children: true })
+    let num = number_style(mut v, k)
     v.row(key, ui.Box { h: .Fixed(ROW_H), align: .Center, style: st }) { mut v =>
         let no = if left { r.old_no } else { r.new_no }
         number(mut v, "n", no, num)
         if no > 0 { v.on_click(.Write { file: ix, removed: left, line: no.to_u64() }) }
-        body(mut v, f, r, cell, shift)
+        body(mut v, k, f, r, cell, shift)
     }
 }
 
-priv fn pair(mut v: ui.View<Msg>, f: File, ix: u64, p: Pair, row: u64, cell: f32, shift: u64) {
-    if p.left == p.right && f.diff.rows[p.left.to_u64()].kind == .Gap { line(mut v, f, ix, f.diff.rows[p.left.to_u64()], row, cell, shift); return }
+priv fn pair(mut v: ui.View<Msg>, k: branchline.theme.Look, f: File, ix: u64, p: Pair, row: u64, cell: f32, shift: u64) {
+    if p.left == p.right && f.diff.rows[p.left.to_u64()].kind == .Gap { line(mut v, k, f, ix, f.diff.rows[p.left.to_u64()], row, cell, shift); return }
     v.row_ix(row, ui.Box { h: .Fixed(ROW_H), gap: 1.0 }) { mut v =>
-        half(mut v, "l", f, ix, p.left, true, cell, shift)
-        half(mut v, "r", f, ix, p.right, false, cell, shift)
+        half(mut v, k, "l", f, ix, p.left, true, cell, shift)
+        half(mut v, k, "r", f, ix, p.right, false, cell, shift)
     }
 }
 
-priv fn card_style(mut v: ui.View<Msg>, quiet: bool) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(rgb(if quiet { 0x1e1e1e } else { 0x262626 })), radius: 7.0, border_w: 1.0, border: .Some(rgb(if quiet { 0x2a2a2a } else { 0x474747 })), pad: ui.Insets.xy(12.0, 8.0), clip_children: true })
+priv fn card_style(mut v: ui.View<Msg>, k: branchline.theme.Look, quiet: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(if quiet { k.panel } else { k.card }), radius: 7.0, border_w: 1.0, border: .Some(if quiet { k.raised } else { k.highlight }), pad: ui.Insets.xy(12.0, 8.0), clip_children: true })
 }
 
-priv fn comment(mut v: ui.View<Msg>, n: Note, row: u64) {
+priv fn comment(mut v: ui.View<Msg>, k: branchline.theme.Look, n: Note, row: u64) {
     let outer = v.style(ui.Style { pad: ui.Insets { left: 60.0, top: 4.0, right: 16.0, bottom: 4.0 } })
-    let card = card_style(mut v, n.resolved)
-    let small = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(rgb(0x959595)) })
-    let words = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(rgb(if n.resolved { 0x858585 } else { 0xeeeeee })) })
-    let link = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(rgb(0xa3a3a3)), hover_color: .Some(rgb(0xffffff)), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(4.0, 0.0) })
+    let card = card_style(mut v, k, n.resolved)
+    let small = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(k.text_quiet) })
+    let words = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(if n.resolved { k.text_faint } else { k.text_primary }) })
+    let link = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(k.text_muted), hover_color: .Some(k.text_strong), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(4.0, 0.0) })
     let h = note_height(n)
     v.col_ix(row, ui.Box { h: .Fixed(h), style: outer }) { mut v =>
         v.col("card", ui.Box { w: .Fixed(700.0), h: .Fill, gap: 4.0, style: card }) { mut v =>
@@ -904,25 +899,26 @@ priv fn comment(mut v: ui.View<Msg>, n: Note, row: u64) {
     }
 }
 
-priv fn draft_card(mut v: ui.View<Msg>, d: Draft, row: u64) {
+priv fn draft_card(mut v: ui.View<Msg>, k: branchline.theme.Look, d: Draft, row: u64) {
     let outer = v.style(ui.Style { pad: ui.Insets { left: 60.0, top: 4.0, right: 16.0, bottom: 4.0 } })
-    let card = card_style(mut v, false)
-    let box = v.style(ui.Style { bg: .Some(rgb(0x181818)), border_w: 1.0, border: .Some(rgb(0x585858)), radius: 5.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(rgb(0xeeeeee)) })
-    let tip = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(0x858585)) })
+    let card = card_style(mut v, k, false)
+    let box = v.style(ui.Style { bg: .Some(k.canvas), border_w: 1.0, border: .Some(k.border_selected), radius: 5.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(k.text_primary) })
+    let tip = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(k.text_faint) })
     v.col_ix(row, ui.Box { h: .Fixed(DRAFT_H), style: outer }) { mut v =>
         v.col("card", ui.Box { w: .Fixed(700.0), h: .Fill, gap: 8.0, style: card }) { mut v =>
             v.field("text", "Comment", d.text, ui.FieldSpec { h: .Fixed(30.0), style: box, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }, { move t => .DraftText(move t) })
             v.row("foot", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
                 v.text("tip", "Return saves, Escape cancels", tip)
                 v.space()
-                pill(mut v, "drop", "Cancel", false, .DraftDrop)
-                pill(mut v, "save", "Comment", true, .DraftSave)
+                branchline.kit.pill(mut v, k, "drop", "Cancel", false, .DraftDrop)
+                branchline.kit.pill(mut v, k, "save", "Comment", true, .DraftSave)
             }
         }
     }
 }
 
 priv fn list_row(mut v: ui.View<Msg>, s: State, row: u64, cell: f32) {
+    let k = s.look
     let at = s.refs[row]
     let f = s.files[at.file.to_u64()]
     let n = at.at.to_u64()
@@ -930,43 +926,44 @@ priv fn list_row(mut v: ui.View<Msg>, s: State, row: u64, cell: f32) {
     match at.part {
         .Head => head(mut v, s, at.file.to_u64(), row)
         .Line => {
-            line(mut v, f, at.file.to_u64(), f.diff.rows[n], row, cell, shift)
+            line(mut v, k, f, at.file.to_u64(), f.diff.rows[n], row, cell, shift)
             if f.diff.rows[n].kind == .Gap { v.on_click(.Expand { file: at.file.to_u64(), at: n }) }
         }
         .Pair => {
             let p = f.pairs[n]
-            pair(mut v, f, at.file.to_u64(), p, row, cell, shift)
+            pair(mut v, k, f, at.file.to_u64(), p, row, cell, shift)
             if p.left != NONE && f.diff.rows[p.left.to_u64()].kind == .Gap { v.on_click(.Expand { file: at.file.to_u64(), at: p.left.to_u64() }) }
         }
-        .Comment => comment(mut v, s.notes[n], row)
-        .Draft => if s.draft is .Some(d) { draft_card(mut v, d, row) }
+        .Comment => comment(mut v, k, s.notes[n], row)
+        .Draft => if s.draft is .Some(d) { draft_card(mut v, k, d, row) }
         .Note => {
-            let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0x858585)), pad: ui.Insets.xy(16.0, 0.0) })
+            let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(k.text_faint), pad: ui.Insets.xy(16.0, 0.0) })
             v.item_styled(row, if f.diff.problem.len() > 0 { f.diff.problem } else if f.diff.binary { "Binary file" } else { "Larger than 1 MiB, so it isn't shown" }, quiet)
         }
     }
 }
 
 priv fn side_row(mut v: ui.View<Msg>, s: State, ix: u64) {
+    let k = s.look
     let f = s.files[ix]
     let on = ix == s.selected
     let st = v.style(ui.Style {
         pad: ui.Insets.xy(12.0, 0.0), radius: 5.0, clip_children: true
-        bg: if on { .Some(rgb(0x333333)) } else { .None }, hover_bg: .Some(rgb(0x2a2a2a))
+        bg: if on { .Some(k.interactive) } else { .None }, hover_bg: .Some(k.raised)
     })
     let slash: u64 = 0
     for i in 0..f.path.len() { if f.path.byte(i) == '/' { slash = i + 1 } }
     let base: view str = f.path[slash..]
     let dir: view str = f.path[..slash]
-    let (tag, ink) = if f.reviewed { ("\u{2713}", rgb(0x858585)) } else { match f.status {
-        .Added => ("A", rgb(0xa7cd83))
-        .Deleted => ("D", rgb(0xc78776))
-        .Renamed => ("R", rgb(0x8fb4e8))
-        _ => ("M", rgb(0xd5b978))
+    let (tag, ink) = if f.reviewed { ("\u{2713}", k.text_faint) } else { match f.status {
+        .Added => ("A", k.diff_added)
+        .Deleted => ("D", k.diff_removed)
+        .Renamed => ("R", k.link)
+        _ => ("M", k.warning_strong)
     } }
     let tag_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), color: .Some(ink) })
-    let name = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(rgb(if f.reviewed { 0x858585 } else if on { 0xffffff } else { 0xd3d3d3 })) })
-    let quiet = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(0x858585)) })
+    let name = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(if f.reviewed { k.text_faint } else if on { k.text_strong } else { k.text_secondary }) })
+    let quiet = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(k.text_faint) })
     v.row_ix(ix, ui.Box { h: .Fixed(SIDE_ROW_H), gap: 8.0, align: .Center, style: st }) { mut v =>
         v.text("tag", tag, tag_st)
         v.text("name", base, name)
@@ -976,23 +973,24 @@ priv fn side_row(mut v: ui.View<Msg>, s: State, ix: u64) {
 }
 
 /// A branch name in the toolbar; pressing it opens the picker.
-priv fn branch(mut v: ui.View<Msg>, key: str, name: str, side: Side) {
+priv fn branch(mut v: ui.View<Msg>, k: branchline.theme.Look, key: str, name: str, side: Side) {
     let st = v.style(ui.Style {
         font: ui.Font.sized(12.0, ui.FACE_MONO), pad: ui.Insets.xy(9.0, 5.0), radius: 5.0
-        bg: .Some(rgb(0x242424)), hover_bg: .Some(rgb(0x333333)), color: .Some(rgb(0xe0e0e0))
+        bg: .Some(k.surface), hover_bg: .Some(k.interactive), color: .Some(k.text_default)
     })
     v.button_styled(key, if name.len() == 0 { "Choose a branch" } else { name }, st, .Pick(side))
 }
 
 priv fn notices(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
     let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.35)) })
     v.stack("notes", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
         v.key(.Escape, ui.Mods {}, .Notices)
         v.rect("away", ui.Box { w: .Fill, h: .Fill })
         v.on_click(.Notices)
-        let card = v.style(ui.Style { bg: .Some(rgb(0x202020)), radius: 9.0, border_w: 1.0, border: .Some(rgb(0x474747)), pad: ui.Insets.all(16.0), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
+        let card = v.style(ui.Style { bg: .Some(k.inset), radius: 9.0, border_w: 1.0, border: .Some(k.highlight), pad: ui.Insets.all(16.0), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
         let at = v.style(ui.Style { pad: ui.Insets { left: 300.0, top: BAR_H + 4.0, right: 0.0, bottom: 0.0 } })
-        let words = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(rgb(0xd3d3d3)) })
+        let words = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(k.text_secondary) })
         v.col("place", ui.Box { w: .Fill, h: .Hug, style: at }) { mut v =>
             v.col("panel", ui.Box { w: .Fixed(560.0), gap: 10.0, style: card }) { mut v =>
                 for i in 0..s.notices.len() { v.text_box("n$i", s.notices[i], .Fill, .Hug, words) }
@@ -1002,6 +1000,7 @@ priv fn notices(mut v: ui.View<Msg>, s: State) {
 }
 
 priv fn picker(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
     let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.35)) })
     v.stack("pick", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
         v.key(.Escape, ui.Mods {}, .PickClose)
@@ -1011,15 +1010,15 @@ priv fn picker(mut v: ui.View<Msg>, s: State) {
         v.rect("away", ui.Box { w: .Fill, h: .Fill })
         v.on_click(.PickClose)
         let card = v.style(ui.Style {
-            bg: .Some(rgb(0x202020)), radius: 9.0, border_w: 1.0, border: .Some(rgb(0x474747)), clip_children: true
+            bg: .Some(k.inset), radius: 9.0, border_w: 1.0, border: .Some(k.highlight), clip_children: true
             pad: ui.Insets.all(8.0), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.5
         })
         let at = v.style(ui.Style { pad: ui.Insets { left: 110.0, top: BAR_H + 4.0, right: 0.0, bottom: 0.0 } })
         v.col("place", ui.Box { w: .Fill, h: .Hug, style: at }) { mut v =>
             v.col("panel", ui.Box { w: .Fixed(420.0), gap: 2.0, style: card }) { mut v =>
-                let box = v.style(ui.Style { bg: .Some(rgb(0x181818)), border_w: 1.0, border: .Some(rgb(0x585858)), radius: 5.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(rgb(0xeeeeee)) })
+                let box = v.style(ui.Style { bg: .Some(k.canvas), border_w: 1.0, border: .Some(k.border_selected), radius: 5.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(k.text_primary) })
                 let hint = if s.picking is .Some(side) && side == .Base { "Compare against" } else { "Review branch" }
-                let tip = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(rgb(0x959595)), pad: ui.Insets.xy(4.0, 3.0) })
+                let tip = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(k.text_quiet), pad: ui.Insets.xy(4.0, 3.0) })
                 v.text("hint", hint, tip)
                 v.field("query", hint, s.pick_query, ui.FieldSpec { h: .Fixed(30.0), style: box, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }, { move t => .PickQuery(move t) })
                 let found = s.choices()
@@ -1027,7 +1026,7 @@ priv fn picker(mut v: ui.View<Msg>, s: State) {
                     let on = i == s.pick_at
                     let st = v.style(ui.Style {
                         font: ui.Font.sized(12.0, ui.FACE_MONO), pad: ui.Insets.xy(9.0, 6.0), radius: 5.0
-                        bg: .Some(rgb(if on { 0x3d3d3d } else { 0x202020 })), hover_bg: .Some(rgb(0x333333)), color: .Some(rgb(if on { 0xffffff } else { 0xd3d3d3 }))
+                        bg: .Some(if on { k.hover } else { k.inset }), hover_bg: .Some(k.interactive), color: .Some(if on { k.text_strong } else { k.text_secondary })
                     })
                     v.button_box("b$i", s.branches[found[i]], .Fill, .Fixed(28.0), st, .PickDone { ix: .Some(found[i]) })
                 }
@@ -1038,11 +1037,12 @@ priv fn picker(mut v: ui.View<Msg>, s: State) {
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let root = v.style(ui.Style { bg: .Some(rgb(0x181818)) })
-    let bar = v.style(ui.Style { bg: .Some(rgb(0x1e1e1e)), pad: ui.Insets.xy(16.0, 0.0), border_w: 1.0, border: .Some(rgb(0x2a2a2a)) })
-    let title = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0xffffff)) })
-    let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0xa3a3a3)) })
-    let panel = v.style(ui.Style { bg: .Some(rgb(0x1e1e1e)), pad: ui.Insets.xy(6.0, 0.0), clip_children: true })
+    let k = s.look
+    let root = v.style(ui.Style { bg: .Some(k.canvas) })
+    let bar = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(16.0, 0.0), border_w: 1.0, border: .Some(k.raised) })
+    let title = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(k.text_strong) })
+    let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(k.text_muted) })
+    let panel = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(6.0, 0.0), clip_children: true })
     let pane = v.style(ui.Style { clip_children: true })
     v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
     v.col("main", ui.Box { h: .Fill }) { mut v =>
@@ -1066,21 +1066,21 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         v.row("bar", ui.Box { h: .Fixed(BAR_H), gap: 12.0, align: .Center, style: bar }) { mut v =>
             v.text("title", s.title, title)
-            pill(mut v, "to-review", "Review", !s.in_git, .ShowGit(false))
-            pill(mut v, "to-git", "Git", s.in_git, .ShowGit(true))
+            branchline.kit.pill(mut v, k, "to-review", "Review", !s.in_git, .ShowGit(false))
+            branchline.kit.pill(mut v, k, "to-git", "Git", s.in_git, .ShowGit(true))
             if s.in_git { v.space(); return }
-            branch(mut v, "feature", s.feature, .Feature)
+            branch(mut v, k, "feature", s.feature, .Feature)
             v.text("against", "against", quiet)
-            branch(mut v, "base", s.base, .Base)
+            branch(mut v, k, "base", s.base, .Base)
             if s.loading { v.text("busy", "Reading changes", quiet) }
-            if s.notices.len() > 0 { pill(mut v, "notices", if s.notices.len() == 1 { "1 notice" } else { "${s.notices.len()} notices" }, false, .Notices) }
-            if s.problem.len() > 0 { v.text("problem", s.problem, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0xe6b09b)) })) }
+            if s.notices.len() > 0 { branchline.kit.pill(mut v, k, "notices", if s.notices.len() == 1 { "1 notice" } else { "${s.notices.len()} notices" }, false, .Notices) }
+            if s.problem.len() > 0 { v.text("problem", s.problem, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(k.danger_text) })) }
             v.space()
             v.text("count", "${s.left()} of ${s.files.len()} files left   +${s.added}  -${s.removed}", quiet)
             let open = s.unresolved()
-            if open > 0 { pill(mut v, "copy", if s.copied { "Copied" } else { "Copy feedback  $open" }, s.copied, .Copy) }
-            pill(mut v, "open", "Unreviewed only", s.only_open, .OnlyOpen)
-            pill(mut v, "split", if s.split { "Split" } else { "Unified" }, false, .Split)
+            if open > 0 { branchline.kit.pill(mut v, k, "copy", if s.copied { "Copied" } else { "Copy feedback  $open" }, s.copied, .Copy) }
+            branchline.kit.pill(mut v, k, "open", "Unreviewed only", s.only_open, .OnlyOpen)
+            branchline.kit.pill(mut v, k, "split", if s.split { "Split" } else { "Unified" }, false, .Split)
         }
         if s.in_git {
             v.row("git-body", ui.Box { h: .Fill }) { mut v =>
@@ -1092,10 +1092,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, style: panel }) { mut v =>
                 v.row("find", ui.Box { h: .Fixed(FIND_H), align: .Center }) { mut v =>
                     if s.finding || s.query.len() > 0 {
-                        let box = v.style(ui.Style { bg: .Some(rgb(0x181818)), border_w: 1.0, border: .Some(rgb(0x585858)), radius: 5.0, pad: ui.Insets.xy(8.0, 6.0), color: .Some(rgb(0xeeeeee)) })
+                        let box = v.style(ui.Style { bg: .Some(k.canvas), border_w: 1.0, border: .Some(k.border_selected), radius: 5.0, pad: ui.Insets.xy(8.0, 6.0), color: .Some(k.text_primary) })
                         v.field("query", "Find a file", s.query, ui.FieldSpec { h: .Fixed(28.0), style: box, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }, { move t => .Query(move t) })
                     } else {
-                        let box = v.style(ui.Style { bg: .Some(rgb(0x242424)), hover_bg: .Some(rgb(0x2a2a2a)), radius: 5.0, pad: ui.Insets.xy(9.0, 6.0), color: .Some(rgb(0x959595)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+                        let box = v.style(ui.Style { bg: .Some(k.surface), hover_bg: .Some(k.raised), radius: 5.0, pad: ui.Insets.xy(9.0, 6.0), color: .Some(k.text_quiet), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
                         v.button_box("open", "Find a file   /", .Fill, .Fixed(28.0), box, .Find)
                     }
                 }

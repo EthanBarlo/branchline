@@ -1,0 +1,107 @@
+/// The small controls every screen shares. Each takes a `Look`, so light and dark come for free.
+namespace branchline.kit
+
+@derive(Copy, Eq)
+pub enum Tone { Plain, Primary, Danger, Quiet }
+
+/// Text in one size, weight and colour.
+pub fn ink<M>(mut v: ui.View<M>, pt: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(color) })
+}
+
+/// A small pressable label. `on` marks the chosen one of a set.
+pub fn pill<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: str, on: bool, move msg: M) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 4.0), radius: 5.0
+        bg: .Some(if on { k.success_raised } else { k.raised }), hover_bg: .Some(if on { k.success_border } else { k.hover })
+        color: .Some(if on { k.success_strong } else { k.text_secondary })
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+/// A dialog or settings button. When `ready` is false it can't be pressed and says so to VoiceOver.
+pub fn button<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: str, tone: Tone, ready: bool, move msg: M) {
+    let (bg, hot, words) = match tone {
+        .Plain => (k.interactive, k.hover, k.text_primary)
+        .Primary => (k.accent, k.text_emphasis, k.inset)
+        .Danger => (k.danger_button, k.danger_button_hover, k.danger_strong)
+        .Quiet => (ui.Color.clear(), k.raised, k.text_muted)
+    }
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM), pad: ui.Insets.xy(12.0, 6.0), radius: 6.0
+        bg: .Some(bg), hover_bg: if ready { .Some(hot) } else { .None }, color: .Some(words), opacity: if ready { 1.0 } else { 0.45 }
+    })
+    if ready { v.button_styled(key, label, st, move msg) } else { v.text(key, label, st); v.describe(ui.DISABLED, "") }
+}
+
+/// The look of a one-line text box.
+pub fn box_style<M>(mut v: ui.View<M>, k: branchline.theme.Look) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(k.canvas), border_w: 1.0, border: .Some(k.border_selected), radius: 5.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(k.text_primary) })
+}
+
+/// A one-line text box, 30 points tall.
+pub fn field<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: str, value: str, send: |move str| -> M) {
+    let st = box_style(mut v, k)
+    v.field(key, label, value, ui.FieldSpec { h: .Fixed(30.0), style: st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }, send)
+}
+
+/// A tick box with its label beside it.
+pub fn check<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: str, on: bool, move msg: M) {
+    let row = v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(4.0, 3.0), hover_bg: .Some(k.raised) })
+    let tick = v.style(ui.Style {
+        font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center), radius: 4.0, border_w: 1.0
+        border: .Some(if on { k.accent } else { k.border_selected }), bg: .Some(if on { k.accent } else { k.canvas }), color: .Some(k.inset)
+    })
+    let words = ink(mut v, 12.5, ui.FACE_REGULAR, k.text_default)
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: row }) { mut v =>
+        v.text_box("tick", if on { "\u{2713}" } else { "" }, .Fixed(16.0), .Fixed(16.0), tick)
+        v.text("label", label, words)
+    }
+    v.on_click(move msg)
+    v.describe_switch(on)
+}
+
+/// A dialog in the middle of the window. Escape and a press outside both send `close`.
+pub fn dialog<M: std.Clone>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, title: str, wide: f32, move close: M, body: |mut ui.View<M>| -> ()) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if k.dark { 0.45 } else { 0.22 })) })
+    let card = v.style(ui.Style { bg: .Some(k.inset), radius: 10.0, border_w: 1.0, border: .Some(k.highlight), pad: ui.Insets.all(18.0), shadow_blur: 30.0, shadow_dy: 12.0, shadow_alpha: if k.dark { 0.5 } else { 0.18 }, clip_children: true })
+    let head = ink(mut v, 15.0, ui.FACE_SEMIBOLD, k.text_strong)
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close.clone())
+        v.rect("away", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(close.clone())
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(wide), gap: 12.0, style: card }) { mut v =>
+                if title.len() > 0 { v.text("title", title, head) }
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// A floating list, such as a menu or a picker, with its top left corner at `x`, `y`.
+pub fn popup<M: std.Clone>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, x: f32, y: f32, wide: f32, move close: M, body: |mut ui.View<M>| -> ()) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true })
+    let card = v.style(ui.Style { bg: .Some(k.inset), radius: 9.0, border_w: 1.0, border: .Some(k.highlight), pad: ui.Insets.all(6.0), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: if k.dark { 0.5 } else { 0.18 }, clip_children: true })
+    let at = v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close.clone())
+        v.rect("away", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(close.clone())
+        v.col("place", ui.Box { w: .Fill, h: .Hug, style: at }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(wide), gap: 1.0, style: card }) { mut v => body(mut v) }
+        }
+    }
+}
+
+/// One line of a menu. `hint` sits at the right, for a shortcut or a count.
+pub fn item<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: str, hint: str, on: bool, danger: bool, move msg: M) {
+    let st = v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(9.0, 0.0), bg: if on { .Some(k.hover) } else { .None }, hover_bg: .Some(k.interactive), clip_children: true })
+    let words = ink(mut v, 12.5, ui.FACE_REGULAR, if danger { k.danger_text } else if on { k.text_strong } else { k.text_secondary })
+    let quiet = ink(mut v, 11.0, ui.FACE_REGULAR, k.text_faint)
+    v.row(key, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.text_box("label", label, .Fill, .Fixed(17.0), words)
+        if hint.len() > 0 { v.text("hint", hint, quiet) }
+    }
+    v.on_click(move msg)
+}

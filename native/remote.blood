@@ -1,0 +1,563 @@
+/// The types and services every Bitbucket and Jira module shares, from `shared/integrations.ts`.
+/// JSON keeps the Electron app's names, so `integrations.json` reads the same in both apps.
+/// This file holds shapes and small pure helpers only: no I/O.
+namespace branchline.remote
+
+// ---- Failures ----
+
+/// Why a provider call failed, in words for the user. Never holds a token, a response body or a
+/// query string.
+@derive(Eq, Show)
+pub struct Failure {
+    pub message: str
+    /// The HTTP status when the provider clearly refused. `.None` when the outcome is uncertain,
+    /// such as a timeout: a write may still have happened, so never repeat it blindly.
+    pub status: Option<u64> = .None
+    /// Milliseconds since 1970 before which the provider won't answer.
+    pub retry_at: Option<u64> = .None
+    /// The request's id in the diagnostic log.
+    pub diagnostic: str = ""
+}
+
+pub fn Failure.new(message: str) -> Failure { Failure { message: message.clone() } }
+
+// ---- Accounts ----
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Provider { Jira, Bitbucket }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Storage { Secure, Session }
+
+/// A saved account, without its token.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Connection {
+    pub id: str
+    pub kind: Provider
+    pub label: str
+    pub email: str
+    pub account_id: str
+    pub display_name: str
+    @std.Json(omit_empty: true) pub site_url: Option<str> = .None
+    @std.Json(omit_empty: true) pub cloud_id: Option<str> = .None
+    pub storage: Storage = .Secure
+    /// Whether a token is available now. Worked out on load, never trusted from the file.
+    pub connected: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Mapping {
+    /// The repository's folder in the checkout, `.` for the root.
+    pub relative_path: str
+    pub workspace: str
+    pub repo_slug: str
+    @std.Json(omit_empty: true) pub uuid: Option<str> = .None
+    @std.Json(omit_empty: true) pub parent_relative_path: Option<str> = .None
+    @std.Json(omit_empty: true) pub submodule_path: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProjectSettings {
+    @std.Json(omit_empty: true) pub jira_connection_id: Option<str> = .None
+    @std.Json(omit_empty: true) pub bitbucket_connection_id: Option<str> = .None
+    pub repositories: Vec<Mapping> = []
+    pub update_submodule_pointers: bool = false
+}
+
+// ---- Pull requests ----
+
+@derive(Eq, Show, std.Json)
+pub struct Person { pub id: str, pub name: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Participant {
+    pub id: str
+    pub approved: bool
+    @std.Json(omit_empty: true) pub changes_requested: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Check {
+    pub name: str
+    pub state: str
+    @std.Json(omit_empty: true) pub url: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PullRequest {
+    pub id: u64
+    pub repository: Mapping
+    pub title: str
+    pub url: str
+    pub source_branch: str
+    pub target_branch: str
+    /// Full commit ids, captured when the request was read.
+    pub source_hash: str
+    pub target_hash: str
+    @std.Json(omit_empty: true) pub merge_base_hash: Option<str> = .None
+    pub author: Person
+    pub reviewers: Vec<Person> = []
+    pub participants: Vec<Participant> = []
+    /// `OPEN`, `MERGED`, `DECLINED` or `SUPERSEDED`.
+    pub state: str
+    pub draft: bool = false
+    pub merge_strategies: Vec<str> = []
+    @std.Json(omit_empty: true) pub merge_commit: Option<str> = .None
+    @std.Json(omit_empty: true) pub source_repository_uuid: Option<str> = .None
+    @std.Json(omit_empty: true) pub destination_repository_uuid: Option<str> = .None
+    @std.Json(omit_empty: true) pub task_count: Option<u64> = .None
+    @std.Json(omit_empty: true) pub checks: Option<Vec<Check>> = .None
+    @std.Json(omit_empty: true) pub unsupported_reason: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Filter { All, Reviewer, Author }
+
+@derive(Eq, Show)
+pub struct Conflict { pub path: str, pub scenario: str = "", pub message: str = "" }
+
+// ---- A branch review across every mapped repository ----
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum RowStatus { PullRequest, Changes, NoChanges, MissingBranch, Unavailable }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum CheckState { Queued, Checking, Ready, Failed }
+
+@derive(Eq, Show, std.Json)
+pub struct RowCheck {
+    pub state: CheckState
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum CreationState { Sending, Unknown, Failed }
+
+/// A pull request being created. Written before the request goes out.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Creation {
+    pub state: CreationState
+    pub source_hash: str
+    pub target_hash: str
+    pub started_at: str
+    /// 24 hexadecimal digits put in the description, to find the request again.
+    pub marker: str
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum CleanupState { Pending, Checking, Sending, Deleted, Retained, Unknown, Skipped }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Cleanup {
+    pub state: CleanupState
+    @std.Json(omit_empty: true) pub expected_head: Option<str> = .None
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+/// One repository of a branch review, with or without a pull request.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BranchRow {
+    pub repository: Mapping
+    pub source_branch: str
+    pub target_branch: str
+    @std.Json(omit_empty: true) pub source_hash: Option<str> = .None
+    @std.Json(omit_empty: true) pub target_hash: Option<str> = .None
+    @std.Json(omit_empty: true) pub merge_base_hash: Option<str> = .None
+    pub status: RowStatus
+    @std.Json(omit_empty: true) pub pr_id: Option<u64> = .None
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+    @std.Json(omit_empty: true) pub check: Option<RowCheck> = .None
+    @std.Json(omit_empty: true) pub creation: Option<Creation> = .None
+    @std.Json(omit_empty: true) pub cleanup: Option<Cleanup> = .None
+}
+
+// ---- Published comments ----
+
+/// Where a comment sits in Bitbucket. It never moves on its own.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Anchor {
+    /// `pr_key` of the request, or `branch_key` while the repository has none.
+    pub pr_key: str
+    pub source_hash: str
+    pub target_hash: str
+    pub path: str
+    pub side: branchline.store.Side
+    pub line_start: u64
+    pub line_end: u64
+    pub fingerprint: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Published { pub body: str, pub resolved: bool = false, pub deleted: bool = false }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Delivery { Draft, Sending, Synced, Failed, Unknown, Conflict }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Change { Create, Update, Delete, Resolve, Reopen }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Publication {
+    pub comment_id: str
+    pub anchor: Anchor
+    @std.Json(omit_empty: true) pub remote_id: Option<u64> = .None
+    @std.Json(omit_empty: true) pub author_id: Option<str> = .None
+    @std.Json(omit_empty: true) pub url: Option<str> = .None
+    @std.Json(omit_empty: true) pub acknowledged: Option<Published> = .None
+    @std.Json(omit_empty: true) pub intended: Option<Published> = .None
+    @std.Json(omit_empty: true) pub remote: Option<Published> = .None
+    pub state: Delivery
+    @std.Json(omit_empty: true) pub action: Option<Change> = .None
+    @std.Json(omit_empty: true) pub started_at: Option<str> = .None
+    @std.Json(omit_empty: true) pub baseline_ids: Option<Vec<u64>> = .None
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+    /// The local comment, kept when it is deleted before its deletion is published.
+    @std.Json(omit_empty: true) pub backup: Option<branchline.store.Comment> = .None
+}
+
+// ---- Merging ----
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Approval { Pending, Approved, Failed }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Merging { Pending, Sending, Merging, Merged, Failed, Unknown }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Swept { Deleted, Retained, Unknown }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Phase { Checking, Approving, Merging, Cleanup, UpdatingPointers }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum PointerState { Prepared, Pushing, Review, Ready }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MergeItem {
+    pub pr_key: str
+    pub approval: Approval = .Pending
+    pub merge: Merging = .Pending
+    pub source_hash: str
+    pub target_hash: str
+    @std.Json(omit_empty: true) pub merge_commit: Option<str> = .None
+    @std.Json(omit_empty: true) pub task_id: Option<str> = .None
+    @std.Json(omit_empty: true) pub cleanup: Option<Swept> = .None
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+    @std.Json(omit_empty: true) pub phase: Option<Phase> = .None
+    @std.Json(omit_empty: true) pub skipped: Option<bool> = .None
+    @std.Json(omit_empty: true) pub pointer_commit: Option<str> = .None
+    @std.Json(omit_empty: true) pub pointer_base: Option<str> = .None
+    @std.Json(omit_empty: true) pub pointer_children: Option<Map<str, str>> = .None
+    @std.Json(omit_empty: true) pub pointer_state: Option<PointerState> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Act { Approve, Merge }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum OperationState { Running, Paused, Complete }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Operation {
+    pub action: Act
+    pub state: OperationState
+    pub items: Vec<MergeItem> = []
+    pub updated_at: str
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+/// Everything saved about one Bitbucket review, beside its local comments and ticks.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReviewState {
+    pub connection_id: str
+    pub pull_requests: Vec<PullRequest> = []
+    /// By local comment id.
+    pub publications: Map<str, Publication> = Map.new()
+    @std.Json(omit_empty: true) pub repositories: Option<Vec<BranchRow>> = .None
+    @std.Json(omit_empty: true) pub ticket_key: Option<str> = .None
+    @std.Json(omit_empty: true) pub operation: Option<Operation> = .None
+}
+
+pub fn branch_key(relative_path: str) -> str { "$relative_path#branch" }
+pub fn pr_key(relative_path: str, id: u64) -> str { "$relative_path#$id" }
+pub fn PullRequest.key(p: PullRequest) -> str { pr_key(p.repository.relative_path, p.id) }
+
+/// Whether `path` is a safe path inside a repository: relative, with no `..`, empty or `.git`
+/// parts, no backslash and no control characters. `.` alone counts only when `root` is allowed.
+pub fn valid_path(path: str, root: bool) -> bool {
+    if path == "." { return root }
+    if path.len() == 0 || path.len() > 4096 || path.byte(0) == '/' { return false }
+    for i in 0..path.len() { let c = path.byte(i); if c < 32 || c == 127 || c == '\\' { return false } }
+    for part in path.split("/") { if part.len() == 0 || part == "." || part == ".." || part == ".git" { return false } }
+    true
+}
+
+/// A full commit id: 40 to 64 hexadecimal digits.
+pub fn valid_hash(hash: str) -> bool {
+    if hash.len() < 40 || hash.len() > 64 { return false }
+    for i in 0..hash.len() { let c = hash.byte(i); if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') { return false } }
+    true
+}
+
+/// One file of a remote review, at exact revisions. `id` matches a local review's file ids.
+pub struct RemoteFile {
+    pub id: str
+    pub folder: str
+    pub path: str
+    pub old_path: Option<str> = .None
+    /// Where the file sits in Bitbucket, for placing comments.
+    pub remote_path: str
+    pub status: branchline.engine.Status
+    pub diff: branchline.engine.FileDiff
+    pub fingerprint: str
+    pub base_commit: str
+    pub head_commit: str
+    /// Why there is nothing to show, such as large-file storage.
+    pub unavailable: str = ""
+    pub old_mode: str = ""
+    pub new_mode: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PointerMove { pub path: str, pub from: Option<str> = .None, pub to: Option<str> = .None }
+
+pub struct RemoteRepo {
+    pub folder: str
+    pub base_commit: str = ""
+    pub head_commit: str = ""
+    pub error: str = ""
+    pub pointers: Vec<PointerMove> = []
+}
+
+/// The files of a remote review as far as they have loaded.
+pub struct RemoteSnapshot {
+    pub files: Vec<RemoteFile> = []
+    pub repos: Vec<RemoteRepo> = []
+    pub warnings: Vec<str> = []
+    pub fingerprint: str = ""
+}
+
+// ---- Changing a review's state from several threads ----
+
+/// Puts a review's state on disk. It returns only once the state is safely there.
+pub shareable service Keeper {
+    fn keep(review: str, state: ReviewState) fails { Failure }
+}
+
+/// One review's state while an operation runs. Every change is saved before anyone can see it, so
+/// a crash never forgets a request that went out.
+pub struct Book {
+    pub review: str
+    priv held: std.sync.Mutex<ReviewState>
+}
+
+pub fn Book.new(review: str, state: ReviewState) -> Book { Book { review: review.clone(), held: std.sync.Mutex.new(state.clone()) } }
+
+pub fn Book.read(b: Book) -> ReviewState { b.held.with { mut s => s.clone() } }
+
+/// Applies `edit` and saves the result. If saving fails, nothing changes.
+pub fn Book.change(b: Book, edit: |mut ReviewState| -> ()) needs { Keeper } fails { Failure } {
+    let failed: Option<Failure> = b.held.with { mut s =>
+        let next = s.clone()
+        edit(mut next)
+        try { Keeper.keep(b.review, next)?; s = move next; Option<Failure>.None } catch { e => Option<Failure>.Some(e) }
+    }
+    if failed is .Some(e) { fail e.clone() }
+}
+
+/// Ends the operation. Write `defer Book.drop(move b)` right after `Book.new`; use
+/// [[Book.close]] instead to get the last state back.
+pub fn Book.drop(move b: Book) { let _ = Book.close(move b) }
+
+pub fn Book.close(move b: Book) -> ReviewState {
+    let Book { review: _, held } = move b
+    std.sync.Mutex.into_inner(move held)
+}
+
+// ---- What Bitbucket sends back ----
+
+@derive(Eq, Show)
+pub struct RemoteComment {
+    pub id: u64
+    pub author_id: str
+    pub body: str
+    pub resolved: bool = false
+    pub deleted: bool = false
+    pub path: str = ""
+    pub from: Option<u64> = .None
+    pub to: Option<u64> = .None
+    pub start_from: Option<u64> = .None
+    pub start_to: Option<u64> = .None
+    pub url: str = ""
+}
+
+/// A comment to post. Lines count from 1; all `.None` means the whole file.
+@derive(Eq, Show)
+pub struct Inline {
+    pub body: str
+    pub path: str
+    pub from: Option<u64> = .None
+    pub to: Option<u64> = .None
+    pub start_from: Option<u64> = .None
+    pub start_to: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Raw {
+    /// `.None` when the file is over the limit or the provider redirected to large-file storage.
+    pub bytes: Option<Vec<u8>> = .None
+    pub too_large: bool = false
+    pub redirected: bool = false
+    pub etag: str = ""
+}
+
+/// One line of a diffstat: what a commit range did to one path.
+@derive(Eq, Show)
+pub struct Changed {
+    /// Bitbucket's word: `added`, `removed`, `modified` or `renamed`.
+    pub status: str
+    pub old_path: Option<str> = .None
+    pub new_path: Option<str> = .None
+    pub added: u64 = 0
+    pub removed: u64 = 0
+}
+
+/// A path's mode and kind at one commit. `attributes` holds words such as `executable`, `link`,
+/// `binary`, `lfs` and `subrepository`.
+@derive(Eq, Show)
+pub struct Meta { pub size: u64 = 0, pub attributes: Vec<str> = [], pub etag: str = "" }
+
+@derive(Eq, Show)
+pub struct Pointer { pub path: str, pub hash: str }
+
+@derive(Eq)
+pub struct Merged {
+    /// Set when the merge finished at once.
+    pub pr: Option<PullRequest> = .None
+    /// Set when Bitbucket took the merge on as a task.
+    pub task: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum Task { Pending, Success, Failed { reason: str } }
+
+/// Bitbucket Cloud, one account at a time. Every call blocks, may run on any thread, and answers
+/// only checked data: full commit ids, safe paths and `https` links. `account` is a
+/// `Connection.id`. The live layer bounds how many requests run at once and never repeats a write.
+pub shareable service Bitbucket {
+    fn open_pull_requests(account: str, repo: Mapping) -> Vec<PullRequest> fails { Failure }
+    /// Requests from `branch` in any of `states`, across every page.
+    fn find_pull_requests(account: str, repo: Mapping, branch: str, states: Vec<str>) -> Vec<PullRequest> fails { Failure }
+    /// `details` also reads merge strategies and build checks, which only merging needs.
+    fn pull_request(account: str, repo: Mapping, id: u64, details: bool) -> PullRequest fails { Failure }
+    fn create_pull_request(account: str, repo: Mapping, source: str, target: str, title: str, description: str) -> PullRequest fails { Failure }
+    fn default_branch(account: str, repo: Mapping) -> str fails { Failure }
+    /// The branch's full commit id, or `.None` when it doesn't exist.
+    fn branch(account: str, repo: Mapping, name: str) -> Option<str> fails { Failure }
+    fn merge_base(account: str, repo: Mapping, source: str, target: str) -> str fails { Failure }
+    fn conflicts(account: str, repo: Mapping, source: str, target: str) -> Vec<Conflict> fails { Failure }
+    /// Changes from `base` to `head`, both full commit ids.
+    fn changes(account: str, repo: Mapping, base: str, head: str) -> Vec<Changed> fails { Failure }
+    fn file(account: str, repo: Mapping, commit: str, path: str, limit: u64) -> Raw fails { Failure }
+    /// `.None` when the path isn't there at that commit.
+    fn meta(account: str, repo: Mapping, commit: str, path: str) -> Option<Meta> fails { Failure }
+    fn pointers(account: str, repo: Mapping, commit: str) -> Vec<Pointer> fails { Failure }
+    fn comments(account: str, pr: PullRequest) -> Vec<RemoteComment> fails { Failure }
+    fn add_comment(account: str, pr: PullRequest, comment: Inline) -> RemoteComment fails { Failure }
+    fn edit_comment(account: str, pr: PullRequest, id: u64, body: str) -> RemoteComment fails { Failure }
+    fn delete_comment(account: str, pr: PullRequest, id: u64) fails { Failure }
+    fn resolve_comment(account: str, pr: PullRequest, id: u64, resolved: bool) fails { Failure }
+    fn approve(account: str, pr: PullRequest) fails { Failure }
+    fn request_changes(account: str, pr: PullRequest) fails { Failure }
+    fn merge(account: str, pr: PullRequest) -> Merged fails { Failure }
+    fn merge_status(account: str, pr: PullRequest, task: str) -> Task fails { Failure }
+    /// Fails unless the account may push to `repo`.
+    fn check_write(account: str, repo: Mapping) fails { Failure }
+    /// The account's email and token for a `git` push over HTTPS. Hand them to Git through its
+    /// environment, never through a URL, an argument or a log.
+    fn push_login(account: str) -> Login fails { Failure }
+}
+
+pub struct Login { pub email: str, pub token: str }
+
+// ---- Jira ----
+
+@derive(Eq, Show)
+pub struct Ticket { pub key: str, pub title: str }
+
+@derive(Eq, Show)
+pub struct Suggestions { pub recent: Vec<Ticket> = [], pub matches: Vec<Ticket> = [] }
+
+/// A ticket's text, with its rich description flattened to plain blocks.
+@derive(Eq, Show)
+pub struct Issue { pub key: str, pub title: str, pub description: Vec<Block> = [], pub url: str }
+
+@derive(Copy, Eq, Show)
+pub enum BlockKind { Heading, Paragraph, Bullet, Numbered, Quote, Code, Rule }
+
+@derive(Eq, Show)
+pub struct Block { pub kind: BlockKind, pub text: str, pub depth: u64 = 0, pub number: u64 = 0 }
+
+pub shareable service Jira {
+    fn issue(account: str, key: str) -> Issue fails { Failure }
+    fn suggest(account: str, query: str) -> Suggestions fails { Failure }
+}
+
+test "review state keeps the Electron app's JSON names" {
+    let repo = Mapping { relative_path: ".", workspace: "w", repo_slug: "r" }
+    let row = BranchRow { repository: repo.clone(), source_branch: "a", target_branch: "b", status: .NoChanges, cleanup: .Some(Cleanup { state: .Pending }) }
+    let s = ReviewState { connection_id: "c", repositories: .Some([row.clone()]), operation: .Some(Operation { action: .Merge, state: .Paused, updated_at: "2026-01-01T00:00:00.000Z", items: [MergeItem { pr_key: ".#1", source_hash: "s", target_hash: "t", phase: .Some(.UpdatingPointers) }] }) }
+    let text = std.json.encode(s)
+    assert text.contains("\"connectionId\":\"c\"") && text.contains("\"status\":\"no-changes\"")
+    assert text.contains("\"phase\":\"updating-pointers\"") && !text.contains("mergeBaseHash")
+    let back = std.json.decode<ReviewState>(text)?
+    assert back == s
+}
+
+test "paths and commit ids from outside are checked" {
+    assert valid_path("src/a.ts", false) && valid_path(".", true) && !valid_path(".", false)
+    assert !valid_path("../a", false) && !valid_path("a//b", false) && !valid_path("/a", false) && !valid_path("a/.git/x", false)
+    assert valid_hash("0123456789abcdef0123456789abcdef01234567") && !valid_hash("0123456") && !valid_hash("g123456789abcdef0123456789abcdef01234567")
+}
+
+layer Refuses: Keeper { fn keep(review: str, state: ReviewState) fails { Failure } { if state.ticket_key is .Some(_) { fail Failure.new("disk is full") } } }
+
+test "a change that can't be saved is not made" {
+    let b = Book.new("r", ReviewState { connection_id: "one" })
+    defer Book.drop(move b)
+    provide { Refuses } {
+        b.change({ mut s => s.connection_id = "two" })?
+        let failed = try { b.change({ mut s => { s.connection_id = "three"; s.ticket_key = .Some("A-1") } })?; false } catch { _ => true }
+        assert failed
+    }
+    assert b.read().connection_id == "two"
+}

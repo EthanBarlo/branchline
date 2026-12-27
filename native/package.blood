@@ -3,12 +3,21 @@ Package {
     name: "branchline"
     version: "0.1.0"
     entry: "branchline.main"
-    // Only the call that wakes the window from the worker thread.
-    ffi: Ffi { symbols: ["blood_ui_post_event"] }
+    // Waking the window from a worker thread, and the app's own bridge to macOS in `mac/`.
+    ffi: Ffi {
+        symbols: ["blood_ui_post_event", "branchline_*"]
+        macos: Link {
+            c_sources: ["mac/result.m", "mac/net.m", "mac/web.m", "mac/shell.m"]
+            include_dirs: ["mac"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "Foundation", "WebKit"]
+        }
+    }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "syntax", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }
         Dep { name: "git", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }

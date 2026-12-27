@@ -35,6 +35,7 @@ pub struct Lanes { pub at: u8, pub edges: Vec<Edge> }
 pub enum Stage { Closed, Naming, Preparing, Asking, Running, Done }
 
 pub struct State {
+    pub look: branchline.theme.Look = branchline.theme.Look.night()
     pub snap: Option<branchline.gitops.Snapshot> = .None
     pub loading: bool = false
     pub rows: Vec<Row> = []
@@ -306,13 +307,11 @@ pub fn on(mut s: State, move msg: Msg, base: ui.Id) {
 
 // ---- Drawing ----
 
-priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
-priv fn ink(mut v: ui.View<Msg>, pt: f32, face: u8, hex: u32) -> ui.StyleId {
-    v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(rgb(hex)) })
+/// The graph's lane colours, in turn.
+priv fn lane_ink(k: branchline.theme.Look, i: u64) -> ui.Color {
+    match i % 6 { 0 => k.link, 1 => k.diff_added, 2 => k.warning_strong, 3 => k.code_keyword, 4 => k.code_type, _ => k.diff_removed }
 }
-
-const LANE_INKS: [u32; 6] = [0x8fb4e8, 0xa7cd83, 0xd5b978, 0xc99bd6, 0x86c1d4, 0xc78776]
 
 priv fn counts(incoming: Option<u64>, outgoing: Option<u64>) -> str {
     let down = if incoming is .Some(n) && n > 0 { "\u{2193}$n" } else { "" }
@@ -321,10 +320,11 @@ priv fn counts(incoming: Option<u64>, outgoing: Option<u64>) -> str {
 }
 
 priv fn branch_row(mut v: ui.View<Msg>, s: State, row: u64) {
+    let k = s.look
     let r = s.rows[row]
     if r.branch == NONE {
-        let st = v.style(ui.Style { bg: .Some(rgb(0x1e1e1e)), pad: ui.Insets.xy(12.0, 0.0) })
-        let small = ink(mut v, 11.0, ui.FACE_SEMIBOLD, 0x858585)
+        let st = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(12.0, 0.0) })
+        let small = branchline.kit.ink(mut v, 11.0, ui.FACE_SEMIBOLD, k.text_faint)
         v.row_ix(row, ui.Box { h: .Fixed(ROW_H), align: .Center, style: st }) { mut v => v.text("name", r.heading, small) }
         return
     }
@@ -332,11 +332,11 @@ priv fn branch_row(mut v: ui.View<Msg>, s: State, row: u64) {
     let b = snap.branches[r.branch]
     let on = r.branch == s.picked
     let current = for p in b.places { if p.current { break true } } else { false }
-    let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0), radius: 5.0, clip_children: true, bg: if on { .Some(rgb(0x333333)) } else { .None }, hover_bg: .Some(rgb(0x2a2a2a)) })
-    let name = ink(mut v, 12.5, if current { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { 0xffffff } else { 0xd3d3d3 })
-    let quiet = ink(mut v, 11.0, ui.FACE_TABULAR_MONO, 0x959595)
+    let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0), radius: 5.0, clip_children: true, bg: if on { .Some(k.interactive) } else { .None }, hover_bg: .Some(k.raised) })
+    let name = branchline.kit.ink(mut v, 12.5, if current { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { k.text_strong } else { k.text_secondary })
+    let quiet = branchline.kit.ink(mut v, 11.0, ui.FACE_TABULAR_MONO, k.text_quiet)
     v.row_ix(row, ui.Box { h: .Fixed(ROW_H), gap: 8.0, align: .Center, style: st }) { mut v =>
-        v.text_box("tick", if current { "\u{2022}" } else { "" }, .Fixed(10.0), .Fixed(18.0), ink(mut v, 14.0, ui.FACE_BOLD, 0xd5b978))
+        v.text_box("tick", if current { "\u{2022}" } else { "" }, .Fixed(10.0), .Fixed(18.0), branchline.kit.ink(mut v, 14.0, ui.FACE_BOLD, k.warning_strong))
         v.text_box("name", b.name, .Fill, .Fixed(18.0), name)
         if snap.repositories.len() > 1 && b.places.len() < snap.repositories.len() { v.text("some", "${b.places.len()}/${snap.repositories.len()}", quiet) }
         if b.remote.len() == 0 { v.text("counts", counts(b.incoming(), b.outgoing()), quiet) }
@@ -363,33 +363,34 @@ pub fn day(unix: i64, zone: i32) -> str {
     "$y-$mm-$dd"
 }
 
-priv fn graph(l: Lanes, mut c: ui.canvas.Ctx) {
+priv fn graph(k: branchline.theme.Look, l: Lanes, mut c: ui.canvas.Ctx) {
     let mid = COMMIT_H / 2.0
     for e in l.edges {
-        let st = ui.canvas.StrokeStyle { width: 1.6, ink: rgb(LANE_INKS[(if e.top { e.from } else { e.to }).to_u64() % 6]) }
+        let st = ui.canvas.StrokeStyle { width: 1.6, ink: lane_ink(k, (if e.top { e.from } else { e.to }).to_u64()) }
         let (y0, y1): (f32, f32) = if e.top { (0.0, mid) } else { (mid, COMMIT_H) }
         let a = ui.canvas.Pt.new(lane_x(e.from), y0)
         let b = ui.canvas.Pt.new(lane_x(e.to), y1)
         if e.from == e.to { c.line(a, b, st) } else { c.cubic_bezier(a, ui.canvas.Pt.new(a.x, (y0 + y1) / 2.0), ui.canvas.Pt.new(b.x, (y0 + y1) / 2.0), b, st) }
     }
-    let dot = ui.canvas.StrokeStyle { width: 4.0, ink: rgb(LANE_INKS[l.at.to_u64() % 6]) }
+    let dot = ui.canvas.StrokeStyle { width: 4.0, ink: lane_ink(k, l.at.to_u64()) }
     c.arc(ui.canvas.Pt.new(lane_x(l.at), mid), 2.2, 0.0, 6.2832, dot)
 }
 
 priv fn lane_x(i: u8) -> f32 { 12.0 + LANE_W * std.num.min(i.to_u64(), MAX_LANES).to_f32() }
 
 priv fn commit_row(mut v: ui.View<Msg>, s: State, row: u64, wide: f32) {
+    let k = s.look
     let c = s.commits[row]
-    let st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 0.0 }, hover_bg: .Some(rgb(0x202020)), clip_children: true })
-    let words = ink(mut v, 12.5, ui.FACE_REGULAR, 0xe0e0e0)
-    let quiet = ink(mut v, 11.5, ui.FACE_REGULAR, 0x959595)
-    let code = ink(mut v, 11.0, ui.FACE_MONO, 0x858585)
+    let st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 0.0 }, hover_bg: .Some(k.inset), clip_children: true })
+    let words = branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_default)
+    let quiet = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet)
+    let code = branchline.kit.ink(mut v, 11.0, ui.FACE_MONO, k.text_faint)
     v.row_ix(row, ui.Box { h: .Fixed(COMMIT_H), gap: 8.0, align: .Center, style: st }) { mut v =>
-        v.canvas_static("graph", ui.Size { w: wide, h: COMMIT_H }) { mut c => graph(s.lanes[row], mut c) }
+        v.canvas_static("graph", ui.Size { w: wide, h: COMMIT_H }) { mut c => graph(k, s.lanes[row], mut c) }
         for i in 0..std.num.min(c.labels.len(), 3) {
             let l = c.labels[i]
-            let hex: u32 = match l.kind { .Head => 0xd5b978, .Local => 0xa7cd83, .Remote => 0x8fb4e8, .Tag => 0xc99bd6 }
-            let tag = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(rgb(hex)), bg: .Some(rgb(0x2a2a2a)), radius: 4.0, pad: ui.Insets.xy(6.0, 2.0) })
+            let hue = match l.kind { .Head => k.warning_strong, .Local => k.diff_added, .Remote => k.link, .Tag => k.code_keyword }
+            let tag = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(hue), bg: .Some(k.raised), radius: 4.0, pad: ui.Insets.xy(6.0, 2.0) })
             v.text("l$i", l.name, tag)
         }
         v.text_box("subject", c.subject, .Fill, .Fixed(18.0), words)
@@ -400,11 +401,12 @@ priv fn commit_row(mut v: ui.View<Msg>, s: State, row: u64, wide: f32) {
 }
 
 priv fn details(mut v: ui.View<Msg>, s: State) {
-    let st = v.style(ui.Style { bg: .Some(rgb(0x1e1e1e)), pad: ui.Insets.xy(16.0, 12.0), border_w: 1.0, border: .Some(rgb(0x2a2a2a)), clip_children: true })
-    let title = ink(mut v, 15.0, ui.FACE_SEMIBOLD, 0xffffff)
-    let words = ink(mut v, 12.0, ui.FACE_REGULAR, 0xd3d3d3)
-    let quiet = ink(mut v, 12.0, ui.FACE_REGULAR, 0x959595)
-    let warn = ink(mut v, 12.0, ui.FACE_REGULAR, 0xe6b09b)
+    let k = s.look
+    let st = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(16.0, 12.0), border_w: 1.0, border: .Some(k.raised), clip_children: true })
+    let title = branchline.kit.ink(mut v, 15.0, ui.FACE_SEMIBOLD, k.text_strong)
+    let words = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.text_secondary)
+    let quiet = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.text_quiet)
+    let warn = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text)
     v.col("details", ui.Box { h: .Fixed(detail_height(s)), gap: 10.0, style: st }) { mut v =>
         let b = s.branch()
         v.row("top", ui.Box { h: .Fixed(24.0), gap: 10.0, align: .Center }) { mut v =>
@@ -414,17 +416,17 @@ priv fn details(mut v: ui.View<Msg>, s: State) {
         }
         v.row("actions", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
             if b is .Some(x) {
-                branchline.app.pill(mut v, "review", "Review", true, .Review)
-                branchline.app.pill(mut v, "checkout", "Check out", false, .Act(.Checkout))
+                branchline.kit.pill(mut v, k, "review", "Review", true, .Review)
+                branchline.kit.pill(mut v, k, "checkout", "Check out", false, .Act(.Checkout))
                 if x.remote.len() == 0 {
-                    branchline.app.pill(mut v, "pull", "Pull", false, .Act(.Pull))
-                    branchline.app.pill(mut v, "push", "Push", false, .Act(.Push))
-                    branchline.app.pill(mut v, "rename", "Rename", false, .Act(.Rename))
+                    branchline.kit.pill(mut v, k, "pull", "Pull", false, .Act(.Pull))
+                    branchline.kit.pill(mut v, k, "push", "Push", false, .Act(.Push))
+                    branchline.kit.pill(mut v, k, "rename", "Rename", false, .Act(.Rename))
                 }
-                branchline.app.pill(mut v, "create", "New branch", false, .Act(.Create))
+                branchline.kit.pill(mut v, k, "create", "New branch", false, .Act(.Create))
             }
             v.space()
-            branchline.app.pill(mut v, "fetch", "Fetch", false, .Act(.Fetch))
+            branchline.kit.pill(mut v, k, "fetch", "Fetch", false, .Act(.Fetch))
         }
         if b is .Some(x) && s.snap is .Some(snap) {
             v.scroll("places", ui.Box { h: .Fill }) { mut v =>
@@ -456,14 +458,15 @@ priv fn state_word(p: branchline.gitops.State) -> str {
 }
 
 priv fn dialog(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
     let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
-    let card = v.style(ui.Style { bg: .Some(rgb(0x202020)), radius: 10.0, border_w: 1.0, border: .Some(rgb(0x474747)), pad: ui.Insets.all(18.0), shadow_blur: 30.0, shadow_dy: 12.0, shadow_alpha: 0.5, clip_children: true })
-    let title = ink(mut v, 15.0, ui.FACE_SEMIBOLD, 0xffffff)
-    let words = ink(mut v, 12.5, ui.FACE_REGULAR, 0xd3d3d3)
-    let strong = ink(mut v, 12.5, ui.FACE_MEDIUM, 0xeeeeee)
-    let quiet = ink(mut v, 11.5, ui.FACE_REGULAR, 0x959595)
-    let warn = ink(mut v, 12.0, ui.FACE_REGULAR, 0xd5b978)
-    let bad = ink(mut v, 12.0, ui.FACE_REGULAR, 0xe6b09b)
+    let card = v.style(ui.Style { bg: .Some(k.inset), radius: 10.0, border_w: 1.0, border: .Some(k.highlight), pad: ui.Insets.all(18.0), shadow_blur: 30.0, shadow_dy: 12.0, shadow_alpha: 0.5, clip_children: true })
+    let title = branchline.kit.ink(mut v, 15.0, ui.FACE_SEMIBOLD, k.text_strong)
+    let words = branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_secondary)
+    let strong = branchline.kit.ink(mut v, 12.5, ui.FACE_MEDIUM, k.text_primary)
+    let quiet = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet)
+    let warn = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.warning_strong)
+    let bad = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text)
     v.stack("dialog", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
         if s.stage == .Naming { v.key(.Enter, ui.Mods {}, .NameDone) }
         v.key(.Escape, ui.Mods {}, if s.stage == .Running || s.stage == .Preparing { .Stop } else { .Close })
@@ -472,7 +475,7 @@ priv fn dialog(mut v: ui.View<Msg>, s: State) {
             v.col("panel", ui.Box { w: .Fixed(560.0), gap: 12.0, style: card }) { mut v =>
                 v.text("title", if s.request.branch.len() > 0 && s.request.action != .Fetch { "${verb(s.request.action)}: ${s.request.branch}" } else { verb(s.request.action) }, title)
                 if s.stage == .Naming {
-                    let box = v.style(ui.Style { bg: .Some(rgb(0x181818)), border_w: 1.0, border: .Some(rgb(0x585858)), radius: 5.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(rgb(0xeeeeee)) })
+                    let box = v.style(ui.Style { bg: .Some(k.canvas), border_w: 1.0, border: .Some(k.border_selected), radius: 5.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(k.text_primary) })
                     v.text("hint", if s.request.action == .Create { "Name for the new branch. Your files stay as they are." } else { "New name for this branch" }, words)
                     v.field("name", "Branch name", s.request.name, ui.FieldSpec { h: .Fixed(30.0), style: box, font: .Some(ui.Font.sized(12.5, ui.FACE_MONO)) }, { move t => .Name(move t) })
                 }
@@ -487,14 +490,14 @@ priv fn dialog(mut v: ui.View<Msg>, s: State) {
                                 v.text("to", to, quiet)
                                 v.text("moves", counts(r.incoming, r.outgoing), quiet)
                                 v.space()
-                                if s.request.action == .Push && p.rows.len() > 1 { branchline.app.pill(mut v, "skip", if r.skipped { "Include" } else { "Leave out" }, false, .Leave(r.path.clone())) }
+                                if s.request.action == .Push && p.rows.len() > 1 { branchline.kit.pill(mut v, k, "skip", if r.skipped { "Include" } else { "Leave out" }, false, .Leave(r.path.clone())) }
                             }
                             if r.publishes && !r.skipped { v.text_box("new", "Creates a new branch on the remote", .Fill, .Hug, warn) }
-                            for k in 0..r.warnings.len() { v.text_box("w$k", r.warnings[k], .Fill, .Hug, warn) }
-                            for k in 0..r.blockers.len() { v.text_box("b$k", r.blockers[k], .Fill, .Hug, bad) }
+                            for n in 0..r.warnings.len() { v.text_box("w$n", r.warnings[n], .Fill, .Hug, warn) }
+                            for n in 0..r.blockers.len() { v.text_box("b$n", r.blockers[n], .Fill, .Hug, bad) }
                             if r.choices.len() > 0 && r.destination is .None {
                                 v.row("remotes", ui.Box { gap: 8.0 }) { mut v =>
-                                    for k in 0..r.choices.len() { branchline.app.pill(mut v, "c$k", "Publish to ${r.choices[k]}", false, .Publish { path: r.path.clone(), remote: r.choices[k].clone() }) }
+                                    for c in 0..r.choices.len() { branchline.kit.pill(mut v, k, "c$c", "Publish to ${r.choices[c]}", false, .Publish { path: r.path.clone(), remote: r.choices[c].clone() }) }
                                 }
                             }
                         }
@@ -529,15 +532,15 @@ priv fn dialog(mut v: ui.View<Msg>, s: State) {
                     v.space()
                     match s.stage {
                         .Naming => {
-                            branchline.app.pill(mut v, "close", "Cancel", false, .Close)
-                            branchline.app.pill(mut v, "go", "Continue", true, .NameDone)
+                            branchline.kit.pill(mut v, k, "close", "Cancel", false, .Close)
+                            branchline.kit.pill(mut v, k, "go", "Continue", true, .NameDone)
                         }
-                        .Preparing | .Running => branchline.app.pill(mut v, "stop", if s.stopping { "Stopping" } else { "Stop" }, false, .Stop)
+                        .Preparing | .Running => branchline.kit.pill(mut v, k, "stop", if s.stopping { "Stopping" } else { "Stop" }, false, .Stop)
                         .Asking => {
-                            branchline.app.pill(mut v, "close", "Cancel", false, .Close)
-                            if s.plan is .Some(p) && p.ready { branchline.app.pill(mut v, "go", verb(s.request.action), true, .Confirm) }
+                            branchline.kit.pill(mut v, k, "close", "Cancel", false, .Close)
+                            if s.plan is .Some(p) && p.ready { branchline.kit.pill(mut v, k, "go", verb(s.request.action), true, .Confirm) }
                         }
-                        _ => branchline.app.pill(mut v, "close", "Close", false, .Close)
+                        _ => branchline.kit.pill(mut v, k, "close", "Close", false, .Close)
                     }
                 }
             }
@@ -547,7 +550,8 @@ priv fn dialog(mut v: ui.View<Msg>, s: State) {
 
 /// Draws the tab. The caller places the dialog above everything with [[overlay]].
 pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let panel = v.style(ui.Style { bg: .Some(rgb(0x1e1e1e)), pad: ui.Insets.xy(6.0, 0.0), clip_children: true })
+    let k = s.look
+    let panel = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(6.0, 0.0), clip_children: true })
     let pane = v.style(ui.Style { clip_children: true })
     if !s.typing() {
         v.key(.Char { ch: '/' }, ui.Mods {}, .Find)
@@ -560,10 +564,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.col("side", ui.Box { w: .Fixed(LIST_W), h: .Fill, style: panel }) { mut v =>
         v.row("find", ui.Box { h: .Fixed(FIND_H), align: .Center }) { mut v =>
             if s.finding || s.query.len() > 0 {
-                let box = v.style(ui.Style { bg: .Some(rgb(0x181818)), border_w: 1.0, border: .Some(rgb(0x585858)), radius: 5.0, pad: ui.Insets.xy(8.0, 6.0), color: .Some(rgb(0xeeeeee)) })
+                let box = v.style(ui.Style { bg: .Some(k.canvas), border_w: 1.0, border: .Some(k.border_selected), radius: 5.0, pad: ui.Insets.xy(8.0, 6.0), color: .Some(k.text_primary) })
                 v.field("query", "Find a branch", s.query, ui.FieldSpec { h: .Fixed(28.0), style: box, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }, { move t => .Query(move t) })
             } else {
-                let box = v.style(ui.Style { bg: .Some(rgb(0x242424)), hover_bg: .Some(rgb(0x2a2a2a)), radius: 5.0, pad: ui.Insets.xy(9.0, 6.0), color: .Some(rgb(0x959595)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+                let box = v.style(ui.Style { bg: .Some(k.surface), hover_bg: .Some(k.raised), radius: 5.0, pad: ui.Insets.xy(9.0, 6.0), color: .Some(k.text_quiet), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
                 v.button_box("open", "Find a branch   /", .Fill, .Fixed(28.0), box, .Find)
             }
         }
