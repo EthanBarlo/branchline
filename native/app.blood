@@ -229,6 +229,8 @@ pub fn State.show(mut s: State, move files: Vec<branchline.code.File>, repos: Ve
     let was = if s.selected < s.files.len() { s.files[s.selected].path.clone() } else { "" }
     let first = s.files.len() == 0
     let off = s.list.offset()
+    // How far the page is into the selected file, so files arriving above it don't push it away.
+    let within = if first { 0 } else { off - s.list.rows.top(s.starts[s.selected]) }
     let draft_path = if s.draft is .Some(d) && d.file < s.files.len() { s.files[d.file].path.clone() } else { "" }
     let old: Map<str, branchline.code.File> = Map.new()
     for f in std.mem.replace(mut s.files, []) { old.insert(f.path.clone(), f.clone()) }
@@ -264,7 +266,7 @@ pub fn State.show(mut s: State, move files: Vec<branchline.code.File>, repos: Ve
         if home is .Some(ix) { s.change_draft({ mut d => d.file = ix }) } else { s.finish() }
     }
     s.rebuild()
-    if found { let _ = s.list.scroll_to(off) } else if first || s.files.len() > 0 {
+    if found && (off > 0 || !partly) { if off > 0 { let _ = s.list.scroll_to(s.list.rows.top(s.starts[s.selected]) + within) }; s.reveal() } else if first || s.files.len() > 0 {
         let ix = for i in 0..s.listed.len() { if !s.files[s.listed[i]].reviewed { break s.listed[i] } } else { 0 }
         s.open_file(ix)
     }

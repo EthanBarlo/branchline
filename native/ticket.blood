@@ -1,0 +1,284 @@
+/// A review's Jira ticket: the button in the toolbar, choosing a ticket, its summary, and the bar
+/// around Jira's own page.
+namespace branchline.ticket
+
+pub const BAR_H: f32 = 46.0
+const EDGE: f32 = 28.0
+
+@derive(Copy, Eq, Show)
+pub enum Sheet { None, Pick, Summary, Page }
+
+pub enum Ask {
+    Suggest { account: str, query: str, seq: u64 }
+    Issue { account: str, key: str }
+    Save { review: str, choice: branchline.integrations.TicketChoice }
+    Open(str)
+    Act(branchline.jira_page.Act)
+}
+
+pub struct State {
+    pub look: branchline.theme.Look = branchline.theme.Look.night()
+    pub sheet: Sheet = .None
+    pub review: str = ""
+    pub branch: str = ""
+    pub choice: branchline.integrations.TicketChoice = branchline.integrations.TicketChoice {}
+    pub key: Option<str> = .None
+    pub link: Option<branchline.tickets.Link> = .None
+    /// The project's Jira account, if it has one with a token.
+    pub account: Option<branchline.remote.Connection> = .None
+    pub typed: str = ""
+    pub found: branchline.remote.Suggestions = branchline.remote.Suggestions {}
+    pub searching: bool = false
+    pub seq: u64 = 0
+    pub issue: Option<branchline.remote.Issue> = .None
+    pub problem: str = ""
+    /// Jira's page, while it is open.
+    pub session: Option<branchline.jira_page.Session> = .None
+    pub settings_wanted: bool = false
+    pub focus: Option<ui.Id> = .None
+    pub asks: Vec<Ask> = []
+}
+
+pub enum Msg {
+    /// The toolbar button.
+    Press
+    Pick
+    Typed(str)
+    Choose(str)
+    Use
+    Clear
+    Close
+    Browser
+    Page
+    Summary
+    Act(branchline.jira_page.Act)
+}
+
+/// Works out the ticket of the open review. `choice` is what is saved for it.
+pub fn State.turn(mut s: State, review: str, branch: str, last_branch: str, current: bool, choice: branchline.integrations.TicketChoice, settings: branchline.remote.ProjectSettings, accounts: Vec<branchline.remote.Connection>, base_url: str) {
+    let moved = review != s.review || branch != s.branch
+    s.review = review.clone()
+    s.branch = branch.clone()
+    s.choice = if current { branchline.tickets.settle(choice, branch, last_branch) } else { choice.clone() }
+    if current && s.choice != choice { s.asks.push(.Save { review: review.clone(), choice: s.choice.clone() }) }
+    s.account = .None
+    for a in accounts { if settings.jira_connection_id == .Some(a.id.clone()) && a.kind == .Jira { s.account = .Some(a.clone()) } }
+    s.key = branchline.tickets.ticket_of(s.choice.ticket, branch)
+    s.link = try { branchline.tickets.link(settings, accounts, base_url, s.key)? } catch { _ => .None }
+    if moved && s.sheet != .None { if s.sheet == .Page { s.page({ mut p => p.on_branch(branch) }) } else { s.sheet = .None } }
+}
+
+priv fn State.page(mut s: State, act: |mut branchline.jira_page.Session| -> ()) {
+    if std.mem.replace(mut s.session, .None) is .Some(taken) {
+        let p = move taken
+        act(mut p)
+        s.session = .Some(move p)
+    }
+}
+
+priv fn State.search(mut s: State) {
+    let .Some(a) = s.account else { return }
+    s.seq += 1
+    s.searching = true
+    s.asks.push(.Suggest { account: a.id.clone(), query: s.typed.trim().clone(), seq: s.seq })
+}
+
+priv fn State.show_summary(mut s: State) {
+    let .Some(a) = s.account else { return }
+    let .Some(key) = s.key else { return }
+    s.sheet = .Summary
+    s.issue = .None
+    s.problem = ""
+    s.asks.push(.Issue { account: a.id.clone(), key: key.clone() })
+}
+
+priv fn State.choose(mut s: State, ticket: branchline.integrations.Ticket) {
+    s.choice = branchline.integrations.TicketChoice { ticket: ticket.clone(), branch: .Some(s.branch.clone()) }
+    s.key = branchline.tickets.ticket_of(ticket, s.branch)
+    s.asks.push(.Save { review: s.review.clone(), choice: s.choice.clone() })
+}
+
+/// `site` is whether tickets open on Jira's own page rather than as a summary.
+pub fn on(mut s: State, move msg: Msg, site: bool, base: ui.Id) {
+    match move msg {
+        .Press => {
+            if s.account is .None {
+                if s.link is .Some(l) { s.asks.push(.Open(l.url.clone())) } else { s.settings_wanted = true }
+            } else if s.key is .None { on(mut s, .Pick, site, base) } else if site { on(mut s, .Page, site, base) } else { s.show_summary() }
+        }
+        .Pick => {
+            s.sheet = .Pick
+            s.typed = ""
+            s.problem = ""
+            s.found = branchline.remote.Suggestions {}
+            s.search()
+            s.focus = .Some(base.child("ticket").child("place").child("panel").child("query"))
+        }
+        .Typed(text) => { s.typed = move text; s.problem = ""; s.search() }
+        .Choose(key) => { s.choose(.Chosen { key: key.clone() }); s.sheet = .None; on(mut s, .Press, site, base) }
+        .Use => {
+            try { let t = branchline.tickets.typed(s.typed)?; s.choose(t); s.sheet = .None; if s.key is .Some(_) { on(mut s, .Press, site, base) } } catch { e => {
+                // Return on a search takes its first match.
+                if s.found.matches.len() > 0 { let key = s.found.matches[0].key.clone(); on(mut s, .Choose(move key), site, base) } else { s.problem = e.message }
+            } }
+        }
+        .Clear => if s.sheet == .Page { s.page({ mut p => p.set_ticket(.None) }) } else { s.choose(.Cleared); on(mut s, .Pick, site, base) }
+        .Close => if s.sheet == .Page { s.page({ mut p => p.close(false) }) } else { s.sheet = .None }
+        .Browser => if s.link is .Some(l) { s.asks.push(.Open(l.url.clone())) }
+        .Page => { s.sheet = .Page; s.session = .Some(branchline.jira_page.Session.new(s.key, s.branch)) }
+        .Summary => if s.sheet == .Page { s.page({ mut p => p.close(true) }) } else { s.show_summary() }
+        .Act(a) => s.asks.push(.Act(a))
+    }
+}
+
+pub fn State.suggested(mut s: State, seq: u64, found: branchline.remote.Suggestions, problem: str) {
+    if seq != s.seq { return }
+    s.searching = false
+    s.found = found.clone()
+    s.problem = problem.clone()
+}
+
+pub fn State.read(mut s: State, key: str, issue: Option<branchline.remote.Issue>, problem: str) {
+    if s.sheet != .Summary || s.key != .Some(key.clone()) { return }
+    s.issue = issue.clone()
+    s.problem = problem.clone()
+}
+
+/// Where Jira's page goes inside a window this big.
+pub fn page_rect(w: f32, h: f32) -> ui.Rect { ui.Rect.new(EDGE, EDGE + BAR_H, std.num.max(w - EDGE * 2.0, 100.0), std.num.max(h - EDGE * 2.0 - BAR_H, 100.0)) }
+
+pub fn State.target(s: State) -> Option<branchline.jira_page.Target> {
+    let .Some(a) = s.account else { return .None }
+    let .Some(l) = s.link else { return .None }
+    .Some(branchline.jira_page.Target { account: a.id.clone(), site: a.site_url.clone() ?? "", url: l.url.clone(), key: l.key.clone(), label: a.label.clone() })
+}
+
+// ---- Drawing ----
+
+/// The toolbar button. Nothing shows for a review with neither a ticket nor a Jira account.
+pub fn chip(s: State, mut v: ui.View<Msg>) {
+    if s.key is .None && s.account is .None { return }
+    branchline.kit.pill(mut v, s.look, "ticket", if s.key is .Some(k) { k.clone() } else { "Add ticket" }, false, .Press)
+}
+
+priv fn option_row(mut v: ui.View<Msg>, s: State, t: branchline.remote.Ticket, i: u64) { branchline.kit.item(mut v, s.look, "t$i", "${t.key}  ${t.title}", "", false, false, .Choose(t.key.clone())) }
+
+priv fn pick(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    let quiet = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet)
+    v.key(.Enter, ui.Mods {}, .Use)
+    branchline.kit.field(mut v, k, "query", "A ticket key, or words from its title", s.typed, { move t => .Typed(move t) })
+    let list = if s.typed.trim().len() > 0 { s.found.matches.clone() } else { s.found.recent.clone() }
+    v.text("head", if s.searching { "Asking Jira" } else if s.typed.trim().len() > 0 { "Matches" } else { "Recent" }, quiet)
+    v.scroll("list", ui.Box { h: .Fixed(260.0), gap: 1.0 }) { mut v =>
+        for i in 0..list.len() { option_row(mut v, s, list[i], i) }
+        if list.len() == 0 && !s.searching { v.text("none", if s.typed.trim().len() > 0 { "Nothing matches" } else { "No recent tickets" }, quiet) }
+    }
+    if s.problem.len() > 0 { v.text_box("problem", s.problem, .Fill, .Hug, branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text)) }
+    v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.space()
+        branchline.kit.button(mut v, k, "close", "Cancel", .Quiet, true, .Close)
+        branchline.kit.button(mut v, k, "use", "Use ticket", .Primary, s.typed.trim().len() > 0, .Use)
+    }
+}
+
+priv fn block(mut v: ui.View<Msg>, s: State, b: branchline.remote.Block, i: u64) {
+    let k = s.look
+    let (pt, face, ink) = match b.kind { .Heading => (14.0f32, ui.FACE_SEMIBOLD, k.text_primary), .Code => (12.0f32, ui.FACE_MONO, k.text_default), .Quote => (12.5f32, ui.FACE_REGULAR, k.text_muted), _ => (12.5f32, ui.FACE_REGULAR, k.text_default) }
+    if b.kind == .Rule { v.rect("r$i", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(k.interactive) }) }); return }
+    let mark = match b.kind { .Bullet => "\u{2022} ", .Numbered => "${b.number}. ", _ => "" }
+    let st = v.style(ui.Style { pad: ui.Insets { left: b.depth.to_f32() * 16.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+    v.col_at("b", i, ui.Box { w: .Fill, h: .Hug, style: st }) { mut v => v.text_box("t", "$mark${b.text}", .Fill, .Hug, branchline.kit.ink(mut v, pt, face, ink)) }
+}
+
+priv fn summary(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    v.scroll("text", ui.Box { h: .Fixed(380.0), gap: 9.0 }) { mut v =>
+        if s.issue is .Some(i) {
+            v.text_box("title", i.title, .Fill, .Hug, branchline.kit.ink(mut v, 16.0, ui.FACE_SEMIBOLD, k.text_strong))
+            for n in 0..i.description.len() { block(mut v, s, i.description[n], n) }
+            if i.description.len() == 0 { v.text("none", "No description", branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_faint)) }
+        } else { v.text_box("wait", if s.problem.len() > 0 { s.problem } else { "Reading the ticket" }, .Fill, .Hug, branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, if s.problem.len() > 0 { k.danger_text } else { k.text_muted })) }
+    }
+    v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        branchline.kit.button(mut v, k, "other", "Change ticket", .Quiet, true, .Pick)
+        v.space()
+        branchline.kit.button(mut v, k, "browser", "Open in browser", .Quiet, true, .Browser)
+        branchline.kit.button(mut v, k, "site", "Open in Jira", .Plain, true, .Page)
+        branchline.kit.button(mut v, k, "close", "Close", .Primary, true, .Close)
+    }
+}
+
+/// The frame around Jira's page. The page itself is a macOS web view the main loop places inside.
+priv fn site(mut v: ui.View<Msg>, s: State, p: branchline.jira_page.Session) {
+    let k = s.look
+    let quiet = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.text_quiet)
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if k.dark { 0.45 } else { 0.22 })), pad: ui.Insets.all(EDGE) })
+    v.stack("site", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Close)
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(k.jira_chrome_background), radius: 9.0, clip_children: true }) }) { mut v =>
+            v.row("bar", ui.Box { h: .Fixed(BAR_H), gap: 6.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) }) }) { mut v =>
+                branchline.kit.icon_button(mut v, k, "back", "chevron.left", "Back", false, .Act(.Back))
+                branchline.kit.icon_button(mut v, k, "on", "chevron.right", "Forward", false, .Act(.Forward))
+                branchline.kit.icon_button(mut v, k, "again", "arrow.clockwise", "Reload", false, .Act(.Reload))
+                if p.ticket is .Some(key) { branchline.kit.pill(mut v, k, "key", "$key  \u{00D7}", false, .Clear) }
+                v.text("where", if p.page.origin.len() > 0 { p.page.origin } else { "" }, quiet)
+                v.text("state", if p.page.loading { "Loading ${p.page.progress}%" } else { p.page.message }, quiet)
+                v.space()
+                branchline.kit.button(mut v, k, "reset", "Sign out of Jira", .Quiet, true, .Act(.ResetSignIn))
+                branchline.kit.button(mut v, k, "short", "Summary", .Quiet, true, .Summary)
+                branchline.kit.button(mut v, k, "browser", "Open in browser", .Quiet, true, .Browser)
+                branchline.kit.icon_button(mut v, k, "close", "xmark", "Close", false, .Close)
+            }
+            v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(k.canvas) }) }) { mut v => v.text("words", if p.problem.len() > 0 { p.problem } else if p.page.error.len() > 0 { p.page.error } else { p.words() }, quiet) }
+        }
+    }
+}
+
+pub fn overlay(s: State, mut v: ui.View<Msg>) {
+    match s.sheet {
+        .None => ()
+        .Pick => branchline.kit.dialog(mut v, s.look, "ticket", "Choose a Jira ticket", 560.0, .Close) { mut v => pick(mut v, s) }
+        .Summary => branchline.kit.dialog(mut v, s.look, "summary", s.key ?? "", 640.0, .Close) { mut v => summary(mut v, s) }
+        .Page => if s.session is .Some(p) { site(mut v, s, p) }
+    }
+}
+
+priv fn sample() -> State {
+    let s = State {}
+    let jira = branchline.remote.Connection { id: "j", kind: .Jira, label: "", email: "", account_id: "", display_name: "", site_url: .Some("https://acme.atlassian.net"), connected: true }
+    s.turn("r", "feature/app-7-x", "", true, branchline.integrations.TicketChoice {}, branchline.remote.ProjectSettings { jira_connection_id: .Some("j") }, [jira], "")
+    s
+}
+
+test "the branch names the ticket until another is chosen, and only on that branch" {
+    let s = sample()
+    assert s.key == .Some("APP-7") && s.link is .Some(l) && l.url == "https://acme.atlassian.net/browse/APP-7"
+    on(mut s, .Pick, true, ui.Id.none())
+    on(mut s, .Choose("OPS-1"), false, ui.Id.none())
+    assert s.key == .Some("OPS-1") && s.sheet == .Summary
+    let choice = s.choice.clone()
+    s.turn("r", "feature/APP-9", "feature/app-7-x", true, choice, branchline.remote.ProjectSettings {}, [], "")
+    assert s.key == .Some("APP-9") && s.sheet == .None
+}
+
+test "an old search answer can't replace a newer one" {
+    let s = sample()
+    on(mut s, .Pick, true, ui.Id.none())
+    on(mut s, .Typed("refund"), true, ui.Id.none())
+    s.suggested(1, branchline.remote.Suggestions { recent: [branchline.remote.Ticket { key: "A-1", title: "" }] }, "")
+    assert s.searching && s.found.recent.len() == 0
+    s.suggested(2, branchline.remote.Suggestions { matches: [branchline.remote.Ticket { key: "B-2", title: "Refund" }] }, "")
+    on(mut s, .Use, false, ui.Id.none())
+    assert s.key == .Some("B-2")
+}
+
+test "without an account the button opens the browser, or Settings when there is no address" {
+    let s = State {}
+    s.turn("r", "APP-1", "", false, branchline.integrations.TicketChoice {}, branchline.remote.ProjectSettings {}, [], "https://jira.example.com")
+    on(mut s, .Press, true, ui.Id.none())
+    assert s.asks.len() == 1 && s.asks[0] is .Open(u) && u == "https://jira.example.com/browse/APP-1"
+    s.turn("r", "APP-1", "", false, branchline.integrations.TicketChoice {}, branchline.remote.ProjectSettings {}, [], "")
+    on(mut s, .Press, true, ui.Id.none())
+    assert s.settings_wanted
+}

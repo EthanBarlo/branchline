@@ -1,0 +1,217 @@
+/// A pretend Bitbucket and Jira for demonstrations and end-to-end checks. It lives in memory, takes
+/// a little while over each request like the real one, and never touches the network.
+namespace branchline.demo
+
+const BRANCH: str = "feature/APP-142-refunds"
+const ME: str = "{11111111-0000-4000-8000-000000000001}"
+
+priv struct Pull { pr: branchline.remote.PullRequest, comments: Vec<branchline.remote.RemoteComment> = [], polls: u64 = 0 }
+
+pub struct World {
+    priv pulls: Vec<Pull> = []
+    /// `FOLDER:BRANCH` to its commit.
+    priv heads: Map<str, str> = Map.new()
+    priv files: Map<str, str> = Map.new()
+    priv changed: Map<str, Vec<branchline.remote.Changed>> = Map.new()
+    priv next: u64 = 40
+    /// How long each request takes.
+    priv wait_ms: u64 = 0
+    /// Every write, for tests to check.
+    pub writes: Vec<str> = []
+}
+
+priv fn id(c: str) -> str { let out = ""; for _i in 0..40 { out = "$out$c" }; out }
+
+pub fn repository(folder: str) -> branchline.remote.Mapping {
+    let slug = if folder == "." { "shop" } else { folder.replace("/", "-") }
+    branchline.remote.Mapping { relative_path: folder.clone(), workspace: "acme", repo_slug: slug }
+}
+
+pub fn settings() -> branchline.remote.ProjectSettings {
+    branchline.remote.ProjectSettings {
+        bitbucket_connection_id: .Some("demo-bitbucket"), jira_connection_id: .Some("demo-jira")
+        repositories: [repository("."), repository("services/payments"), repository("apps/web"), repository("docs")]
+    }
+}
+
+priv fn request(n: u64, folder: str, title: str, author: branchline.remote.Person, head: str) -> branchline.remote.PullRequest {
+    let r = repository(folder)
+    branchline.remote.PullRequest {
+        id: n, url: "https://bitbucket.org/acme/${r.repo_slug}/pull-requests/$n", repository: r, title: title.clone(), source_branch: BRANCH, target_branch: "main"
+        source_hash: head.clone(), target_hash: id("a"), author: author.clone(), reviewers: [branchline.remote.Person { id: ME, name: "You" }], state: "OPEN", merge_strategies: ["merge_commit"]
+        checks: .Some([branchline.remote.Check { name: "Tests", state: "SUCCESSFUL" }])
+    }
+}
+
+const REFUND_OLD: str = "import { ledger } from './ledger';\nimport type { Payment } from './types';\n\nexport async function refund(payment: Payment) {\n  await ledger.reverse(payment.id);\n  return { ok: true };\n}\n"
+const REFUND_NEW: str = "import { ledger } from './ledger';\nimport { notify } from './notify';\nimport type { Payment, Refund } from './types';\n\nconst LIMIT = 50_000;\n\n/** Sends money back, in full or in part. */\nexport async function refund(payment: Payment, amount = payment.amount): Promise<Refund> {\n  if (amount > payment.amount) throw new Error('A refund cannot exceed the payment.');\n  if (amount > LIMIT) await notify('finance', 'Large refund on ' + payment.id);\n  const entry = await ledger.reverse(payment.id, amount);\n  return { id: entry.id, amount, ok: true };\n}\n"
+const BUTTON_NEW: str = "export function RefundButton({ onRefund }: { onRefund: () => void }) {\n  return (\n    <button className=\"button-danger\" onClick={onRefund}>\n      Refund\n    </button>\n  );\n}\n"
+
+pub fn new_world(wait_ms: u64) -> World {
+    let w = World { wait_ms }
+    let ada = branchline.remote.Person { id: "{22222222-0000-4000-8000-000000000002}", name: "Ada" }
+    w.pulls.push(Pull { pr: request(31, ".", "APP-142 Partial refunds", ada.clone(), id("1")) })
+    w.pulls.push(Pull { pr: request(12, "services/payments", "APP-142 Refund part of a payment", ada, id("2")) })
+    for f in [(".", "1"), ("services/payments", "2"), ("apps/web", "3"), ("docs", "a")] {
+        let (folder, c) = f
+        w.heads.insert("$folder:$BRANCH", id(c))
+        w.heads.insert("$folder:main", id("a"))
+    }
+    w.changed.insert(".", [branchline.remote.Changed { status: "modified", old_path: .Some("CHANGELOG.md"), new_path: .Some("CHANGELOG.md"), added: 1, removed: 0 }])
+    w.changed.insert("services/payments", [branchline.remote.Changed { status: "modified", old_path: .Some("src/refund.ts"), new_path: .Some("src/refund.ts"), added: 11, removed: 5 }, branchline.remote.Changed { status: "added", new_path: .Some("src/notify.ts"), added: 3, removed: 0 }])
+    w.changed.insert("apps/web", [branchline.remote.Changed { status: "added", new_path: .Some("src/RefundButton.tsx"), added: 7, removed: 0 }])
+    w.files.insert("old:CHANGELOG.md", "# Changelog\n\n- Faster checkout\n")
+    w.files.insert("new:CHANGELOG.md", "# Changelog\n\n- Partial refunds\n- Faster checkout\n")
+    w.files.insert("old:src/refund.ts", REFUND_OLD.clone())
+    w.files.insert("new:src/refund.ts", REFUND_NEW.clone())
+    w.files.insert("new:src/notify.ts", "export async function notify(team: string, message: string) {\n  console.log(team + ': ' + message);\n}\n")
+    w.files.insert("new:src/RefundButton.tsx", BUTTON_NEW.clone())
+    w
+}
+
+priv fn failure(text: str, status: u64) -> branchline.remote.Failure { branchline.remote.Failure { message: text.clone(), status: .Some(status) } }
+
+/// Takes as long as a request would.
+priv fn travel(w: std.sync.Shared<std.sync.Mutex<World>>) needs { std.sys.Clock } {
+    let ms = std.sync.Shared.with_mutex(w, { mut x => x.wait_ms })
+    if ms > 0 { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+}
+
+priv fn find(x: World, folder: str, n: u64) -> Option<u64> { for i in 0..x.pulls.len() { if x.pulls[i].pr.id == n && x.pulls[i].pr.repository.relative_path == folder { return .Some(i) } }; .None }
+
+/// Changes one pull request and answers it.
+priv fn touch(w: std.sync.Shared<std.sync.Mutex<World>>, pr: branchline.remote.PullRequest, what: str, edit: |mut Pull| -> ()) -> branchline.remote.PullRequest needs { std.sys.Clock } fails { branchline.remote.Failure } {
+    travel(w)
+    let got = std.sync.Shared.with_mutex(w, { mut x =>
+        if what.len() > 0 { x.writes.push("$what ${pr.key()}") }
+        if find(x, pr.repository.relative_path, pr.id) is .Some(i) { edit(mut x.pulls[i]); Option<branchline.remote.PullRequest>.Some(x.pulls[i].pr.clone()) } else { Option<branchline.remote.PullRequest>.None }
+    })
+    if got is .Some(p) { p.clone() } else { fail failure("The pull request wasn't found.", 404) }
+}
+
+pub layer Bitbucket(w: std.sync.Shared<std.sync.Mutex<World>>): branchline.remote.Bitbucket needs { std.sys.Clock } {
+    fn open_pull_requests(account: str, repo: branchline.remote.Mapping) -> Vec<branchline.remote.PullRequest> fails { branchline.remote.Failure } {
+        travel(w)
+        std.sync.Shared.with_mutex(w, { mut x => [p.pr.clone() for p in x.pulls if p.pr.repository.relative_path == repo.relative_path && p.pr.state == "OPEN"] })
+    }
+    fn find_pull_requests(account: str, repo: branchline.remote.Mapping, branch: str, states: Vec<str>) -> Vec<branchline.remote.PullRequest> fails { branchline.remote.Failure } {
+        travel(w)
+        std.sync.Shared.with_mutex(w, { mut x => [p.pr.clone() for p in x.pulls if p.pr.repository.relative_path == repo.relative_path && p.pr.source_branch == branch && states.contains(p.pr.state)] })
+    }
+    fn pull_request(account: str, repo: branchline.remote.Mapping, id: u64, details: bool) -> branchline.remote.PullRequest fails { branchline.remote.Failure } {
+        travel(w)
+        let got = std.sync.Shared.with_mutex(w, { mut x => if find(x, repo.relative_path, id) is .Some(i) { Option<branchline.remote.PullRequest>.Some(x.pulls[i].pr.clone()) } else { Option<branchline.remote.PullRequest>.None } })
+        if got is .Some(p) { p.clone() } else { fail failure("The pull request wasn't found.", 404) }
+    }
+    fn create_pull_request(account: str, repo: branchline.remote.Mapping, source: str, target: str, title: str, description: str) -> branchline.remote.PullRequest fails { branchline.remote.Failure } {
+        travel(w)
+        std.sync.Shared.with_mutex(w, { mut x =>
+            x.next += 1
+            let p = request(x.next, repo.relative_path, title, branchline.remote.Person { id: ME, name: "You" }, x.heads.get_cloned("${repo.relative_path}:$source") ?? "")
+            x.writes.push("create ${p.key()}")
+            x.pulls.push(Pull { pr: p.clone() })
+            p
+        })
+    }
+    fn default_branch(account: str, repo: branchline.remote.Mapping) -> str fails { branchline.remote.Failure } { travel(w); "main" }
+    fn branch(account: str, repo: branchline.remote.Mapping, name: str) -> Option<str> fails { branchline.remote.Failure } { travel(w); std.sync.Shared.with_mutex(w, { mut x => x.heads.get_cloned("${repo.relative_path}:$name") }) }
+    fn merge_base(account: str, repo: branchline.remote.Mapping, source: str, target: str) -> str fails { branchline.remote.Failure } {
+        travel(w)
+        // Once merged, everything on the branch is in the target.
+        std.sync.Shared.with_mutex(w, { mut x => for p in x.pulls { if p.pr.repository.relative_path == repo.relative_path && p.pr.state == "MERGED" { break source.clone() } } else { id("a") } })
+    }
+    fn conflicts(account: str, repo: branchline.remote.Mapping, source: str, target: str) -> Vec<branchline.remote.Conflict> fails { branchline.remote.Failure } { travel(w); [] }
+    fn changes(account: str, repo: branchline.remote.Mapping, base: str, head: str) -> Vec<branchline.remote.Changed> fails { branchline.remote.Failure } {
+        travel(w)
+        if base == head { return [] }
+        std.sync.Shared.with_mutex(w, { mut x => x.changed.get_cloned(repo.relative_path) ?? [] })
+    }
+    fn file(account: str, repo: branchline.remote.Mapping, commit: str, path: str, limit: u64) -> branchline.remote.Raw fails { branchline.remote.Failure } {
+        travel(w)
+        let text = std.sync.Shared.with_mutex(w, { mut x => x.files.get_cloned("${if commit == id("a") { "old" } else { "new" }}:$path") ?? "" })
+        branchline.remote.Raw { bytes: .Some(std.bytes.of_str(text)), etag: "\"${text.len()}\"" }
+    }
+    fn meta(account: str, repo: branchline.remote.Mapping, commit: str, path: str) -> Option<branchline.remote.Meta> fails { branchline.remote.Failure } {
+        travel(w)
+        let size = std.sync.Shared.with_mutex(w, { mut x => (x.files.get_cloned("${if commit == id("a") { "old" } else { "new" }}:$path") ?? "").len() })
+        .Some(branchline.remote.Meta { size })
+    }
+    fn pointers(account: str, repo: branchline.remote.Mapping, commit: str) -> Vec<branchline.remote.Pointer> fails { branchline.remote.Failure } { travel(w); [] }
+    fn comments(account: str, pr: branchline.remote.PullRequest) -> Vec<branchline.remote.RemoteComment> fails { branchline.remote.Failure } {
+        travel(w)
+        std.sync.Shared.with_mutex(w, { mut x => if find(x, pr.repository.relative_path, pr.id) is .Some(i) { x.pulls[i].comments.clone() } else { [] } })
+    }
+    fn add_comment(account: str, pr: branchline.remote.PullRequest, comment: branchline.remote.Inline) -> branchline.remote.RemoteComment fails { branchline.remote.Failure } {
+        let n = std.sync.Shared.with_mutex(w, { mut x => x.next += 1; x.next })
+        let made = branchline.remote.RemoteComment { id: n, author_id: ME, body: comment.body.clone(), path: comment.path.clone(), from: comment.from, to: comment.to, start_from: comment.start_from, start_to: comment.start_to, url: "${pr.url}#comment-$n" }
+        let _ = touch(w, pr, "comment", { mut p => p.comments.push(made.clone()) })?
+        made
+    }
+    fn edit_comment(account: str, pr: branchline.remote.PullRequest, id: u64, body: str) -> branchline.remote.RemoteComment fails { branchline.remote.Failure } {
+        let out: Option<branchline.remote.RemoteComment> = .None
+        let _ = touch(w, pr, "edit", { mut p => for c in mut p.comments { if c.id == id { c.body = body.clone(); out = .Some(c.clone()) } } })?
+        if out is .Some(c) { c.clone() } else { fail failure("The comment wasn't found.", 404) }
+    }
+    fn delete_comment(account: str, pr: branchline.remote.PullRequest, id: u64) fails { branchline.remote.Failure } { let _ = touch(w, pr, "delete", { mut p => for c in mut p.comments { if c.id == id { c.deleted = true } } })? }
+    fn resolve_comment(account: str, pr: branchline.remote.PullRequest, id: u64, resolved: bool) fails { branchline.remote.Failure } { let _ = touch(w, pr, "resolve", { mut p => for c in mut p.comments { if c.id == id { c.resolved = resolved } } })? }
+    fn approve(account: str, pr: branchline.remote.PullRequest) fails { branchline.remote.Failure } { let _ = touch(w, pr, "approve", { mut p => p.pr.participants = [branchline.remote.Participant { id: ME, approved: true }] })? }
+    fn request_changes(account: str, pr: branchline.remote.PullRequest) fails { branchline.remote.Failure } { let _ = touch(w, pr, "request-changes", { mut p => p.pr.participants = [branchline.remote.Participant { id: ME, approved: false, changes_requested: .Some(true) }] })? }
+    fn merge(account: str, pr: branchline.remote.PullRequest) -> branchline.remote.Merged fails { branchline.remote.Failure } {
+        let _ = touch(w, pr, "merge", { mut p => p.polls = 0 })?
+        branchline.remote.Merged { task: .Some("task-${pr.id}") }
+    }
+    fn merge_status(account: str, pr: branchline.remote.PullRequest, task: str) -> branchline.remote.Task fails { branchline.remote.Failure } {
+        let ended = false
+        let _ = touch(w, pr, "", { mut p => { p.polls += 1; if p.polls > 1 { p.pr.state = "MERGED"; p.pr.merge_commit = .Some(id("9")); ended = true } } })?
+        if ended { .Success } else { .Pending }
+    }
+    fn check_write(account: str, repo: branchline.remote.Mapping) fails { branchline.remote.Failure } { travel(w) }
+    fn push_login(account: str) -> branchline.remote.Login fails { branchline.remote.Failure } { branchline.remote.Login { email: "you@example.com", token: "not-a-token" } }
+}
+
+/// Deletes the pretend branches when a merge cleans up.
+pub layer Pointers(w: std.sync.Shared<std.sync.Mutex<World>>): branchline.pointers.Pointers needs { std.sys.Clock } {
+    fn identity(repo_path: str, halt: std.sync.Atomic<bool>) -> branchline.pointers.Identity fails { branchline.remote.Failure } { fail branchline.remote.Failure.new("The demonstration has no submodules.") }
+    fn prepare(plan: branchline.pointers.Plan, login: branchline.remote.Login, halt: std.sync.Atomic<bool>) -> str fails { branchline.remote.Failure } { fail branchline.remote.Failure.new("The demonstration has no submodules.") }
+    fn push(plan: branchline.pointers.Plan, commit: str, login: branchline.remote.Login, halt: std.sync.Atomic<bool>) fails { branchline.remote.Failure } { fail branchline.remote.Failure.new("The demonstration has no submodules.") }
+    fn delete_branch(tip: branchline.pointers.Tip, login: branchline.remote.Login, halt: std.sync.Atomic<bool>) fails { branchline.remote.Failure } {
+        travel(w)
+        let at = "${tip.repository.relative_path}:${tip.branch}"
+        std.sync.Shared.with_mutex(w, { mut x => x.writes.push("delete-branch $at"); let _ = x.heads.remove(at) })
+    }
+}
+
+pub fn accounts() -> Vec<branchline.remote.Connection> {
+    [
+        branchline.remote.Connection { id: "demo-bitbucket", kind: .Bitbucket, label: "Work", email: "you@example.com", account_id: ME, display_name: "You", connected: true }
+        branchline.remote.Connection { id: "demo-jira", kind: .Jira, label: "Work", email: "you@example.com", account_id: "you", display_name: "You", site_url: .Some("https://acme.atlassian.net"), connected: true }
+    ]
+}
+
+pub layer Accounts(): branchline.accounts.Accounts {
+    fn list() -> Vec<branchline.remote.Connection> { accounts() }
+    fn problem() -> str { "" }
+    fn save(input: branchline.accounts.Input) -> branchline.remote.Connection fails { branchline.remote.Failure } { fail branchline.remote.Failure.new("Accounts can't be added in the demonstration.") }
+    fn verify(id: str) -> branchline.remote.Connection fails { branchline.remote.Failure } { for a in accounts() { if a.id == id { return a.clone() } }; fail branchline.remote.Failure.new("That account is gone.") }
+    fn disconnect(id: str) fails { branchline.remote.Failure } {}
+    fn login(id: str) -> branchline.remote.Login fails { branchline.remote.Failure } { fail branchline.remote.Failure.new("The demonstration has no tokens.") }
+    fn call(id: str, call: branchline.net.Call) -> branchline.net.Answer fails { branchline.remote.Failure } { fail branchline.remote.Failure.new("The demonstration makes no requests.") }
+}
+
+pub layer Jira(w: std.sync.Shared<std.sync.Mutex<World>>): branchline.remote.Jira needs { std.sys.Clock } {
+    fn issue(account: str, key: str) -> branchline.remote.Issue fails { branchline.remote.Failure } {
+        travel(w)
+        branchline.remote.Issue { key: key.clone(), title: "Let support refund part of a payment", url: "https://acme.atlassian.net/browse/$key", description: [
+            branchline.remote.Block { kind: .Paragraph, text: "Support can only refund a whole payment today, so small mistakes mean charging again." }
+            branchline.remote.Block { kind: .Heading, text: "Done when" }
+            branchline.remote.Block { kind: .Bullet, text: "An amount can be chosen, up to what was paid" }
+            branchline.remote.Block { kind: .Bullet, text: "Finance hears about refunds over 500" }
+        ] }
+    }
+    fn suggest(account: str, query: str) -> branchline.remote.Suggestions fails { branchline.remote.Failure } {
+        travel(w)
+        let all: Vec<branchline.remote.Ticket> = [branchline.remote.Ticket { key: "APP-142", title: "Let support refund part of a payment" }, branchline.remote.Ticket { key: "APP-139", title: "Receipts show the wrong currency" }, branchline.remote.Ticket { key: "OPS-77", title: "Rotate the payment provider's keys" }]
+        if query.trim().len() == 0 { return branchline.remote.Suggestions { recent: all } }
+        branchline.remote.Suggestions { matches: [t.clone() for t in all if branchline.app.matches("${t.key} ${t.title}", query)] }
+    }
+}

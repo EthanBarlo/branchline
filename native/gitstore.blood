@@ -1,0 +1,471 @@
+/// The Git tab's working half. A [[Desk]] lives on the Git thread, answers what the tab asks, and
+/// keeps three files in the app's data folder: the last known branches, a receipt of every action,
+/// and how each project's branch list was left.
+namespace branchline.gitstore
+
+const STATUS_FILE: str = "git-status-cache.json"
+const WORK_FILE: str = "git-workflow.json"
+const VIEW_FILE: str = "git-view.json"
+/// How often the remotes are asked while the project is open.
+pub const FETCH_NS: u64 = 300_000_000_000
+/// Commits in the first page of a history, and in the later ones.
+const PAGE: u64 = 200
+const NEXT_PAGE: u64 = 1000
+
+/// Whether the remotes should be asked again: straight away in a project that was just opened, then
+/// every five minutes. Ask when the window gets focus as well as on a timer. `last` is when the last
+/// fetch started, whether or not it worked, on the same clock as `now`.
+pub fn fetch_due(now: u64, last: Option<u64>, active: bool) -> bool {
+    if !active { return false }
+    match last { .Some(at) => now >= at + FETCH_NS, .None => true }
+}
+
+// ---- What the tab asks and hears ---------------------------------------------------------------
+
+/// Work for the Git thread.
+pub enum Ask {
+    /// Turn to a project: its id, and its folder.
+    Open { project: str, root: str }
+    Status
+    Fetch
+    /// History of the repositories in `folders`, of one branch unless `branch` is empty. `count`
+    /// commits come back first; `tag` comes back with them.
+    History { folders: Vec<str>, branch: str, remote: str, count: u64, tag: u64 }
+    More { tag: u64 }
+    Preview(branchline.gitops.Request)
+    Run(branchline.gitops.Preview)
+    /// The user looked at the uncertain results.
+    Acknowledge
+    Remember(View)
+}
+
+/// Whether this may be cut short to let the user's next action start. The others are quick, or
+/// would leave something out.
+pub fn Ask.yields(a: Ask) -> bool { a is .Status | .Fetch | .Preview(_) | .Run(_) }
+
+pub enum News {
+    /// The project's last known state, ready before Git has been read. `now` is in Unix seconds and
+    /// `zone` in seconds east of UTC.
+    Opened { view: View, snap: Option<branchline.gitops.Snapshot>, unsure: Option<Receipt>, note: str, now: i64, zone: i64 }
+    /// `done` is false while some repositories are still being read.
+    Status { snap: branchline.gitops.Snapshot, done: bool }
+    /// Reading ended with nothing new, or was cut short.
+    Settled { now: i64, zone: i64 }
+    Fetched
+    Commits { page: Vec<branchline.gitops.Commit>, more: bool, first: bool, problems: Vec<str>, tag: u64 }
+    Planned(branchline.gitops.Preview)
+    Step(branchline.gitops.Progress)
+    Ended(branchline.gitops.Outcome)
+    /// Results Git couldn't confirm, or `.None` once there are none.
+    Unsure(Option<Receipt>)
+    Trouble(str)
+}
+
+/// How a project's branch list was left.
+@derive(Eq, std.Json)
+pub struct View {
+    /// Keys of branches and folders, as [[branchline.gittab.branch_key]] makes them.
+    pub favourites: Vec<str> = []
+    pub folded: Vec<str> = []
+    pub picked: str = ""
+}
+
+// ---- What is saved -----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Phase { Running, Completed, Failed, Cancelled, Interrupted }
+
+/// One action: what it set out to do in each repository, and how that ended.
+pub struct Receipt {
+    pub action: branchline.gitops.Action
+    pub phase: Phase
+    pub started: str
+    pub rows: Vec<Step>
+}
+
+pub struct Step {
+    pub row: branchline.gitops.Row
+    pub state: branchline.gitops.State
+    pub message: str
+}
+
+/// Whether Git couldn't confirm part of it.
+pub fn Receipt.unsure(r: Receipt) -> bool { for s in r.rows { if s.state == .Unknown { return true } }; false }
+
+@derive(std.Json)
+priv struct SavedTarget { r: str, b: str, @std.Json(omit_empty: true) c: Option<str> }
+
+@derive(std.Json)
+priv struct SavedStep {
+    path: str
+    directory: str
+    level: u64
+    branch: Option<str>
+    head: Option<str>
+    source: Option<SavedTarget>
+    destination: Option<SavedTarget>
+    also: Option<SavedTarget>
+    url: str
+    track: bool
+    settings: str
+    state: branchline.gitops.State
+    message: str
+}
+
+@derive(std.Json)
+priv struct SavedReceipt { action: branchline.gitops.Action, phase: Phase, started: str, rows: Vec<SavedStep> }
+
+@derive(std.Json)
+priv struct SavedFetch { at: str, error: str }
+
+@derive(std.Json)
+priv struct SavedWork {
+    @std.Json(default: true) operations: Map<str, SavedReceipt>
+    /// By repository folder.
+    @std.Json(default: true) fetched: Map<str, SavedFetch>
+}
+
+@derive(std.Json)
+priv struct SavedRepository {
+    path: str
+    directory: str
+    level: u64
+    branch: Option<str>
+    head: Option<str>
+    remotes: Vec<str>
+    changes: u64
+    pointers: Vec<str>
+    hold: str
+    error: str
+    fetched: str
+    fetch_error: str
+}
+
+/// Short names, because a big project has thousands of these.
+@derive(std.Json)
+priv struct SavedPlace {
+    r: u64
+    c: str
+    @std.Json(omit_empty: true) here: Option<bool>
+    @std.Json(omit_empty: true) up: Option<SavedTarget>
+    @std.Json(omit_empty: true) push: Option<SavedTarget>
+    @std.Json(omit_empty: true) i: Option<u64>
+    @std.Json(omit_empty: true) o: Option<u64>
+}
+
+@derive(std.Json)
+priv struct SavedBranch { n: str, @std.Json(omit_empty: true) r: str, p: Vec<SavedPlace> }
+
+/// A project's branches as last seen. For showing only: every action reads Git again.
+@derive(std.Json)
+priv struct SavedStatus { root: str, repositories: Vec<SavedRepository>, branches: Vec<SavedBranch> }
+
+priv fn hex(id: Option<git.Oid>) -> Option<str> { match id { .Some(x) => .Some(x.to_hex()), .None => .None } }
+
+priv fn oid(text: Option<str>) -> Option<git.Oid> { match text { .Some(x) => git.Oid.try_from_hex(x), .None => .None } }
+
+priv fn pack(t: Option<branchline.gitops.Target>) -> Option<SavedTarget> {
+    match t { .Some(x) => .Some(SavedTarget { r: x.remote.clone(), b: x.branch.clone(), c: hex(x.commit) }), .None => .None }
+}
+
+priv fn unpack(t: Option<SavedTarget>) -> Option<branchline.gitops.Target> {
+    match t { .Some(x) => .Some(branchline.gitops.Target { remote: x.r.clone(), branch: x.b.clone(), commit: oid(x.c) }), .None => .None }
+}
+
+priv fn save_status(root: str, s: branchline.gitops.Snapshot) -> SavedStatus {
+    let out = SavedStatus { root: root.clone(), repositories: [], branches: Vec.with_capacity(s.branches.len()) }
+    for r in s.repositories {
+        out.repositories.push(SavedRepository {
+            path: r.path.clone(), directory: r.directory.clone(), level: r.level, branch: r.branch.clone(), head: hex(r.head), remotes: r.remotes.clone(), changes: r.changes
+            pointers: r.pointers.clone(), hold: r.hold.clone(), error: r.error.clone(), fetched: r.fetched.clone(), fetch_error: r.fetch_error.clone()
+        })
+    }
+    for b in s.branches {
+        let places: Vec<SavedPlace> = []
+        for p in b.places { places.push(SavedPlace { r: p.repository, c: p.commit.to_hex(), here: if p.current { .Some(true) } else { .None }, up: pack(p.upstream), push: pack(p.push), i: p.incoming, o: p.outgoing }) }
+        out.branches.push(SavedBranch { n: b.name.clone(), r: b.remote.clone(), p: move places })
+    }
+    out
+}
+
+priv fn load_status(s: SavedStatus) -> branchline.gitops.Snapshot {
+    let out = branchline.gitops.Snapshot { repositories: [], branches: Vec.with_capacity(s.branches.len()) }
+    for r in s.repositories {
+        out.repositories.push(branchline.gitops.Repository {
+            path: r.path.clone(), directory: r.directory.clone(), level: r.level, branch: r.branch.clone(), head: oid(r.head), remotes: r.remotes.clone(), changes: r.changes
+            pointers: r.pointers.clone(), hold: r.hold.clone(), error: r.error.clone(), fetched: r.fetched.clone(), fetch_error: r.fetch_error.clone()
+        })
+    }
+    for b in s.branches {
+        let places: Vec<branchline.gitops.Place> = []
+        for p in b.p {
+            let .Some(commit) = git.Oid.try_from_hex(p.c) else { continue }
+            let (i, o) = (p.i ?? 0, p.o ?? 0)
+            places.push(branchline.gitops.Place { repository: p.r, commit, current: p.here ?? false, upstream: unpack(p.up), push: unpack(p.push), incoming: p.i, outgoing: p.o, diverged: i > 0 && o > 0 })
+        }
+        if !places.is_empty() { out.branches.push(branchline.gitops.Branch { name: b.n.clone(), remote: b.r.clone(), places: move places }) }
+    }
+    out
+}
+
+priv fn save_receipt(r: Receipt) -> SavedReceipt {
+    let out = SavedReceipt { action: r.action, phase: r.phase, started: r.started.clone(), rows: [] }
+    for s in r.rows {
+        let w = s.row
+        out.rows.push(SavedStep {
+            path: w.path.clone(), directory: w.directory.clone(), level: w.level, branch: w.branch.clone(), head: hex(w.head), source: pack(w.source), destination: pack(w.destination)
+            also: pack(w.also), url: w.url.clone(), track: w.track, settings: w.settings.clone(), state: s.state, message: s.message.clone()
+        })
+    }
+    out
+}
+
+/// A receipt from an earlier run. What was running then is uncertain now.
+priv fn load_receipt(r: SavedReceipt) -> Receipt {
+    let cut = r.phase == .Running
+    let out = Receipt { action: r.action, phase: if cut { .Interrupted } else { r.phase }, started: r.started.clone(), rows: [] }
+    for s in r.rows {
+        let row = branchline.gitops.Row {
+            path: s.path.clone(), directory: s.directory.clone(), level: s.level, branch: s.branch.clone(), head: oid(s.head), source: unpack(s.source), destination: unpack(s.destination)
+            also: unpack(s.also), url: s.url.clone(), track: s.track, settings: s.settings.clone()
+        }
+        let lost = cut && s.state == .Running
+        out.rows.push(Step { row: move row, state: if lost { .Unknown } else { s.state }, message: if lost { "This was interrupted. Check its result before trying again." } else { s.message.clone() } })
+    }
+    out
+}
+
+/// Replaces a file whole: a crash leaves the old one or the new one.
+priv fn write_file(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { return }
+    std.sys.Fs.make_dir_all(dir)?
+    let file = std.sys.AtomicFile.create(std.path.join(dir, name), 0o600)?
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(file, text)?
+        .None
+    } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail e.clone()
+    }
+    std.sys.AtomicFile.commit_with(move file, .Some(.Ordered))?
+}
+
+priv fn read_file(dir: str, name: str) -> str needs { std.sys.Fs } { if dir.is_empty() { "" } else { std.sys.Fs.read_text(std.path.join(dir, name)) catch { _ => "" } } }
+
+// ---- The desk ----------------------------------------------------------------------------------
+
+/// Answers the tab's questions, one at a time, for whichever project was opened last.
+pub struct Desk {
+    priv env: branchline.gitops.Env
+    priv dir: str
+    priv project: str
+    priv root: str
+    priv reader: branchline.gitops.Reader
+    /// Git has been read since the project was opened.
+    priv read: bool
+    priv history: Option<branchline.gitops.History>
+    priv statuses: Map<str, SavedStatus>
+    priv receipts: Map<str, Receipt>
+    priv fetched: Map<str, branchline.gitops.Fetched>
+    priv views: Map<str, View>
+    priv note: str
+}
+
+/// Loads what was saved in `dir`, the app's data folder. Never fails: a damaged list of branches is
+/// read from Git again, and damaged receipts are kept aside and reported when a project opens. With an
+/// empty `dir` nothing is read or written.
+pub fn Desk.open(env: branchline.gitops.Env, dir: str) -> Desk needs { std.sys.Fs } {
+    let d = Desk {
+        env: env.clone(), dir: dir.clone(), project: "", root: "", reader: branchline.gitops.Reader.new(env, ""), read: false, history: .None
+        statuses: std.json.decode<Map<str, SavedStatus>>(read_file(dir, STATUS_FILE)) ?? Map.new(), views: std.json.decode<Map<str, View>>(read_file(dir, VIEW_FILE)) ?? Map.new()
+        receipts: Map.new(), fetched: Map.new(), note: ""
+    }
+    if dir.is_empty() { return d }
+    let saved = try { std.json.decode<SavedWork>(std.sys.Fs.read_text(std.path.join(dir, WORK_FILE))?)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return d
+        std.sys.IoError { kind: .NotDir, .. } => return d
+        _ => {
+            let path = std.path.join(dir, WORK_FILE)
+            let _ = try std.sys.Fs.rename(path, "$path.damaged")
+            d.note = "The record of earlier Git actions couldn't be read, so it was kept at $path.damaged. If an action was interrupted, check its repositories yourself."
+            return d
+        }
+    }
+    saved.operations.for_each { k, r => d.receipts.insert(k.clone(), load_receipt(r)) }
+    saved.fetched.for_each { k, f => d.fetched.insert(k.clone(), branchline.gitops.Fetched { at: f.at.clone(), error: f.error.clone() }) }
+    d
+}
+
+/// Writes the receipts and fetch times. Returns whether they are safely on disk.
+priv fn Desk.save_work(d: Desk) -> bool needs { std.sys.Fs } {
+    let out = SavedWork { operations: Map.new(), fetched: Map.new() }
+    d.receipts.for_each { k, r => out.operations.insert(k.clone(), save_receipt(r)) }
+    d.fetched.for_each { k, f => out.fetched.insert(k.clone(), SavedFetch { at: f.at.clone(), error: f.error.clone() }) }
+    (try write_file(d.dir, WORK_FILE, std.json.encode(out))) is .Ok(_)
+}
+
+priv fn Desk.save_status(mut d: Desk) needs { std.sys.Fs } {
+    d.statuses.insert(d.project.clone(), save_status(d.root, d.reader.snapshot()))
+    // Only for showing something sooner next time, so a failure costs nothing.
+    let _ = try write_file(d.dir, STATUS_FILE, std.json.encode(d.statuses))
+}
+
+/// The receipt with results Git couldn't confirm in any repository of this project, whichever
+/// project it was run from.
+priv fn Desk.unsure(d: Desk) -> Option<Receipt> {
+    let dirs = [r.directory.clone() for r in d.reader.snapshot().repositories]
+    for key in d.receipts.keys() {
+        if d.receipts.get_view(key) is .Some(r) { for s in r.rows { if s.state == .Unknown && (key == d.project || dirs.contains(s.row.directory)) { return .Some(r.to_owned()) } } }
+    }
+    .None
+}
+
+/// Asks Git about results that weren't confirmed. Nothing is ever run again.
+priv fn Desk.reconcile(mut d: Desk) needs { std.sys.Fs, std.sys.Process } {
+    if d.unsure() is .None { return }
+    let dirs = [r.directory.clone() for r in d.reader.snapshot().repositories if r.error.is_empty()]
+    let changed = false
+    for key in d.receipts.keys() {
+        let .Some(r) = d.receipts.get_cloned(key) else { continue }
+        for s in mut r.rows {
+            if s.state != .Unknown || !dirs.contains(s.row.directory) { continue }
+            let (state, message) = branchline.gitops.recheck(d.env, r.action, s.row)
+            if state != .Unknown { s.state = state; s.message = message.clone(); changed = true }
+        }
+        d.receipts.insert(key.clone(), move r)
+    }
+    if changed { let _ = d.save_work() }
+}
+
+priv fn clock() -> (i64, i64) needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    (t.ns / 1_000_000_000, std.sys.Clock.zone_offset(t) ?? 0)
+}
+
+/// Reads the project and tells the tab. `ask` looks up uncertain results even if nothing changed.
+priv fn Desk.look(mut d: Desk, ask: bool, halt: () -> bool, tell: News -> ()) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let first = !d.read
+    let got = d.reader.status(first, halt, { s => tell(.Status { snap: s.clone(), done: false }) })
+    if !halt() {
+        d.read = true
+        if got is .Some(s) {
+            tell(.Status { snap: s.clone(), done: true })
+            d.save_status()
+        } else if first { tell(.Status { snap: d.reader.snapshot(), done: true }) }
+        if got is .Some(_) || first || ask { d.reconcile(); tell(.Unsure(d.unsure())) }
+    }
+    let (now, zone) = clock()
+    tell(.Settled { now, zone })
+}
+
+/// Answers `ask`. `tell` hears the answer, in one or more parts, before this returns. When `halt`
+/// returns `true`, reads and network calls stop; a local change already under way finishes.
+pub fn Desk.answer(mut d: Desk, ask: Ask, halt: () -> bool, tell: News -> ()) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match ask {
+        .Open { project, root } => {
+            d.project = project.clone()
+            d.root = std.path.resolve(root) catch { _ => root.clone() }
+            d.reader = branchline.gitops.Reader.new(d.env, d.root)
+            d.reader.fetches = d.fetched.clone()
+            d.read = false
+            d.history = .None
+            let known = d.statuses.get_view(project) is .Some(s) && s.root == d.root
+            if known && d.statuses.get_view(project) is .Some(s) { d.reader.seed(load_status(s)) }
+            let (now, zone) = clock()
+            tell(.Opened { view: d.views.get_cloned(project) ?? View {}, snap: if known { .Some(d.reader.snapshot()) } else { .None }, unsure: d.unsure(), note: std.mem.replace(mut d.note, ""), now, zone })
+        }
+        .Status => d.look(false, halt, tell)
+        .Fetch => {
+            d.reader.fetch(branchline.store.now(), halt, { p, s =>
+                tell(.Step(p.clone()))
+                if s is .Some(x) { tell(.Status { snap: x.clone(), done: false }) }
+            })
+            d.fetched = d.reader.fetches.clone()
+            let _ = d.save_work()
+            d.save_status()
+            tell(.Fetched)
+            d.look(true, halt, tell)
+        }
+        .History { folders, branch, remote, count, tag } => {
+            let h = branchline.gitops.History.across(folders, branch, remote)
+            let page = h.page(std.num.max(count, PAGE), halt)
+            tell(.Commits { page: move page, more: h.more(), first: true, problems: h.problems.clone(), tag })
+            d.history = .Some(move h)
+        }
+        .More { tag } => {
+            let .Some(open) = std.mem.replace(mut d.history, .None) else { tell(.Commits { page: [], more: false, first: false, problems: [], tag }); return }
+            let h = move open
+            let page = h.page(NEXT_PAGE, halt)
+            tell(.Commits { page: move page, more: h.more(), first: false, problems: h.problems.clone(), tag })
+            d.history = .Some(move h)
+        }
+        .Preview(request) => {
+            let plan = branchline.gitops.preview(d.env, d.root, request, halt, { p => tell(.Step(p.clone())) })
+            if !plan.fetches.is_empty() && !halt() {
+                let now = branchline.store.now()
+                for i in 0..plan.rows.len() { d.reader.note_fetch(plan.rows[i].directory, now, plan.fetches[i]) }
+                d.fetched = d.reader.fetches.clone()
+                let _ = d.save_work()
+            }
+            d.reconcile()
+            if d.unsure() is .Some(r) {
+                plan.rows[0].blockers.push("Check the uncertain results of the last action first, then say so below the history.")
+                plan.ready = false
+                tell(.Unsure(.Some(r.clone())))
+            }
+            tell(.Planned(move plan))
+        }
+        .Run(plan) => {
+            tell(.Ended(d.run(plan, halt, tell)))
+            d.look(true, halt, tell)
+        }
+        .Acknowledge => {
+            let dirs = [r.directory.clone() for r in d.reader.snapshot().repositories]
+            for key in d.receipts.keys() {
+                let .Some(r) = d.receipts.get_cloned(key) else { continue }
+                for s in mut r.rows {
+                    if s.state == .Unknown && (key == d.project || dirs.contains(s.row.directory)) { s.state = .Failed; s.message = "Checked by you. Prepare a new preview to try again." }
+                }
+                d.receipts.insert(key.clone(), move r)
+            }
+            if !d.save_work() { tell(.Trouble("That couldn't be saved, so it will be asked again next time.")) }
+            tell(.Unsure(d.unsure()))
+        }
+        .Remember(view) => {
+            d.views.insert(d.project.clone(), view.clone())
+            let _ = try write_file(d.dir, VIEW_FILE, std.json.encode(d.views))
+        }
+    }
+}
+
+/// Runs a plan with a receipt: each step is on disk before Git starts it, so an interruption at any
+/// point is noticed next time.
+priv fn Desk.run(mut d: Desk, plan: branchline.gitops.Preview, halt: () -> bool, tell: News -> ()) -> branchline.gitops.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if d.unsure() is .Some(_) { return branchline.gitops.Outcome { end: .Refused, message: "Check the uncertain results of the last action first." } }
+    let before = d.receipts.get_cloned(d.project)
+    let receipt = Receipt { action: plan.request.action, phase: .Running, started: branchline.store.now(), rows: [] }
+    for r in plan.rows { receipt.rows.push(Step { row: r.clone(), state: .Pending, message: "" }) }
+    let env = d.env.clone()
+    let started = false
+    // Set in one callback and read in the other.
+    let stuck = std.sync.Atomic.new(false)
+    let out = branchline.gitops.run(env, plan, { => stuck.load(.Relaxed) || halt() }, { p =>
+        for s in mut receipt.rows { if s.row.path == p.path { s.state = p.state; s.message = p.message.clone() } }
+        d.receipts.insert(d.project.clone(), receipt.clone())
+        if !d.save_work() && p.state == .Running { stuck.store(true, .Relaxed) }
+        started = true
+        tell(.Step(p.clone()))
+    })
+    if stuck.load(.Relaxed) {
+        out.message = "What was about to happen couldn't be written down first, so it was stopped. Check that the disk isn't full."
+    }
+    if !started { return out }
+    for i in 0..std.num.min(out.rows.len(), receipt.rows.len()) { receipt.rows[i].state = out.rows[i].state; receipt.rows[i].message = out.rows[i].message.clone() }
+    receipt.phase = match out.end { .Completed => .Completed, .Failed => .Failed, _ => .Cancelled }
+    let touched = for r in out.rows { if r.state is .Done | .Failed | .Unknown { break true } } else { false }
+    let _ = d.receipts.remove(d.project)
+    if touched { d.receipts.insert(d.project.clone(), move receipt) } else if move before is .Some(b) { d.receipts.insert(d.project.clone(), move b) }
+    let _ = d.save_work()
+    out
+}

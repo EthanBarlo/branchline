@@ -86,6 +86,13 @@ pub struct State {
     pub project: str = ""
     pub view: branchline.app.State
     pub git: branchline.gittab.State
+    pub cloud: branchline.cloud.State = branchline.cloud.State {}
+    pub settings: branchline.settings.State = branchline.settings.State {}
+    pub ticket: branchline.ticket.State = branchline.ticket.State {}
+    /// The open project or review changed, so `cloud` needs what is saved about it.
+    pub recall: bool = false
+    /// Milliseconds since 1970, kept up by the main loop.
+    pub ms: u64 = 0
     /// The open project's branches, and the one checked out: empty when none is.
     pub branches: Vec<str> = []
     pub head: str = ""
@@ -117,6 +124,9 @@ pub struct State {
 pub enum Msg {
     View(branchline.app.Msg)
     Git(branchline.gittab.Msg)
+    Cloud(branchline.cloud.Msg)
+    Settings(branchline.settings.Msg)
+    Ticket(branchline.ticket.Msg)
     Resize { w: f32, h: f32 }
     Tick
     Refresh
@@ -150,7 +160,6 @@ pub enum Msg {
     ProjectDone
     RemoveProject(str)
     RemoveReview(str)
-    Theme(branchline.store.Theme)
     Import(bool)
     Dismiss
     Slow
@@ -181,7 +190,7 @@ priv fn State.name(s: State) -> str {
 }
 
 /// Whether single letters are text rather than shortcuts.
-priv fn State.busy(s: State) -> bool { !(s.sheet is .None) || s.picker is .Some(_) || s.view.typing() || s.view.menu is .Some(_) }
+priv fn State.busy(s: State) -> bool { !(s.sheet is .None) || s.cloud.sheet != .None || s.ticket.sheet != .None || s.picker is .Some(_) || s.view.typing() || s.view.menu is .Some(_) }
 
 // ---- Opening things ----
 
@@ -215,6 +224,7 @@ priv fn State.turn(mut s: State, review: str) {
         s.view.restore(move page)
         break
     }
+    s.recall = true
     s.ask(false)
 }
 
@@ -303,6 +313,9 @@ pub fn State.dress(mut s: State) {
     s.look = branchline.theme.Look.of(dark)
     s.view.look = s.look
     s.git.look = s.look
+    s.cloud.look = s.look
+    s.settings.look = s.look
+    s.ticket.look = s.look
 }
 
 pub fn State.prefs(s: State) -> Prefs {
@@ -448,9 +461,12 @@ priv fn State.forget_gone(mut s: State) {
 
 priv fn State.remove_project(mut s: State, id: str) {
     s.view.finish()
+    let reviews: Vec<str> = []
+    for r in s.view.data.reviews { if r.project_id == id && r.remote == .Some(true) { reviews.push(r.id.clone()) } }
     try { let _ = branchline.store.remove_project(mut s.view.data, id)? } catch { e => { s.problem = e.message; return } }
     s.view.dirty = true
     s.sheet = .None
+    s.cloud.asks.push(.ForgetProject { project: id.clone(), reviews: move reviews })
     s.forget_gone()
     if id != s.project { return }
     if s.view.data.projects.len() > 0 { let next = s.view.data.projects[0].id.clone(); s.open_project(next, "") } else {
@@ -483,9 +499,25 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .View(m) => {
             let copies = m is .Copy
+            if m is .Delete(id) { s.cloud.deleting(id, s.view) }
             branchline.app.on(mut s.view, move m, root.child("body").child("view"))
             s.copied = copies
+            if std.mem.replace(mut s.view.moved, .None) is .Some(g) {
+                let id = std.mem.replace(mut s.view.moving, "")
+                s.cloud.move_lines(id, g, mut s.view)
+            }
         }
+        .Cloud(m) => {
+            if m is .Show(_) { s.sheet = .None; s.view.finish() }
+            branchline.cloud.on(mut s.cloud, move m, mut s.view)
+        }
+        .Ticket(m) => {
+            s.view.finish()
+            branchline.ticket.on(mut s.ticket, move m, s.view.data.settings.jira_ticket_view == .Website, ui.key("root"))
+            if std.mem.replace(mut s.ticket.focus, .None) is .Some(id) { cmds.focus(id) }
+            if std.mem.replace(mut s.ticket.settings_wanted, false) { s.go(.Settings); let _ = branchline.settings.on(mut s.settings, .Go(.Jira), mut s.view.data, s.ms) }
+        }
+        .Settings(m) => { if branchline.settings.on(mut s.settings, move m, mut s.view.data, s.ms) { s.view.dirty = true }; s.dress() }
         .Git(m) => {
             // The tab sits in the body; its dialogs sit directly under the root.
             let over = m is .Act(_)
@@ -501,7 +533,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.git.resize(body)
         }
         .Tick => s.ask(true)
-        .Refresh => if s.page == .Git { s.enter_git() } else { s.view.finish(); s.ask(false) }
+        .Refresh => if s.page == .Git { s.enter_git() } else if s.view.remote { s.view.finish(); s.cloud.refresh(s.view) } else { s.view.finish(); s.ask(false) }
         .Go(page) => s.go(page)
         .Back => s.travel(false)
         .Forward => s.travel(true)
@@ -571,19 +603,71 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .RemoveProject(id) => s.remove_project(id)
         .RemoveReview(id) => {
-            let project = s.project.clone()
-            try { if branchline.store.remove_review(mut s.view.data, id)? { s.view.dirty = true } } catch { e => { s.problem = e.message; return } }
             s.sheet = .None
-            s.shown = ""
-            s.turn(branchline.store.current_id(project))
-            s.forget_gone()
+            if id == s.view.review && s.cloud.state is .Some(state) && branchline.closed.removal_problem(state) is .Some(why) { s.problem = why.clone(); return }
+            s.drop_review(id)
         }
-        .Theme(t) => { if branchline.store.set_theme(mut s.view.data, t) { s.view.dirty = true }; s.dress() }
         .Slow => s.slow = s.loading
         .Dismiss => { s.problem = ""; s.view.problem = "" }
         .Import(yes) => { s.offered = true; s.import = yes }
     }
     if std.mem.replace(mut s.view.focus, .None) is .Some(id) { cmds.focus(id) }
+    if s.view.remote && s.view.dirty { s.cloud.place(s.view) }
+    s.follow_cloud()
+}
+
+/// Does what a Bitbucket dialog or answer left for the window: opens or removes reviews.
+pub fn State.follow_cloud(mut s: State) {
+    if s.view.remote { s.notices = s.cloud.notices() }
+    if std.mem.replace(mut s.cloud.settings_wanted, false) { s.go(.Settings); let _ = branchline.settings.on(mut s.settings, .Go(.Bitbucket), mut s.view.data, s.ms) }
+    if std.mem.replace(mut s.cloud.opened, .None) is .Some(o) { s.open_remote(o) }
+    for id in std.mem.replace(mut s.cloud.gone, []) { s.drop_review(id) }
+}
+
+priv fn State.open_remote(mut s: State, o: branchline.inbox.Opened) {
+    match o {
+        .Again { review } => { s.leave(); s.page = .Review; s.turn(review) }
+        .New { name, feature, target, state } => {
+            let id = s.take_id()
+            let project = s.project.clone()
+            let now = s.view.now.clone()
+            try { let _ = branchline.store.add_review(mut s.view.data, id, project, feature, .Some(target.clone()), .Some(name.clone()), false, now)? } catch { e => { s.problem = e.message; return } }
+            for r in mut s.view.data.reviews { if r.id == id { r.remote = .Some(true) } }
+            s.view.dirty = true
+            s.leave()
+            s.page = .Review
+            s.turn(id)
+            s.recall = false
+            s.cloud.asks.push(.Put { review: id.clone(), state: state.clone() })
+            s.cloud.turn_review(id, .Some(state.clone()))
+            s.cloud.refresh(s.view)
+        }
+    }
+}
+
+priv fn State.ticket_branch(s: State) -> str {
+    let (_, feature, current, _) = s.pair()
+    if current && s.known { s.head.clone() } else { feature }
+}
+
+/// Whether the ticket button still speaks of another review or branch.
+pub fn State.ticket_moved(s: State) -> bool { s.ticket.review != s.view.review || s.ticket.branch != s.ticket_branch() }
+
+/// Brings the ticket button up to date. `choice` is what is saved for the open review.
+pub fn State.turn_ticket(mut s: State, choice: branchline.integrations.TicketChoice) {
+    let (_, feature, current, _) = s.pair()
+    s.ticket.turn(s.view.review, s.ticket_branch(), feature, current, choice, s.cloud.settings, s.cloud.accounts, s.view.data.settings.jira_base_url)
+}
+
+/// Removes a saved review, and shows Current if it was the open one.
+priv fn State.drop_review(mut s: State, id: str) {
+    let remote = branchline.store.review(s.view.data, id) is .Some(r) && r.remote == .Some(true)
+    let open = id == s.view.review
+    if open { s.view.finish() }
+    try { if branchline.store.remove_review(mut s.view.data, id)? { s.view.dirty = true } } catch { e => { s.problem = e.message; return } }
+    if remote { s.cloud.asks.push(.Forget(id.clone())) }
+    if open { s.shown = ""; let project = s.project.clone(); s.turn(branchline.store.current_id(project)) }
+    s.forget_gone()
 }
 
 /// Reviews a branch from the Git tab: Current when it is checked out, otherwise a saved review.
@@ -649,14 +733,17 @@ priv fn bar(mut v: ui.View<Msg>, s: State) {
         let title = match branchline.store.review(s.view.data, s.view.review) { .Some(r) => r.name.clone(), .None => "" }
         branchline.kit.chooser(mut v, k, "review", if title.len() > 34 { "${title[0..ui.edit_snap(title, 0, title.len(), 32)]}\u{2026}" } else { title }, .Hug, false, true, .OpenPicker { what: .Review, x: 42.0, y, wide: 440.0 })
         branchline.kit.icon_button(mut v, k, "new", "plus", "Review another branch", false, .NewReview)
+        branchline.kit.icon_button(mut v, k, "requests", "arrow.triangle.pull", "Pull requests", false, .Cloud(.Show(.Requests)))
         if current { branchline.kit.chooser(mut v, k, "target", if base.len() > 0 { base } else { "Choose a target branch" }, .Hug, true, s.branches.len() > 0, .OpenPicker { what: .Target, x: 200.0, y, wide: 420.0 }) }
         else { v.text("base", base, branchline.kit.ink(mut v, 12.0, ui.FACE_MONO, k.text_muted)) }
         v.text("arrow", "\u{2190}", quiet)
         v.text("feature", if feature.len() > 0 { feature } else if s.known { "No branch checked out" } else { "" }, branchline.kit.ink(mut v, 12.0, ui.FACE_MONO, k.text_default))
-        v.text("scope", if s.view.remote { "Bitbucket" } else if working { "with local edits" } else { "commits only" }, quiet)
+        v.scope("ticket", { move m: branchline.ticket.Msg => .Ticket(move m) }, { mut v => branchline.ticket.chip(s.ticket, mut v) })
+        if !s.view.remote { v.text("scope", if working { "with local edits" } else { "commits only" }, quiet) }
         if s.loading && s.slow { v.text("busy", "Reading\u{2026}", quiet) }
         if s.notices.len() > 0 { branchline.kit.pill(mut v, k, "notices", if s.notices.len() == 1 { "1 notice" } else { "${s.notices.len()} notices" }, false, .Show(.Notices)) }
         v.space()
+        if s.view.remote { v.scope("cloud", { move m: branchline.cloud.Msg => .Cloud(move m) }, { mut v => branchline.cloud.bar(s.cloud, mut v) }) }
         if s.view.files.len() > 0 { v.text("count", "+${s.view.added}  \u{2212}${s.view.removed}", branchline.kit.ink(mut v, 11.5, ui.FACE_TABULAR_MONO, k.text_quiet)) }
         let open = s.view.unresolved()
         branchline.kit.pill(mut v, k, "feedback", if open > 0 { "Feedback $open" } else { "Feedback" }, s.view.panel, .View(.Panel))
@@ -798,6 +885,8 @@ priv fn sheet(mut v: ui.View<Msg>, s: State) {
         .Menu => branchline.kit.popup(mut v, k, "menu", s.w - 250.0, TABS_H + BAR_H - 4.0, 240.0, .Close) { mut v =>
             branchline.kit.item(mut v, k, "project", "Project settings", "", false, false, .Show(.Project { id: s.project.clone(), name: match branchline.store.project(s.view.data, s.project) { .Some(p) => p.name.clone(), .None => "" } }))
             branchline.kit.item(mut v, k, "repos", "Repositories", "", false, false, .Show(.Repositories))
+            branchline.kit.item(mut v, k, "links", "Accounts and repositories", "", false, false, .Cloud(.Show(.Project)))
+            branchline.kit.item(mut v, k, "clean", "Clean up finished reviews", "", false, false, .Cloud(.Show(.Cleanup)))
             branchline.kit.item(mut v, k, "help", "How Branchline works", "", false, false, .Show(.Help))
             if !s.is_current() { branchline.kit.item(mut v, k, "delete", "Delete this review", "", false, true, .Show(.RemoveReview(s.view.review.clone()))) }
         }
@@ -827,20 +916,6 @@ priv fn sheet(mut v: ui.View<Msg>, s: State) {
     }
 }
 
-priv fn settings(mut v: ui.View<Msg>, s: State) {
-    let k = s.look
-    v.col("settings", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: v.style(ui.Style { bg: .Some(k.canvas), pad: ui.Insets.xy(40.0, 32.0) }) }) { mut v =>
-        v.text("title", "Settings", branchline.kit.ink(mut v, 20.0, ui.FACE_SEMIBOLD, k.text_strong))
-        v.text("look", "Appearance", branchline.kit.ink(mut v, 13.0, ui.FACE_SEMIBOLD, k.text_primary))
-        v.row("themes", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
-            let now = s.view.data.settings.theme
-            branchline.kit.pill(mut v, k, "system", "System", now == .System, .Theme(.System))
-            branchline.kit.pill(mut v, k, "light", "Light", now == .Light, .Theme(.Light))
-            branchline.kit.pill(mut v, k, "dark", "Dark", now == .Dark, .Theme(.Dark))
-        }
-    }
-}
-
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let k = s.look
     v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(k.canvas) }) }) { mut v =>
@@ -857,7 +932,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Go(.Settings))
             for i in 0..std.num.min(s.view.data.projects.len(), 9) { v.key(.Char { ch: '1' + i.to_u32() }, ui.Mods { cmd: true }, .Project(s.view.data.projects[i].id.clone())) }
             tabs(mut v, s)
-            if s.page == .Settings { settings(mut v, s); return }
+            if s.page == .Settings { v.row("page", ui.Box { h: .Fill }) { mut v => v.scope("settings", { move m: branchline.settings.Msg => .Settings(move m) }, { mut v => branchline.settings.draw(s.settings, s.view.data, mut v) }) }; return }
             if s.project.len() == 0 {
                 message(mut v, s, "Add a project to start reviewing", "Choose the folder of a Git repository on this Mac.") { mut v =>
                     branchline.kit.button(mut v, k, "add", "Choose a folder", .Primary, true, .AddProject)
@@ -892,6 +967,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         if s.page == .Git { v.scope("git", { move m: branchline.gittab.Msg => .Git(move m) }, { mut v => branchline.gittab.overlay(s.git, mut v) }) }
         if s.page == .Review { v.scope("view", { move m: branchline.app.Msg => .View(move m) }, { mut v => branchline.app.overlay(s.view, mut v) }) }
+        if s.page != .Settings { v.scope("cloud", { move m: branchline.cloud.Msg => .Cloud(move m) }, { mut v => branchline.cloud.overlay(s.cloud, mut v) }) }
+        if s.page == .Review { v.scope("ticket", { move m: branchline.ticket.Msg => .Ticket(move m) }, { mut v => branchline.ticket.overlay(s.ticket, mut v) }) }
         sheet(mut v, s)
         if s.picker is .Some(p) { picker(mut v, s, p) }
     }

@@ -1,8 +1,8 @@
 /// The module behind the Git tab: branches and history across a repository and its submodules, and
 /// the safe Git actions. Reads happen in this process; writes run the user's own `git`, so their
 /// credentials, SSH setup and hooks apply. An action is a `preview`, then a `run` of that preview,
-/// which checks everything again first. Nothing here forces a push, deletes a branch, stashes,
-/// resets, rebases or merges a diverged history. Run one action at a time per project.
+/// which checks everything again first. Nothing here overwrites a remote branch, stashes, resets,
+/// rebases or merges a diverged history. Run one action at a time per project.
 namespace branchline.gitops
 
 /// How many `git` processes run at once.
@@ -21,6 +21,8 @@ const MAX_DEPTH: u64 = 24
 const SLOP: u64 = 64
 /// `git` checks a bigger tree than this faster, on several threads.
 const SMALL_TREE: u64 = 2_000
+/// The least time between two early looks at a project still being read.
+const EARLY_NS: u64 = 80_000_000
 const NONE: u64 = 18_446_744_073_709_551_615
 
 // ---- What a project looks like ----------------------------------------------------------------
@@ -45,6 +47,9 @@ pub struct Repository {
     pub hold: str = ""
     /// Why this repository can't be read at all.
     pub error: str = ""
+    /// When its remotes were last fetched, and why the last try failed. Counts are as old as that.
+    pub fetched: str = ""
+    pub fetch_error: str = ""
 }
 
 pub fn Repository.clean(r: Repository) -> bool { r.error.is_empty() && r.changes == 0 }
@@ -99,12 +104,39 @@ pub fn Branch.incoming(b: Branch) -> Option<u64> { total(b.places, true) }
 /// Commits to push, summed over the repositories where that is known.
 pub fn Branch.outgoing(b: Branch) -> Option<u64> { total(b.places, false) }
 
+@derive(Eq)
 pub struct Snapshot {
     /// The root first, then submodules, parents before children.
     pub repositories: Vec<Repository>
-    /// Local branches by name, then remote ones.
+    /// Local branches, then each remote's, both in [[tree_order]].
     pub branches: Vec<Branch>
+    /// Changes when a branch, tag or checkout does, and so when history has to be read again.
+    pub refs: str = ""
+    /// Repositories still being read. What is shown for them is from an earlier time.
+    pub pending: Vec<str> = []
 }
+
+/// Orders names as a tree: at each level folders come before branches, ignoring letter case.
+pub fn tree_order(a: str, b: str) -> std.Ordering {
+    let level: u64 = 0
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a.byte(i) != b.byte(i) { break }
+        if a.byte(i) == '/' { level = i + 1 }
+    }
+    let x = std.bytes.find_byte(a, level, a.len(), '/')
+    let y = std.bytes.find_byte(b, level, b.len(), '/')
+    let (deep_a, deep_b) = (x < a.len(), y < b.len())
+    if deep_a != deep_b { return if deep_a { .Less } else { .Greater } }
+    for i in 0..std.num.min(x, y) - level {
+        let (p, q) = (lower(a.byte(level + i)), lower(b.byte(level + i)))
+        if p != q { return p.cmp(q) }
+    }
+    if x != y { return x.cmp(y) }
+    a.cmp(b)
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
 // ---- Running git ------------------------------------------------------------------------------
 
@@ -534,13 +566,25 @@ priv fn Config.every(c: Config, key: str) -> Vec<str> {
     out
 }
 
-/// The settings of one branch, for noticing when they change.
-priv fn Config.branch(c: Config, name: str) -> str {
+priv fn Config.remotes(c: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in c.all {
+        if e.0.starts_with("remote.") && e.0.ends_with(".url") && e.0.len() > 11 {
+            let name = e.0[7..e.0.len() - 4].clone()
+            if !out.contains(name) { out.push(move name) }
+        }
+    }
+    out
+}
+
+/// Stands for the settings of one branch, to notice when they change. Empty when it has none.
+priv fn Config.mark(c: Config, name: str) -> str {
     let prefix = "branch.$name."
     let lines: Vec<str> = []
     for e in c.all { if e.0.starts_with(prefix) { lines.push("${e.0[prefix.len()..e.0.len()].clone()}=${e.1}") } }
+    if lines.is_empty() { return "" }
     lines.sort()
-    std.text.join(lines, "\n")
+    std.enc.hex_32(std.crypto.sha256(std.text.join(lines, "\n")))
 }
 
 /// A submodule recorded in the index.
@@ -557,7 +601,14 @@ priv struct Core {
     links: Vec<Link>
     /// Files in the index, or `NONE` when only `git` can read it.
     files: u64
+    /// Counts from an earlier read, and those used by this one.
+    old: Map<Pair, (u64, u64)>
+    pairs: Map<Pair, (u64, u64)>
 }
+
+/// Two commits whose counts are known. They never change, because commits don't.
+@derive(Copy, Eq, Hash)
+priv struct Pair { a: git.Oid, b: git.Oid }
 
 @derive(Copy, Eq)
 priv enum Look {
@@ -678,7 +729,7 @@ priv fn open_core(mut info: Repository, env: Vec<str>) -> Core needs { std.sys.F
         if std.sys.Fs.exists(std.path.join(repo.git_dir, marker))? { info.hold = "Finish the current merge, rebase, cherry-pick or bisect yourself first." }
     }
     let (links, files) = read_links(repo, mut store, info.head, env)?
-    Core { repo: move repo, store: move store, graph: Graph.new(), refs: move refs, tips: move tips, config: Config.parse(""), links: move links, files }
+    Core { repo: move repo, store: move store, graph: Graph.new(), refs: move refs, tips: move tips, config: Config.parse(""), links: move links, files, old: Map.new(), pairs: Map.new() }
 }
 
 /// `open_core`, with a failure worded for the user.
@@ -724,18 +775,8 @@ priv fn read(root: str, look: Look, env: Vec<str>, halt: () -> bool) -> Project 
             if look != .Skip { let _ = pool.add(status_job(dir)); jobs.push((at, true)) }
             match move try_core(mut p.infos[at], env) {
                 .Ok(core) => {
-                    if look == .Show && core.files < SMALL_TREE && looks_clean(core.repo) { pool.drop(files) }
-                    for l in core.links {
-                        let path = if p.infos[at].path == "." { l.path.clone() } else { "${p.infos[at].path}/${l.path}" }
-                        let child = Repository { path: move path, directory: "$dir/${l.path}", level: p.infos[at].level + 1 }
-                        match place(base, child.directory, p.infos) {
-                            .Ok(real) => child.directory = real.clone()
-                            .Err(why) => child.error = why.clone()
-                        }
-                        if child.level > MAX_DEPTH { child.error = "Submodules are nested too deeply." }
-                        p.infos.push(move child)
-                        p.parent.push(at)
-                    }
+                    if look == .Show && core.files < SMALL_TREE && glance(core.repo) == .Some("") { pool.drop(files) }
+                    add_children(mut p.infos, mut p.parent, at, core.links, base)
                     p.slot[at] = p.cores.len()
                     p.cores.push(move core)
                 }
@@ -752,32 +793,51 @@ priv fn read(root: str, look: Look, env: Vec<str>, halt: () -> bool) -> Project 
             p.infos[ix].changes = count_changes(done.1.out, p.cores[p.slot[ix]].links)
         } else {
             let c = Config.parse(done.1.out)
-            for e in c.all {
-                if e.0.starts_with("remote.") && e.0.ends_with(".url") && e.0.len() > 11 {
-                    let name = e.0[7..e.0.len() - 4].clone()
-                    if !p.infos[ix].remotes.contains(name) { p.infos[ix].remotes.push(move name) }
-                }
-            }
+            p.infos[ix].remotes = c.remotes()
             p.cores[p.slot[ix]].config = move c
         }
     }
     pool.close()
-    // A submodule checked out at another commit than its parent records.
-    for i in 1..p.infos.len() {
-        let up = p.parent[i]
-        for l in p.cores[p.slot[up]].links {
-            let path = if p.infos[up].path == "." { l.path.clone() } else { "${p.infos[up].path}/${l.path}" }
-            if path == p.infos[i].path && p.infos[i].head is .Some(h) && h != l.commit { p.infos[up].pointers.push(l.path.clone()) }
-        }
-    }
+    for i in 0..p.infos.len() { if p.slot[i] != NONE { note_pointers(mut p.infos, p.parent, i, p.cores[p.slot[i]].links) } }
     p
 }
 
-/// Whether the working files are certainly unchanged. Global ignore rules, line-ending conversion
-/// and filters aren't understood here, so `false` only means `git` has to be asked.
-priv fn looks_clean(repo: git.Repo) -> bool needs { std.sys.Fs } {
+/// A submodule's path from the root of the project.
+priv fn below(parent: str, path: str) -> str { if parent == "." { path.clone() } else { "$parent/$path" } }
+
+priv fn add_children(mut infos: Vec<Repository>, mut parent: Vec<u64>, at: u64, links: Vec<Link>, base: str) needs { std.sys.Fs } {
+    for l in links {
+        let child = Repository { path: below(infos[at].path, l.path), directory: "${infos[at].directory}/${l.path}", level: infos[at].level + 1 }
+        match place(base, child.directory, infos) {
+            .Ok(real) => child.directory = real.clone()
+            .Err(why) => child.error = why.clone()
+        }
+        if child.level > MAX_DEPTH { child.error = "Submodules are nested too deeply." }
+        infos.push(move child)
+        parent.push(at)
+    }
+}
+
+/// Notes the submodules of `infos[up]` checked out at another commit than it records.
+priv fn note_pointers(mut infos: Vec<Repository>, parent: Vec<u64>, up: u64, links: Vec<Link>) {
+    let moved: Vec<str> = []
+    for i in 1..infos.len() {
+        if parent[i] != up { continue }
+        for l in links { if below(infos[up].path, l.path) == infos[i].path && infos[i].head is .Some(h) && h != l.commit { moved.push(l.path.clone()) } }
+    }
+    infos[up].pointers = move moved
+}
+
+/// What the working files look like from here: empty when they are certainly unchanged. Global
+/// ignore rules, line-ending conversion and filters aren't understood here, so anything else only
+/// means `git` has to be asked, or was asked before if the answer hasn't changed.
+priv fn glance(repo: git.Repo) -> Option<str> needs { std.sys.Fs } {
     let options = git.status.Options { recurse_untracked_dirs: false, ..git.status.Options.default() }
-    try { git.status.status(repo, options)?.is_empty() } catch { _ => false }
+    let all = try { git.status.status(repo, options)? } catch { _ => return .None }
+    if all.is_empty() { return .Some("") }
+    let b = std.bytes.Bytes.new()
+    for e in all { b.push_str(std.text.show(e)); b.push_byte('\n') }
+    .Some(std.enc.hex_32(std.crypto.sha256(b.view_of())))
 }
 
 // ---- Branches ---------------------------------------------------------------------------------
@@ -826,7 +886,12 @@ priv fn route(c: Core, name: str) -> (Option<Target>, Option<Target>) {
 }
 
 priv fn Core.counts(mut c: Core, a: git.Oid, b: git.Oid) -> Option<(u64, u64)> needs { std.sys.Fs } {
-    try { .Some(c.graph.counts(mut c.store, a, b)?) } catch { _ => .None }
+    if a == b { return .Some((0, 0)) }
+    let pair = Pair { a, b }
+    if c.pairs.get_cloned(pair) is .Some(n) { return .Some(n) }
+    let n = c.old.get_cloned(pair) ?? (try { c.graph.counts(mut c.store, a, b)? } catch { _ => return .None })
+    c.pairs.insert(pair, n)
+    .Some(n)
 }
 
 /// Splits `origin/feature/x` at the remote's name, which may itself hold a slash.
@@ -856,50 +921,331 @@ priv fn local_place(mut c: Core, ix: u64, name: str, commit: git.Oid, current: b
     place
 }
 
-/// The repositories of a project and every branch in them, with incoming and outgoing commits.
-/// Uses what was last fetched and never touches the network. `halt` returning `true` gives up.
-pub fn status(env: Env, root: str, halt: () -> bool) -> Snapshot needs { std.sys.Fs, std.sys.Process } {
-    let p = read(root, .Show, env.vars, halt)
+/// When a repository's remotes were last fetched, and why the last try failed.
+@derive(Eq, Show, std.Json)
+pub struct Fetched { pub at: str = "", pub error: str = "" }
+
+/// One repository as it was last read: what is shown for it, and what makes it out of date.
+priv struct Kept {
+    /// Files and folders that change whenever a ref, the index or a setting does.
+    watch: Vec<(str, Option<std.sys.Stat>)>
+    repo: git.Repo
+    info: Repository
+    links: Vec<Link>
+    files: u64
+    branches: Vec<Branch>
+    refs: str
+    pairs: Map<Pair, (u64, u64)>
+    /// How the working files looked when `git` last counted `changes`.
+    seen: Option<str> = .None
+    changes: u64 = 0
+}
+
+/// What is shown for one repository. Its places all say repository 0.
+@derive(Eq)
+priv struct Part { info: Repository, branches: Vec<Branch>, refs: str }
+
+/// Reads one project again and again. A repository whose refs, index and settings are untouched
+/// costs a few file checks: its branches and counts are kept from the last time.
+pub struct Reader {
+    /// By repository folder.
+    pub fetches: Map<str, Fetched>
+    priv root: str
+    priv env: Vec<str>
+    priv kept: Map<str, Kept>
+    priv parts: Vec<Part>
+}
+
+pub fn Reader.new(env: Env, root: str) -> Reader { Reader { fetches: Map.new(), root: root.clone(), env: env.vars.clone(), kept: Map.new(), parts: [] } }
+
+/// What was last read.
+pub fn Reader.snapshot(r: Reader) -> Snapshot { compose(r.parts, []) }
+
+/// Starts from an earlier run's snapshot, so there is something to show while Git is read.
+pub fn Reader.seed(mut r: Reader, s: Snapshot) {
+    r.parts = [Part { info: i.clone(), branches: [], refs: "" } for i in s.repositories]
+    for b in s.branches {
+        for p in b.places {
+            if p.repository < r.parts.len() { r.parts[p.repository].branches.push(Branch { name: b.name.clone(), remote: b.remote.clone(), places: [Place { repository: 0, ..p.clone() }] }) }
+        }
+    }
+}
+
+/// Joins the repositories' branches by name.
+priv fn compose(parts: Vec<Part>, pending: Vec<str>) -> Snapshot {
     let branches: Vec<Branch> = []
     let known: Map<str, u64> = Map.new()
-    for i in 0..p.infos.len() {
-        if p.slot[i] == NONE { continue }
-        let s = p.slot[i]
-        for r in 0..p.cores[s].refs.len() {
-            let full = p.cores[s].refs[r].name.clone()
-            let .Some(commit) = p.cores[s].tips.get_cloned(full) else { continue }
-            let remote = ""
-            let name = ""
-            let place = Place { repository: i, commit }
-            if full.starts_with("refs/heads/") {
-                name = full[11..full.len()].clone()
-                let current = p.infos[i].branch is .Some(b) && b == name
-                place = local_place(mut p.cores[s], i, name, commit, current)
-            } else if full.starts_with("refs/remotes/") && !full.ends_with("/HEAD") {
-                let (r1, n1) = split_remote(full[13..full.len()].clone(), p.infos[i].remotes)
-                remote = move r1
-                name = move n1
-                if p.cores[s].tips.get_cloned("refs/heads/$name") is .Some(local) {
-                    if p.cores[s].counts(local, commit) is .Some(n) {
-                        place.outgoing = .Some(n.0)
-                        place.incoming = .Some(n.1)
-                        place.diverged = n.0 > 0 && n.1 > 0
-                    }
-                }
-            } else {
-                continue
-            }
-            let key = "$remote\n$name"
-            if known.get_cloned(key) is .Some(at) {
-                branches[at].places.push(move place)
-            } else {
+    let marks = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        marks.push_str(parts[i].refs)
+        marks.push_byte('\n')
+        for b in parts[i].branches {
+            let key = "${b.remote}\n${b.name}"
+            let place = Place { repository: i, ..b.places[0].clone() }
+            if known.get_cloned(key) is .Some(at) { branches[at].places.push(move place) } else {
                 known.insert(move key, branches.len())
-                branches.push(Branch { name: move name, remote: move remote, places: [move place] })
+                branches.push(Branch { name: b.name.clone(), remote: b.remote.clone(), places: [move place] })
             }
         }
     }
-    branches.sort_by { a, b => if a.remote == b.remote { a.name.cmp(b.name) } else { a.remote.cmp(b.remote) } }
-    Snapshot { repositories: p.infos.clone(), branches: move branches }
+    // One repository's branches are already in order.
+    if parts.len() > 1 { branches.sort_by { a, b => branch_order(a, b) } }
+    Snapshot { repositories: [p.info.clone() for p in parts], branches: move branches, refs: std.enc.hex_32(std.crypto.sha256(marks.view_of())), pending: pending.clone() }
+}
+
+priv fn branch_order(a: Branch, b: Branch) -> std.Ordering { if a.remote == b.remote { tree_order(a.name, b.name) } else { a.remote.cmp(b.remote) } }
+
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) }
+
+priv fn is_untouched(watch: Vec<(str, Option<std.sys.Stat>)>) -> bool needs { std.sys.Fs } {
+    for w in watch { if stat_of(w.0) != w.1 { return false } }
+    true
+}
+
+/// Everything in a repository's Git folder that decides its branches, counts and state. A ref is
+/// replaced by renaming a file over it, which changes the folder it is in, so folders are enough.
+priv fn watch_paths(repo: git.Repo, env: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in ["HEAD", "index", "config.worktree", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START"] { out.push(std.path.join(repo.git_dir, f)) }
+    for f in ["packed-refs", "config", "shallow", "refs"] { out.push(std.path.join(repo.common_dir, f)) }
+    for v in env {
+        if v.starts_with("HOME=") { out.push("${v[5..v.len()].clone()}/.gitconfig"); out.push("${v[5..v.len()].clone()}/.config/git/config") }
+        if v.starts_with("XDG_CONFIG_HOME=") { out.push("${v[16..v.len()].clone()}/git/config") }
+    }
+    let at = out.len()
+    folders_in(std.path.join(repo.common_dir, "refs"), mut out)
+    while at < out.len() { let dir = out[at].clone(); folders_in(dir, mut out); at += 1 }
+    out
+}
+
+priv fn watch_now(repo: git.Repo, env: Vec<str>) -> Vec<(str, Option<std.sys.Stat>)> needs { std.sys.Fs } {
+    let paths = watch_paths(repo, env)
+    let out: Vec<(str, Option<std.sys.Stat>)> = []
+    for p in move paths { let now = stat_of(p); out.push((move p, now)) }
+    out
+}
+
+priv fn folders_in(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(dir) catch { _ => return }
+    for e in all { if e.kind == .Dir { out.push(std.path.join(dir, e.name)) } }
+}
+
+/// Every branch of one repository, with its incoming and outgoing commits.
+priv fn list_branches(mut c: Core, info: Repository) -> Vec<Branch> needs { std.sys.Fs } {
+    let out: Vec<Branch> = []
+    for r in 0..c.refs.len() {
+        let full = c.refs[r].name.clone()
+        let .Some(commit) = c.tips.get_cloned(full) else { continue }
+        if full.starts_with("refs/heads/") {
+            let name = full[11..full.len()].clone()
+            let current = info.branch is .Some(b) && b == name
+            let place = local_place(mut c, 0, name, commit, current)
+            out.push(Branch { name: move name, places: [move place] })
+        } else if full.starts_with("refs/remotes/") && !full.ends_with("/HEAD") {
+            let (remote, name) = split_remote(full[13..full.len()].clone(), info.remotes)
+            let place = Place { repository: 0, commit }
+            if c.tips.get_cloned("refs/heads/$name") is .Some(local) && c.counts(local, commit) is .Some(n) {
+                place.outgoing = .Some(n.0)
+                place.incoming = .Some(n.1)
+                place.diverged = n.0 > 0 && n.1 > 0
+            }
+            out.push(Branch { name: move name, remote: move remote, places: [move place] })
+        }
+    }
+    out.sort_by { a, b => branch_order(a, b) }
+    out
+}
+
+/// Finishes reading a repository once `git` has reported its settings.
+priv fn keep(move c: Core, move info: Repository, settings: str, move watch: Vec<(str, Option<std.sys.Stat>)>) -> Kept needs { std.sys.Fs } {
+    let core = move c
+    let (text, files) = split_origins(settings)
+    core.config = Config.parse(text)
+    for f in files {
+        let path = if f.starts_with("/") { f.clone() } else { std.path.join(info.directory, f) }
+        if for w in watch { if w.0 == path { break false } } else { true } { let now = stat_of(path); watch.push((move path, now)) }
+    }
+    info.remotes = core.config.remotes()
+    let branches = list_branches(mut core, info)
+    let b = std.bytes.Bytes.new()
+    b.push_str(info.branch ?? "")
+    b.push_str(if info.head is .Some(h) { h.to_hex() } else { "" })
+    for r in core.refs { if core.tips.get_cloned(r.name) is .Some(id) { b.push_str(r.name); b.push_str(id.to_hex()) } }
+    let Core { repo, links, files: count, pairs, .. } = move core
+    Kept { watch, repo, info, links, files: count, branches, refs: std.enc.hex_32(std.crypto.sha256(b.view_of())), pairs }
+}
+
+/// Splits `git config --show-origin` output into plain `--list` output and the files it came from.
+priv fn split_origins(text: str) -> (str, Vec<str>) {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let files: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let mid = std.bytes.find_byte(text, from, text.len(), '\0')
+        if mid == text.len() { break }
+        let end = std.bytes.find_byte(text, mid + 1, text.len(), '\0')
+        let origin: view str = text[from..mid]
+        if origin.starts_with("file:") { let f = origin[5..origin.len()].clone(); if !files.contains(f) { files.push(move f) } }
+        out.push_str(text[mid + 1..end])
+        out.push_byte('\0')
+        from = end + 1
+    }
+    (out.to_str() ?? "", move files)
+}
+
+/// Reads the project as it is on this disk, without touching the network. `.None` means nothing
+/// changed since the last read, or that `halt` returned `true`. With `early`, `tell` hears each time
+/// another repository is ready, with the last known state of those that aren't.
+pub fn Reader.status(mut r: Reader, early: bool, halt: () -> bool, tell: Snapshot -> ()) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Process } {
+    let infos: Vec<Repository> = [Repository { path: ".", directory: r.root.clone(), level: 0 }]
+    match (try std.path.resolve(r.root)) {
+        .Ok(real) => infos[0].directory = real.clone()
+        .Err(_) => infos[0].error = "This folder can't be opened."
+    }
+    let base = infos[0].directory.clone()
+    let parent: Vec<u64> = [NONE]
+    let links: Vec<Vec<Link>> = []
+    let cores: Vec<Option<Core>> = []
+    let watches: Vec<Vec<(str, Option<std.sys.Stat>)>> = []
+    let pool = Pool.new(r.env)
+    let jobs: Vec<(u64, bool)> = []
+    let at: u64 = 0
+    while at < infos.len() && !halt() {
+        links.push([])
+        cores.push(.None)
+        watches.push([])
+        if infos[at].error.is_empty() {
+            let dir = infos[at].directory.clone()
+            let files = NONE
+            let same = r.kept.get_view(dir) is .Some(k) && is_untouched(k.watch)
+            if same && r.kept.get_view(dir) is .Some(k) {
+                infos[at] = Repository { path: infos[at].path.clone(), directory: dir.clone(), level: infos[at].level, ..k.info.clone() }
+                links[at] = k.links.clone()
+                files = k.files
+            } else {
+                // Noted before reading, so a change while reading is seen next time.
+                let repo: Option<git.Repo> = try git.discover(dir)
+                if repo is .Some(g) { watches[at] = watch_now(g, r.env) }
+                match move try_core(mut infos[at], r.env) {
+                    .Ok(core) => {
+                        let _ = pool.add(Job { dir: dir.clone(), args: ["config", "--null", "--list", "--show-origin"] })
+                        jobs.push((at, false))
+                        links[at] = core.links.clone()
+                        files = core.files
+                        cores[at] = .Some(move core)
+                    }
+                    .Err(why) => { infos[at].error = why.clone(); let _ = r.kept.remove(dir) }
+                }
+            }
+            if infos[at].error.is_empty() {
+                if files >= SMALL_TREE { let _ = pool.add(status_job(dir)); jobs.push((at, true)) }
+                add_children(mut infos, mut parent, at, links[at], base)
+            }
+        }
+        at += 1
+    }
+    for i in 0..links.len() { note_pointers(mut infos, parent, i, links[i]) }
+    let waiting: Vec<bool> = [i.error.is_empty() for i in infos]
+    let looked = false
+    let told: u64 = 0
+    loop {
+        let next = pool.next(halt)
+        let all_looked = next is .None && !looked
+        if all_looked {
+            // Small trees are checked here, which is quicker than starting `git`.
+            looked = true
+            for i in 0..infos.len() {
+                if halt() { break }
+                let dir = infos[i].directory.clone()
+                let repo: Option<git.Repo> = if r.kept.get_view(dir) is .Some(k) && k.files < SMALL_TREE { .Some(k.repo.clone()) } else { .None }
+                if !waiting[i] || repo is .None { continue }
+                let seen: Option<str> = if repo is .Some(g) { glance(g) } else { .None }
+                if move r.kept.remove(dir) is .Some(old) {
+                    let k = move old
+                    let known = seen is .Some(now) && (now.is_empty() || k.seen == seen)
+                    if seen == .Some("") { k.changes = 0 }
+                    k.seen = seen.clone()
+                    infos[i].changes = k.changes
+                    r.kept.insert(dir.clone(), move k)
+                    if known { waiting[i] = false; continue }
+                }
+                let _ = pool.add(status_job(dir))
+                jobs.push((i, true))
+            }
+        } else if next is .Some(done) {
+            let (i, files) = jobs[done.0]
+            let dir = infos[i].directory.clone()
+            if !done.1.ok { infos[i].error = done.1.err.clone(); waiting[i] = false; let _ = r.kept.remove(dir); continue }
+            if files {
+                let n = count_changes(done.1.out, links[i])
+                infos[i].changes = n
+                waiting[i] = false
+                if move r.kept.remove(dir) is .Some(old) { let k = move old; k.changes = n; r.kept.insert(move dir, move k) }
+            } else if move std.mem.replace(mut cores[i], .None) is .Some(core) {
+                if r.kept.remove(dir) is .Some(old) { core.old = old.pairs.clone() }
+                let k = keep(move core, infos[i].clone(), done.1.out, std.mem.replace(mut watches[i], []))
+                infos[i].remotes = k.info.remotes.clone()
+                r.kept.insert(move dir, move k)
+            }
+        } else { break }
+        if early && (all_looked || std.perf.now_ns() - told > EARLY_NS) && !halt() {
+            told = std.perf.now_ns()
+            tell(compose(r.parts_now(infos), [infos[i].path.clone() for i in 0..infos.len() if waiting[i]]))
+        }
+    }
+    pool.close()
+    if halt() { return .None }
+    let now = r.parts_now(infos)
+    if now == r.parts { return .None }
+    r.parts = move now
+    .Some(compose(r.parts, []))
+}
+
+/// What to show now: each repository as just read, or as last known while it is still being read.
+priv fn Reader.parts_now(r: Reader, infos: Vec<Repository>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for i in infos {
+        let info = i.clone()
+        if r.fetches.get_view(i.directory) is .Some(f) { info.fetched = f.at.clone(); info.fetch_error = f.error.clone() }
+        if i.error.is_empty() && r.kept.get_view(i.directory) is .Some(k) { out.push(Part { info: move info, branches: k.branches.clone(), refs: k.refs.clone() }); continue }
+        let old = for p in r.parts { if p.info.path == i.path && i.error.is_empty() { break p.branches.clone() } } else { [] }
+        out.push(Part { info: move info, branches: move old, refs: "" })
+    }
+    out
+}
+
+/// Fetches every remote and records how it went under the time `now`. Local branches and files stay
+/// as they are, and a failure keeps the last good time. `tell` hears each step, along with the
+/// project whenever a finished repository changed what there is to see.
+pub fn Reader.fetch(mut r: Reader, now: str, halt: () -> bool, tell: (Progress, Option<Snapshot>) -> ()) needs { std.sys.Fs, std.sys.Process } {
+    let p = read(r.root, .Skip, r.env, halt)
+    let which: Vec<bool> = [i.error.is_empty() && !i.remotes.is_empty() for i in p.infos]
+    let waiting = [p.infos[i].path.clone() for i in 0..p.infos.len() if which[i]]
+    let f = Fetching.start(p, which, r.env)
+    for path in waiting { tell(Progress { path: path.clone(), state: .Fetching, done: 0, total: f.total }, .None) }
+    while f.next(p, halt) is .Some(i) {
+        let step = f.step(p, i)
+        waiting.retain { w => w != p.infos[i].path }
+        // A fetch that was stopped says nothing about the remote.
+        if halt() && !f.problems[i].is_empty() { tell(step, .None); continue }
+        r.note_fetch(p.infos[i].directory, now, f.problems[i])
+        let seen: Option<Snapshot> = match r.status(false, halt, { _s => () }) { .Some(s) => .Some(Snapshot { pending: waiting.clone(), ..s.clone() }), .None => .None }
+        tell(step, seen)
+    }
+    let _ = f.close()
+}
+
+/// Records how a fetch of the repository in `dir` went.
+pub fn Reader.note_fetch(mut r: Reader, dir: str, now: str, problem: str) {
+    let at = if problem.is_empty() { now.clone() } else if r.fetches.get_view(dir) is .Some(f) { f.at.clone() } else { "" }
+    r.fetches.insert(dir.clone(), Fetched { at: move at, error: problem.clone() })
+}
+
+/// The repositories of a project and every branch in them, with incoming and outgoing commits.
+/// Uses what was last fetched and never touches the network. `halt` returning `true` gives up.
+pub fn status(env: Env, root: str, halt: () -> bool) -> Snapshot needs { std.sys.Fs, std.sys.Process } {
+    let r = Reader.new(env, root)
+    r.status(false, halt, { _s => () }) ?? r.snapshot()
 }
 
 // ---- History ----------------------------------------------------------------------------------
@@ -925,13 +1271,14 @@ pub struct Commit {
     pub subject: str
     pub body: str
     pub labels: Vec<Label>
+    /// Which of the folders the history was opened with.
+    pub repository: u32 = 0
 }
 
 priv struct Step { commit: Option<git.object.Commit>, waiting: u64 }
 
-/// History of one repository, newest first, read a page at a time. A parent never comes before a
-/// child that has been read, so rows can be drawn as a graph as they arrive.
-pub struct History {
+/// One repository's part of a history.
+priv struct Stream {
     priv store: git.object.Store
     priv labels: Map<git.Oid, Vec<Label>>
     priv ids: Vec<git.Oid>
@@ -944,12 +1291,10 @@ pub struct History {
     priv held: u64
 }
 
-/// Opens the history of the repository at `directory`: of every branch and tag, or of one branch
-/// when `branch` is given, in `remote` unless that is empty.
-pub fn History.open(directory: str, branch: str, remote: str) -> History needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+priv fn Stream.open(directory: str, branch: str, remote: str) -> Stream needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let repo = git.discover(directory)?
     let store = git.object.Store.open(repo)?
-    let h = History { store: move store, labels: Map.new(), ids: [], known: Map.new(), steps: [], ahead: std.BinaryHeap.new(), ready: std.BinaryHeap.new(), age: NONE, held: 0 }
+    let h = Stream { store: move store, labels: Map.new(), ids: [], known: Map.new(), steps: [], ahead: std.BinaryHeap.new(), ready: std.BinaryHeap.new(), age: NONE, held: 0 }
     let wanted = if branch.is_empty() { "" } else if remote.is_empty() { "refs/heads/$branch" } else { "refs/remotes/$remote/$branch" }
     let found = wanted.is_empty()
     if git.refs.resolve_head(repo)? is .Some(head) {
@@ -974,14 +1319,14 @@ pub fn History.open(directory: str, branch: str, remote: str) -> History needs {
     h
 }
 
-priv fn History.label(mut h: History, id: git.Oid, kind: LabelKind, name: str) {
+priv fn Stream.label(mut h: Stream, id: git.Oid, kind: LabelKind, name: str) {
     let all = h.labels.get_cloned(id) ?? []
     all.push(Label { kind, name: name.clone() })
     h.labels.insert(id, move all)
 }
 
 /// Reads a commit the first time it is met and queues it.
-priv fn History.find(mut h: History, id: git.Oid) -> u32 needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+priv fn Stream.find(mut h: Stream, id: git.Oid) -> u32 needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     if h.known.get_cloned(id) is .Some(n) { return n }
     let c = h.store.read_commit(id)?
     let n = h.ids.len().to_u32()
@@ -993,12 +1338,11 @@ priv fn History.find(mut h: History, id: git.Oid) -> u32 needs { std.sys.Fs } fa
     n
 }
 
-/// Whether `next` has more to return.
-pub fn History.more(h: History) -> bool { !h.ready.is_empty() || !h.ahead.is_empty() }
+priv fn Stream.more(h: Stream) -> bool { !h.ready.is_empty() || !h.ahead.is_empty() }
 
 /// The next `count` commits, fewer at the end. Only as much of the repository is read as this
 /// page needs.
-pub fn History.next(mut h: History, count: u64) -> Vec<Commit> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+priv fn Stream.next(mut h: Stream, count: u64) -> Vec<Commit> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let out: Vec<Commit> = []
     while out.len() < count {
         // Read past the next commit to return, in case a child of it is still to be found.
@@ -1034,6 +1378,81 @@ pub fn History.next(mut h: History, count: u64) -> Vec<Commit> needs { std.sys.F
     out
 }
 
+/// History of one or more repositories, newest first, read a page at a time. A parent never comes
+/// before a child in its own repository, so rows can be drawn as a graph as they arrive.
+pub struct History {
+    /// Why each repository isn't in it, empty for those that are.
+    pub problems: Vec<str>
+    priv streams: Vec<Option<Stream>>
+    /// Commits read ahead from each repository, the next one last.
+    priv ahead: Vec<Vec<Commit>>
+}
+
+/// How many commits are read at a time from each of several repositories.
+const AHEAD: u64 = 64
+
+/// Opens the history of the repositories in `folders`: of every branch and tag, or of one branch
+/// when `branch` is given, in `remote` unless that is empty. One that can't be read is left out.
+pub fn History.across(folders: Vec<str>, branch: str, remote: str) -> History needs { std.sys.Fs } {
+    let h = History { problems: [], streams: [], ahead: [] }
+    for f in folders {
+        let why = ""
+        let one: Option<Stream> = try { .Some(Stream.open(f, branch, remote)?) } catch {
+            git.Error.RefNotFound => { why = "This repository doesn't have the branch."; .None }
+            std.sys.IoError { kind, .. } => { why = "This repository can't be read: ${kind.message()}."; .None }
+            e => { why = explain(e); .None }
+        }
+        h.problems.push(move why)
+        h.streams.push(move one)
+        h.ahead.push([])
+    }
+    h
+}
+
+/// Whether `page` has more to return.
+pub fn History.more(h: History) -> bool {
+    for a in h.ahead { if !a.is_empty() { return true } }
+    for s in h.streams { if s is .Some(x) && x.more() { return true } }
+    false
+}
+
+/// The next `count` commits, fewer at the end or when `halt` returns `true`.
+pub fn History.page(mut h: History, count: u64, halt: () -> bool) -> Vec<Commit> needs { std.sys.Fs } {
+    let out: Vec<Commit> = []
+    let page = if h.streams.len() == 1 { count } else { std.num.min(count, AHEAD) }
+    while out.len() < count {
+        let from = NONE
+        for i in 0..h.streams.len() {
+            if h.ahead[i].is_empty() && !halt() { h.read_ahead(i, page) }
+            let n = h.ahead[i].len()
+            // Equal dates go to the repository listed first.
+            if n > 0 && (from == NONE || h.ahead[i][n - 1].committed > h.ahead[from][h.ahead[from].len() - 1].committed) { from = i }
+        }
+        if from == NONE { break }
+        out.push(h.ahead[from].pop() ?? (return out))
+    }
+    out
+}
+
+// The main loop as it was before `gitstore.Desk` calls these two. Remove them with it.
+pub fn History.open(directory: str, branch: str, remote: str) -> History needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let h = History.across([directory.clone()], branch, remote)
+    if !h.problems[0].is_empty() { fail git.Error.RefNotFound }
+    h
+}
+pub fn History.next(mut h: History, count: u64) -> Vec<Commit> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } { h.page(count, never) }
+
+priv fn History.read_ahead(mut h: History, i: u64, count: u64) needs { std.sys.Fs } {
+    let .Some(s) = std.mem.replace(mut h.streams[i], .None) else { return }
+    let stream = move s
+    if !stream.more() { return }
+    let page = try { stream.next(count)? } catch { _ => { h.problems[i] = "The rest of this repository's history can't be read."; return } }
+    for c in mut page { c.repository = i.to_u32() }
+    page.reverse()
+    h.ahead[i] = move page
+    h.streams[i] = .Some(move stream)
+}
+
 /// The first paragraph on one line, as `git log` shows it, and the rest.
 priv fn split_message(text: str) -> (str, str) {
     let subject = ""
@@ -1051,7 +1470,7 @@ priv fn split_message(text: str) -> (str, str) {
 
 // ---- Previewing an action ----------------------------------------------------------------------
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Action {
     /// Update what is known of the remotes. Checked-out files and local branches stay as they are.
     Fetch
@@ -1062,9 +1481,11 @@ pub enum Action {
     /// Create a local branch without checking it out.
     Create
     Rename
+    /// Delete a branch everywhere it exists: a local one, or one on a remote. Always ask first.
+    Delete
 }
 
-/// The remote to publish a repository's branch to, when it has none yet.
+/// The remote to use for a repository, when its settings leave more than one possible.
 @derive(Eq, Show)
 pub struct Publish { pub path: str, pub remote: str }
 
@@ -1081,6 +1502,10 @@ pub struct Request {
     /// Paths of repositories to leave out of a push.
     pub skip: Vec<str> = []
     pub publish: Vec<Publish> = []
+    /// Delete a local branch even if some of its commits are nowhere else.
+    pub force: bool = false
+    /// Delete the remote branch behind a local one too, from the remote in `publish` if it names one.
+    pub also_remote: bool = false
 }
 
 /// What an action would do in one repository.
@@ -1108,8 +1533,12 @@ pub struct Row {
     pub skipped: bool = false
     pub warnings: Vec<str> = []
     pub blockers: Vec<str> = []
-    /// Settings of the branch being renamed, to notice a change and to check they moved with it.
-    priv settings: str = ""
+    /// Commits a deleted local branch has that its upstream, or `HEAD` without one, lacks.
+    pub unmerged: u64 = 0
+    /// The remote branch to delete along with a local one.
+    pub also: Option<Target> = .None
+    /// Stands for the settings of the branch being renamed or deleted, to notice a change.
+    pub settings: str = ""
 }
 
 /// An action as it would run. `run` takes it only when `ready`, and only for five minutes.
@@ -1118,10 +1547,18 @@ pub struct Preview {
     pub request: Request
     pub rows: Vec<Row>
     pub ready: bool
+    /// For deleting a local branch: the remote branches behind it in each row's repository that the
+    /// remotes themselves say exist.
+    pub found: Vec<Vec<Target>> = []
+    /// For Pull and Push, which fetch first: why each row's fetch failed, empty when it went well.
+    pub fetches: Vec<str> = []
     priv made: u64
 }
 
-@derive(Copy, Eq, Show)
+/// A preview as `preview` would hand it over, for testing without Git.
+pub fn sample_preview(request: Request, rows: Vec<Row>, ready: bool) -> Preview { Preview { root: "/", request: request.clone(), rows: rows.clone(), ready, made: 0 } }
+
+@derive(Copy, Eq, Show, std.Json)
 pub enum State {
     Pending
     Fetching
@@ -1171,38 +1608,68 @@ priv fn fetch_job(c: Core, dir: str, remote: str) -> Job {
     network(c, dir, ["-c", "fetch.pruneTags=false", "-c", "remote.$remote.pruneTags=false", "fetch", "--prune", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", remote.clone(), "+refs/heads/*:refs/remotes/$remote/*"])
 }
 
-/// Fetches all remotes, repositories side by side and one remote at a time in each. Returns each
-/// repository's problem, empty when it went well.
-priv fn fetch_all(p: Project, which: Vec<bool>, env: Vec<str>, halt: () -> bool, tell: Progress -> ()) -> Vec<str> needs { std.sys.Process } {
-    let out: Vec<str> = []
-    let turn: Vec<u64> = []
-    let owner: Vec<u64> = []
-    let pool = Pool.new(env)
-    let total: u64 = 0
-    let done: u64 = 0
+/// All remotes being fetched, repositories side by side and one remote at a time in each.
+priv linear struct Fetching {
+    pool: Pool
+    /// Which repository each job is for, and how many of a repository's remotes are done.
+    owner: Vec<u64>
+    turn: Vec<u64>
+    /// Repositories that failed before anything started.
+    refused: Vec<u64>
+    /// Each repository's problem, empty when it went well.
+    problems: Vec<str>
+    done: u64
+    total: u64
+}
+
+priv fn Fetching.start(p: Project, which: Vec<bool>, env: Vec<str>) -> Fetching needs { std.sys.Process } {
+    let f = Fetching { pool: Pool.new(env), owner: [], turn: [], refused: [], problems: [], done: 0, total: 0 }
     for i in 0..p.infos.len() {
-        out.push("")
-        turn.push(0)
+        f.problems.push("")
+        f.turn.push(0)
         if !which[i] || p.slot[i] == NONE || p.infos[i].remotes.is_empty() { continue }
-        total += 1
-        for r in p.infos[i].remotes { if r.starts_with("-") { out[i] = "The remote name \"$r\" isn't safe to use." } }
-        if out[i].is_empty() { let _ = pool.add(fetch_job(p.cores[p.slot[i]], p.infos[i].directory, p.infos[i].remotes[0])); owner.push(i) } else { done += 1 }
+        f.total += 1
+        for r in p.infos[i].remotes { if r.starts_with("-") { f.problems[i] = "The remote name \"$r\" isn't safe to use." } }
+        if f.problems[i].is_empty() { let _ = f.pool.add(fetch_job(p.cores[p.slot[i]], p.infos[i].directory, p.infos[i].remotes[0])); f.owner.push(i) } else { f.refused.push(i) }
     }
-    for i in owner { tell(Progress { path: p.infos[i].path.clone(), state: .Fetching, done, total }) }
-    while pool.next(halt) is .Some(reply) {
-        let i = owner[reply.0]
-        if !reply.1.ok { out[i] = reply.1.err.clone() }
-        turn[i] += 1
-        if reply.1.ok && turn[i] < p.infos[i].remotes.len() {
-            let _ = pool.add(fetch_job(p.cores[p.slot[i]], p.infos[i].directory, p.infos[i].remotes[turn[i]]))
-            owner.push(i)
+    f
+}
+
+/// The next repository to finish, or `.None` when all have.
+priv fn Fetching.next(mut f: Fetching, p: Project, halt: () -> bool) -> Option<u64> needs { std.sys.Process } {
+    if (try f.refused.pop()) is .Ok(i) { f.done += 1; return .Some(i) }
+    while f.pool.next(halt) is .Some(reply) {
+        let i = f.owner[reply.0]
+        if !reply.1.ok { f.problems[i] = reply.1.err.clone() }
+        f.turn[i] += 1
+        if reply.1.ok && f.turn[i] < p.infos[i].remotes.len() {
+            let _ = f.pool.add(fetch_job(p.cores[p.slot[i]], p.infos[i].directory, p.infos[i].remotes[f.turn[i]]))
+            f.owner.push(i)
             continue
         }
-        done += 1
-        tell(Progress { path: p.infos[i].path.clone(), state: if out[i].is_empty() { .Done } else { .Failed }, message: out[i].clone(), done, total })
+        f.done += 1
+        return .Some(i)
     }
+    .None
+}
+
+priv fn Fetching.step(f: Fetching, p: Project, i: u64) -> Progress {
+    Progress { path: p.infos[i].path.clone(), state: if f.problems[i].is_empty() { .Done } else { .Failed }, message: f.problems[i].clone(), done: f.done, total: f.total }
+}
+
+/// Stops whatever is still running and returns each repository's problem.
+priv fn Fetching.close(move f: Fetching) -> Vec<str> needs { std.sys.Process } {
+    let Fetching { pool, problems, .. } = move f
     pool.close()
-    out
+    problems
+}
+
+/// Fetches all remotes and returns each repository's problem, empty when it went well.
+priv fn fetch_all(p: Project, which: Vec<bool>, env: Vec<str>, halt: () -> bool, tell: Progress -> ()) -> Vec<str> needs { std.sys.Process } {
+    let f = Fetching.start(p, which, env)
+    for i in f.owner { tell(Progress { path: p.infos[i].path.clone(), state: .Fetching, done: 0, total: f.total }) }
+    while f.next(p, halt) is .Some(i) { tell(f.step(p, i)) }
+    f.close()
 }
 
 /// Prepares `request`: what it would do in each repository, and what stands in its way. Changes no
@@ -1226,11 +1693,13 @@ pub fn preview(env: Env, root: str, request: Request, halt: () -> bool, tell: Pr
     }
     if halt() { rows[0].blockers.push("Cancelled.") }
     let ready = for r in rows { if !r.blockers.is_empty() { break false } } else { true }
-    Preview { root: root.clone(), request: request.clone(), rows: move rows, ready, made: std.perf.now_ns() }
+    let found = if request.action == .Delete && request.remote.is_empty() { find_counterparts(mut p, request, env, halt) } else { [] }
+    Preview { root: root.clone(), request: request.clone(), rows: move rows, ready, found: move found, fetches: move problems, made: std.perf.now_ns() }
 }
 
-/// Where a push goes, and what is there now.
-priv struct Goal { remote: str = "", branch: str = "", url: str = "", tip: Option<git.Oid> = .None, why: str = "" }
+/// A branch on a remote to push to or delete, and what is there now. `apart` means the remote
+/// fetches from another address.
+priv struct Goal { remote: str = "", branch: str = "", url: str = "", tip: Option<git.Oid> = .None, apart: bool = false, why: str = "" }
 
 /// Checks every repository for `request`. When `live`, a push asks each remote for its branch
 /// rather than trusting the last fetch. `only` limits the work to those paths; the rest come back
@@ -1240,11 +1709,11 @@ priv fn check(mut p: Project, request: Request, live: bool, only: Vec<str>, appr
     let wrong = match request.action {
         .Fetch => ""
         .Pull | .Push => if request.branch.is_empty() { "" } else { name_problem(env, request.branch) }
-        .Checkout => name_problem(env, request.branch)
+        .Checkout | .Delete => name_problem(env, request.branch)
         .Create | .Rename => { let first = name_problem(env, request.branch); if first.is_empty() { name_problem(env, request.name) } else { first } }
     }
     let common = if !request.branch.is_empty() { request.branch.clone() } else if p.infos[0].branch is .Some(b) { b.clone() } else { "" }
-    let goals: Vec<Goal> = if request.action == .Push && wrong.is_empty() { find_goals(mut p, request, common, live, only, env, halt) } else { [] }
+    let goals: Vec<Goal> = if request.action == .Push && wrong.is_empty() { find_goals(mut p, request, common, live, only, env, halt) } else if request.action == .Delete && wrong.is_empty() { find_doomed(mut p, request, only, env, halt) } else { [] }
     for i in 0..p.infos.len() {
         let info = p.infos[i].clone()
         let row = Row { path: info.path.clone(), directory: info.directory.clone(), level: info.level, branch: info.branch.clone(), head: info.head }
@@ -1303,19 +1772,20 @@ priv fn fill(mut row: Row, mut c: Core, info: Repository, request: Request, comm
             let renaming = request.action == .Rename
             if renaming && !request.remote.is_empty() { fail Blocked { why: "Only a local branch can be renamed." } }
             name_free(c, request.name)?
-            if !c.config.branch(request.name).is_empty() { fail Blocked { why: "Git still has settings for a branch called ${request.name}. Remove them yourself first." } }
+            if !c.config.mark(request.name).is_empty() { fail Blocked { why: "Git still has settings for a branch called ${request.name}. Remove them yourself first." } }
             not_elsewhere(c, request.name)?
             let from = pick(c, request.branch, request.remote, renaming || request.remote.is_empty())?
             if renaming {
                 if !from.remote.is_empty() { fail Blocked { why: "There is no local branch to rename. Check it out first." } }
                 not_elsewhere(c, from.branch)?
-                row.settings = c.config.branch(from.branch)
+                row.settings = c.config.mark(from.branch)
                 row.warnings.push("The branch keeps its name on the remote, and keeps tracking it.")
                 row.warnings.push("Saved reviews keep the branch names they were made with.")
             }
             row.destination = .Some(Target { remote: "", branch: request.name.clone(), commit: from.commit })
             row.source = .Some(move from)
         }
+        .Delete => fill_delete(mut row, mut c, info, request, head, goal)?
         .Pull => {
             on_branch(info, common)?
             let (up, _) = route(c, common)
@@ -1336,7 +1806,8 @@ priv fn fill(mut row: Row, mut c: Core, info: Repository, request: Request, comm
             if request.branch.is_empty() { on_branch(info, common)? }
             let .Some(local) = c.tips.get_cloned("refs/heads/$common") else { row.noop = true; return }
             row.source = .Some(Target { remote: "", branch: common.clone(), commit: .Some(local) })
-            if goal.remote.is_empty() { row.choices = info.remotes.clone() }
+            // Stays open to change until the branch has a place of its own.
+            if route(c, common).1 is .None { row.choices = info.remotes.clone() }
             if !goal.why.is_empty() { fail Blocked { why: goal.why.clone() } }
             row.url = redact(goal.url)
             row.destination = .Some(Target { remote: goal.remote.clone(), branch: goal.branch.clone(), commit: goal.tip })
@@ -1353,6 +1824,32 @@ priv fn fill(mut row: Row, mut c: Core, info: Repository, request: Request, comm
             if behind > 0 { fail Blocked { why: "The remote is $behind ahead. Pull first." } }
         }
     }
+}
+
+priv fn fill_delete(mut row: Row, mut c: Core, info: Repository, request: Request, head: git.Oid, goal: Goal) needs { std.sys.Fs } fails { Blocked, git.Error, std.sys.IoError } {
+    let name = request.branch.clone()
+    let local: Option<git.Oid> = if request.remote.is_empty() { c.tips.get_cloned("refs/heads/$name") } else { .None }
+    row.source = .Some(Target { remote: request.remote.clone(), branch: name.clone(), commit: if request.remote.is_empty() { local } else { goal.tip } })
+    if local is .Some(tip) {
+        if info.branch is .Some(b) && b == name { fail Blocked { why: "Check out another branch before deleting this one." } }
+        not_elsewhere(c, name)?
+        row.settings = c.config.mark(name)
+        // What `git branch -d` compares with: the upstream, or the checked-out commit without one.
+        let (up, _) = route(c, name)
+        let base = if up is .Some(u) && u.commit is .Some(there) { there } else { head }
+        row.unmerged = c.graph.counts(mut c.store, tip, base)?.0
+        let commits = if row.unmerged == 1 { "1 unmerged commit" } else { "${row.unmerged} unmerged commits" }
+        if row.unmerged > 0 && !request.force { row.blockers.push("$commits. Choose \"Delete even if unmerged\" to delete this branch.") }
+        if row.unmerged > 0 && request.force { row.warnings.push("$commits will be on no local branch.") }
+    }
+    if !goal.why.is_empty() { fail Blocked { why: goal.why.clone() } }
+    if request.also_remote && info.remotes.is_empty() { row.warnings.push("There is no remote here, so only the local branch is deleted.") }
+    if !goal.remote.is_empty() {
+        row.url = redact(goal.url)
+        if request.remote.is_empty() { row.also = .Some(Target { remote: goal.remote.clone(), branch: goal.branch.clone(), commit: goal.tip }) }
+        if goal.apart { row.warnings.push("${goal.remote} fetches from another address, so its branches listed here stay as they are.") }
+    }
+    row.noop = local.is_none() && goal.tip.is_none()
 }
 
 priv fn on_branch(info: Repository, name: str) fails { Blocked } {
@@ -1439,9 +1936,9 @@ priv fn same_links(mut c: Core, from: git.Oid, to: git.Oid) needs { std.sys.Fs }
 /// Finds where each repository's push goes.
 priv fn find_goals(mut p: Project, request: Request, name: str, live: bool, only: Vec<str>, env: Vec<str>, halt: () -> bool) -> Vec<Goal> needs { std.sys.Fs, std.sys.Process } {
     let goals: Vec<Goal> = []
-    let jobs: Vec<Job> = []
     let owner: Vec<u64> = []
     for i in 0..p.infos.len() {
+        owner.push(i)
         let g = Goal {}
         let info = p.infos[i].clone()
         let left_out = request.skip.contains(info.path) || (!only.is_empty() && !only.contains(info.path))
@@ -1459,44 +1956,111 @@ priv fn find_goals(mut p: Project, request: Request, name: str, live: bool, only
         else if !info.remotes.contains(g.remote) || g.remote.starts_with("-") { g.why = "The remote \"${g.remote}\" isn't available here." }
         else if c.get("remote.${g.remote}.mirror") == "true" { g.why = "${g.remote} is a mirror. Push to it yourself." }
         else if !c.every("remote.${g.remote}.push").is_empty() { g.why = "${g.remote} has its own push rules. Push to it yourself." }
-        if g.why.is_empty() {
-            jobs.push(Job { dir: info.directory.clone(), args: ["remote", "get-url", "--push", "--all", g.remote.clone()] })
-            jobs.push(Job { dir: info.directory.clone(), args: ["remote", "get-url", g.remote.clone()] })
-            owner.push(i)
-        }
         goals.push(move g)
+    }
+    ask_remotes(mut p, mut goals, owner, !live, env, halt)
+    goals
+}
+
+/// The one push address of each goal's remote, and the commit its branch is at there. `trust` takes
+/// the last fetch's word for it when that came from the same address, and otherwise makes sure the
+/// commits there can be compared. `owner` says which repository each goal belongs to, by position.
+priv fn ask_remotes(mut p: Project, mut goals: Vec<Goal>, owner: Vec<u64>, trust: bool, env: Vec<str>, halt: () -> bool) needs { std.sys.Fs, std.sys.Process } {
+    let jobs: Vec<Job> = []
+    let which: Vec<u64> = []
+    for n in 0..goals.len() {
+        if goals[n].remote.is_empty() || !goals[n].why.is_empty() { continue }
+        let dir = p.infos[owner[n]].directory.clone()
+        jobs.push(Job { dir: dir.clone(), args: ["remote", "get-url", "--push", "--all", goals[n].remote.clone()] })
+        jobs.push(Job { dir, args: ["remote", "get-url", goals[n].remote.clone()] })
+        which.push(n)
     }
     let urls = run_all(env, move jobs, halt)
     let asks: Vec<Job> = []
     let asked: Vec<u64> = []
-    let apart: Vec<bool> = []
-    for n in 0..owner.len() {
-        let i = owner[n]
+    for n in 0..which.len() {
+        let g = which[n]
+        let i = owner[g]
         let to = urls[n * 2].out.trim()
-        if !urls[n * 2].ok || !urls[n * 2 + 1].ok { goals[i].why = urls[n * 2].err.clone(); if goals[i].why.is_empty() { goals[i].why = urls[n * 2 + 1].err.clone() }; continue }
-        if to.contains("\n") || to.starts_with("-") || to.is_empty() { goals[i].why = "${goals[i].remote} pushes to more than one address. Push to it yourself."; continue }
+        if !urls[n * 2].ok || !urls[n * 2 + 1].ok { goals[g].why = urls[n * 2].err.clone(); if goals[g].why.is_empty() { goals[g].why = urls[n * 2 + 1].err.clone() }; continue }
+        if to.contains("\n") || to.starts_with("-") || to.is_empty() { goals[g].why = "${goals[g].remote} pushes to more than one address. Do this yourself."; continue }
         let from = urls[n * 2 + 1].out.trim()
-        let split = to != from
-        goals[i].url = to.clone()
-        if !live && home(to) == home(from) { goals[i].tip = p.cores[p.slot[i]].tips.get_cloned("refs/remotes/${goals[i].remote}/${goals[i].branch}"); continue }
-        asks.push(network(p.cores[p.slot[i]], p.infos[i].directory, ["ls-remote", "--heads", if split { to } else { goals[i].remote.clone() }, "refs/heads/${goals[i].branch}"]))
-        asked.push(i)
-        apart.push(split)
+        goals[g].apart = to != from
+        goals[g].url = to.clone()
+        if trust && home(to) == home(from) { goals[g].tip = p.cores[p.slot[i]].tips.get_cloned("refs/remotes/${goals[g].remote}/${goals[g].branch}"); continue }
+        asks.push(network(p.cores[p.slot[i]], p.infos[i].directory, ["ls-remote", "--heads", if goals[g].apart { to } else { goals[g].remote.clone() }, "refs/heads/${goals[g].branch}"]))
+        asked.push(g)
     }
     let seen = run_all(env, move asks, halt)
     for n in 0..asked.len() {
-        let i = asked[n]
-        if !seen[n].ok { goals[i].why = "The remote can't be reached: ${seen[n].err}"; continue }
-        goals[i].tip = tip_in(seen[n].out, goals[i].branch)
-        let .Some(tip) = goals[i].tip else { continue }
-        if live || !apart[n] || p.cores[p.slot[i]].store.exists(tip) { continue }
+        let g = asked[n]
+        let i = owner[g]
+        if !seen[n].ok { goals[g].why = "The remote can't be reached: ${seen[n].err}"; continue }
+        goals[g].tip = tip_in(seen[n].out, goals[g].branch)
+        let .Some(tip) = goals[g].tip else { continue }
+        if !trust || !goals[g].apart || p.cores[p.slot[i]].store.exists(tip) { continue }
         // Another address than the one fetched from: read its commits without writing any ref.
-        let got = run_one(env, network(p.cores[p.slot[i]], p.infos[i].directory, ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", goals[i].url.clone(), "refs/heads/${goals[i].branch}"]), halt)
-        if !got.ok { goals[i].why = "The remote can't be read: ${got.err}"; continue }
+        let got = run_one(env, network(p.cores[p.slot[i]], p.infos[i].directory, ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", goals[g].url.clone(), "refs/heads/${goals[g].branch}"]), halt)
+        if !got.ok { goals[g].why = "The remote can't be read: ${got.err}"; continue }
         let again: Option<git.object.Store> = try git.object.Store.open(p.cores[p.slot[i]].repo)
         if move again is .Some(store) { p.cores[p.slot[i]].store = move store }
     }
+}
+
+/// The remote branch a deletion would remove from repository `i`: the one asked for, or the one behind
+/// the local branch on `remote`, or on the only remote it can be on.
+priv fn doomed(p: Project, i: u64, request: Request, remote: str) -> Goal {
+    let c = p.cores[p.slot[i]]
+    let remotes = p.infos[i].remotes
+    let g = Goal { remote: remote.clone(), branch: request.branch.clone() }
+    if request.remote.is_empty() {
+        let follows = c.config.get("branch.${request.branch}.remote")
+        if g.remote.is_empty() && follows != "." { g.remote = follows.clone() }
+        if g.remote.is_empty() {
+            let known = [r.clone() for r in remotes if c.tips.get_cloned("refs/remotes/$r/${request.branch}") is .Some(_)]
+            if known.len() == 1 { g.remote = known[0].clone() } else if remotes.len() == 1 { g.remote = remotes[0].clone() }
+        }
+        if g.remote.is_empty() { g.why = "Choose the remote to delete this branch from."; return g }
+        let merge = if g.remote == follows { c.config.get("branch.${request.branch}.merge") } else { "" }
+        if merge.starts_with("refs/heads/") { g.branch = merge[11..merge.len()].clone() } else if !merge.is_empty() { g.why = "This branch tracks something that isn't a branch. Choose its remote yourself." }
+    }
+    if !remotes.contains(g.remote) || g.remote.starts_with("-") { g.why = "The remote \"${g.remote}\" isn't available here." }
+    else if c.config.get("remote.${g.remote}.mirror") == "true" { g.why = "${g.remote} is a mirror. Delete from it yourself." }
+    g
+}
+
+/// The remote branch to delete in each repository, as the remotes themselves report it. A goal
+/// without a remote has nothing to delete there.
+priv fn find_doomed(mut p: Project, request: Request, only: Vec<str>, env: Vec<str>, halt: () -> bool) -> Vec<Goal> needs { std.sys.Fs, std.sys.Process } {
+    let goals: Vec<Goal> = []
+    let owner: Vec<u64> = []
+    for i in 0..p.infos.len() {
+        owner.push(i)
+        let left_out = !only.is_empty() && !only.contains(p.infos[i].path)
+        let wanted = if request.remote.is_empty() { request.also_remote && !p.infos[i].remotes.is_empty() } else { p.infos[i].remotes.contains(request.remote) }
+        if p.slot[i] == NONE || left_out || !wanted || !p.infos[i].error.is_empty() { goals.push(Goal {}); continue }
+        let chosen = for c in request.publish { if c.path == p.infos[i].path { break c.remote.clone() } } else { request.remote.clone() }
+        goals.push(doomed(p, i, request, chosen))
+    }
+    ask_remotes(mut p, mut goals, owner, false, env, halt)
     goals
+}
+
+/// The remote branches that could go along with a local one. A remote that can't be reached is left
+/// out, since deleting only the local branch doesn't need it.
+priv fn find_counterparts(mut p: Project, request: Request, env: Vec<str>, halt: () -> bool) -> Vec<Vec<Target>> needs { std.sys.Fs, std.sys.Process } {
+    let goals: Vec<Goal> = []
+    let owner: Vec<u64> = []
+    for i in 0..p.infos.len() {
+        if p.slot[i] == NONE || !p.infos[i].error.is_empty() { continue }
+        for r in p.infos[i].remotes { goals.push(doomed(p, i, request, r)); owner.push(i) }
+    }
+    ask_remotes(mut p, mut goals, owner, false, env, halt)
+    let out: Vec<Vec<Target>> = [[] for _i in p.infos]
+    for n in 0..goals.len() {
+        if goals[n].why.is_empty() && goals[n].tip is .Some(_) { out[owner[n]].push(Target { remote: goals[n].remote.clone(), branch: goals[n].branch.clone(), commit: goals[n].tip }) }
+    }
+    out
 }
 
 /// The commit `git ls-remote` reported for `branch`.
@@ -1580,6 +2144,7 @@ pub fn run(env: Env, plan: Preview, halt: () -> bool, tell: Progress -> ()) -> O
         if now[i] != plan.rows[i] { out.message = changed(now[i]); return out }
     }
     if action == .Fetch { return run_fetch(p, plan, move out, env, halt, tell) }
+    if action == .Delete { return run_delete(p, plan, move out, env, halt, tell) }
     let deepest: u64 = 0
     for r in plan.rows { deepest = std.num.max(deepest, r.level) }
     let total = plan.rows.len()
@@ -1616,6 +2181,8 @@ pub fn run(env: Env, plan: Preview, halt: () -> bool, tell: Progress -> ()) -> O
                 continue
             }
             tell(Progress { path: row.path.clone(), state: .Running, done, total })
+            // `tell` may be what found a reason to stop, such as a receipt that couldn't be saved.
+            if halt() { stopped = true; break }
             if row.noop {
                 out.rows[i].state = .Done
                 out.rows[i].message = track(row, env)
@@ -1666,6 +2233,144 @@ priv fn run_fetch(p: Project, plan: Preview, move out: Outcome, env: Vec<str>, h
     move out
 }
 
+/// Deletes one repository after the other, checking each again right before its turn, and stops at the
+/// first that goes wrong. The remote branch goes first: if the server refuses, the local one is kept.
+priv fn run_delete(p: Project, plan: Preview, move out: Outcome, env: Vec<str>, halt: () -> bool, tell: Progress -> ()) -> Outcome needs { std.sys.Fs, std.sys.Process } {
+    let total = plan.rows.len()
+    // Remote branches already deleted. Two repositories can share one.
+    let gone: Vec<str> = []
+    let first = true
+    let stopped = false
+    for i in 0..total {
+        let row = plan.rows[i].clone()
+        if halt() { stopped = true; break }
+        if row.noop {
+            out.rows[i].state = .Done
+            out.rows[i].message = "This repository doesn't have the branch."
+            tell(Progress { path: row.path.clone(), state: .Done, message: out.rows[i].message.clone(), done: i + 1, total })
+            continue
+        }
+        let far = doomed_target(row)
+        let key = if far is .Some(t) { "${row.url}\n${t.branch}" } else { "" }
+        let shared = far.is_some() && gone.contains(key)
+        if !first {
+            let p = read(plan.root, .Skip, env, halt)
+            let again = check(mut p, plan.request, true, [row.path.clone()], [], env, halt)
+            if halt() { stopped = true; break }
+            let now = if i < again.len() { again[i].clone() } else { Row { path: row.path.clone(), directory: "", level: 0 } }
+            // It was there when this was planned, and is gone because an earlier row deleted it.
+            if shared {
+                if now.also is .Some(_) { now.also = row.also.clone() } else { now.source = row.source.clone() }
+                now.noop = false
+            }
+            if now != row {
+                out.rows[i].state = .Failed
+                out.rows[i].message = changed(now)
+                break
+            }
+        }
+        first = false
+        tell(Progress { path: row.path.clone(), state: .Running, done: i, total })
+        if halt() { stopped = true; break }
+        let reply = Reply { ok: true }
+        if far is .Some(t) && t.commit is .Some(id) && !shared {
+            let to = run_one(env, Job { dir: row.directory.clone(), args: ["remote", "get-url", "--push", t.remote.clone()] }, never).out.trim()
+            // The lease makes the server refuse if anyone has pushed since this was checked.
+            if redact(to) != row.url { reply = Reply { err: "The remote's address changed." } } else {
+                reply = run_one(env, network(p.cores[p.slot[i]], row.directory, ["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease=refs/heads/${t.branch}:${id.to_hex()}", to, ":refs/heads/${t.branch}"]), halt)
+            }
+        }
+        if reply.ok && row.source is .Some(s) && s.remote.is_empty() && s.commit is .Some(_) {
+            reply = run_one(env, Job { dir: row.directory.clone(), args: ["branch", if plan.request.force { "-D" } else { "-d" }, "--", s.branch.clone()], kind: .Write }, never)
+        }
+        let (state, message, far_gone) = settle_delete(row, reply.err, env)
+        if far_gone && far.is_some() { gone.push(move key) }
+        out.rows[i].state = state
+        out.rows[i].message = move message
+        tell(Progress { path: row.path.clone(), state, message: out.rows[i].message.clone(), done: i + 1, total })
+        if reply.cancelled { stopped = true; break }
+        if state != .Done { break }
+    }
+    out.end = if any_failed(out.rows) { .Failed } else if stopped { .Cancelled } else { .Completed }
+    move out
+}
+
+/// The remote branch a deletion removes, if it removes one.
+priv fn doomed_target(row: Row) -> Option<Target> {
+    if row.also is .Some(t) { return if t.commit.is_some() { .Some(t.clone()) } else { .None } }
+    if row.source is .Some(s) && !s.remote.is_empty() && s.commit.is_some() { .Some(s.clone()) } else { .None }
+}
+
+/// What became of a deletion, as the repository and the remote themselves tell it, and whether the
+/// remote branch is gone. Then also forgets the fetched copy of a deleted remote branch.
+priv fn settle_delete(row: Row, err: str, env: Vec<str>) -> (State, str, bool) needs { std.sys.Fs, std.sys.Process } {
+    let why = if err.is_empty() { "" } else { "$err " }
+    let unsure = "${why}The result can't be confirmed. Look at this repository yourself before going on."
+    let info = Repository { path: row.path.clone(), directory: row.directory.clone(), level: row.level }
+    let opened = try_core(mut info, env)
+    let .Ok(core) = opened else { return (.Unknown, unsure, false) }
+    let settings = run_one(env, Job { dir: row.directory.clone(), args: ["config", "--null", "--list"] }, never)
+    if !settings.ok || info.branch != row.branch || info.head != row.head { return (.Unknown, unsure, false) }
+    let config = Config.parse(settings.out)
+    let source = row.source ?? Target { remote: "", branch: "" }
+    let far = doomed_target(row)
+    let (far_gone, far_kept): (bool, bool) = (far.is_none(), far.is_none())
+    if far is .Some(t) {
+        let to = run_one(env, Job { dir: row.directory.clone(), args: ["remote", "get-url", "--push", t.remote.clone()] }, never)
+        let from = run_one(env, Job { dir: row.directory.clone(), args: ["remote", "get-url", t.remote.clone()] }, never)
+        if !to.ok || redact(to.out.trim()) != row.url { return (.Unknown, unsure, false) }
+        let ask = network(core, row.directory, ["ls-remote", "--heads", to.out.trim(), "refs/heads/${t.branch}"])
+        ask.limit = 10 * SECOND_NS
+        let seen = run_one(env, move ask, never)
+        if !seen.ok { return (.Unknown, "${why}The remote can't be reached to check whether the branch is gone.", false) }
+        let tip = tip_in(seen.out, t.branch)
+        far_gone = tip.is_none()
+        far_kept = tip == t.commit
+        let copy = "refs/remotes/${t.remote}/${t.branch}"
+        // The old commit is named, so a fetch that has just updated the copy wins.
+        if far_gone && from.ok && from.out.trim() == to.out.trim() && core.tips.get_cloned(copy) is .Some(old) {
+            let _ = run_one(env, Job { dir: row.directory.clone(), args: ["update-ref", "-d", move copy, old.to_hex()], kind: .Write }, never)
+        }
+    }
+    let (near_gone, near_kept): (bool, bool) = (!source.remote.is_empty(), !source.remote.is_empty())
+    if source.remote.is_empty() {
+        let tip = core.tips.get_cloned("refs/heads/${source.branch}")
+        let mark = config.mark(source.branch)
+        near_gone = tip.is_none() && (source.commit.is_none() || mark.is_empty())
+        near_kept = tip == source.commit && mark == row.settings
+    }
+    let gone = far_gone && far.is_some()
+    if near_gone && far_gone { return (.Done, if far.is_some() && source.remote.is_empty() { "Deleted here and on the remote." } else { "Branch deleted." }, gone) }
+    if near_kept && gone { return (.Failed, "${why}The remote branch was deleted, but the local one is still here. Prepare a new preview to try again.", true) }
+    if near_kept && far_kept { return (.Failed, if err.is_empty() { "The branch was not deleted." } else { err.clone() }, false) }
+    if near_kept { return (.Failed, "${why}The remote changed in the meantime. Prepare a new preview.", false) }
+    if near_gone && far_kept { return (.Failed, "${why}The local branch was deleted, but the remote one is still there. Prepare a new preview to try again.", false) }
+    (.Unknown, unsure, gone)
+}
+
+/// Looks up how an interrupted step of an action ended, without repeating any of it. `.Unknown`
+/// stays when neither the old state nor the wanted one is there.
+pub fn recheck(env: Env, action: Action, row: Row) -> (State, str) needs { std.sys.Fs, std.sys.Process } {
+    let (state, message): (State, str) = if action == .Delete { let d = settle_delete(row, "", env.vars); (d.0, d.1.clone()) } else {
+        let info = Repository { path: row.path.clone(), directory: row.directory.clone(), level: row.level }
+        match move try_core(mut info, env.vars) {
+            .Ok(core) => {
+                let c = move core
+                let settings = run_one(env.vars, Job { dir: row.directory.clone(), args: ["config", "--null", "--list"] }, never)
+                c.config = Config.parse(settings.out)
+                // Only looks: setting up tracking after a push is left to the user.
+                settle(c, Row { track: false, ..row.clone() }, action, Reply {}, env.vars)
+            }
+            .Err(why) => (.Unknown, why.clone())
+        }
+    }
+    match state {
+        .Done => (.Done, if action == .Push && row.track { "Git confirms this was pushed. Check that the branch tracks its remote." } else { "Git confirms this finished." })
+        .Failed => (.Failed, if message.is_empty() { "Git confirms nothing was changed." } else { message })
+        _ => (.Unknown, "This was interrupted, and Git can't confirm how it ended. ${message.trim()}")
+    }
+}
+
 /// The one `git` command that changes a repository. Commits are named by id wherever Git allows,
 /// so a branch that moves in the last instant can't change what happens.
 priv fn write_job(c: Core, row: Row, action: Action) -> Job {
@@ -1682,7 +2387,7 @@ priv fn write_job(c: Core, row: Row, action: Action) -> Job {
             let id = if from.commit is .Some(s) { s.to_hex() } else { "" }
             return network(c, row.directory, ["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=check", to.remote.clone(), "$id:refs/heads/${to.branch}"])
         }
-        .Fetch => []
+        .Fetch | .Delete => []
     }
     Job { dir: row.directory.clone(), args: move args, kind: .Write }
 }
@@ -1715,7 +2420,7 @@ priv fn settle(c: Core, row: Row, action: Action, reply: Reply, env: Vec<str>) -
         .Create => made == to.commit
         _ => {
             let settings = run_one(env, Job { dir: row.directory.clone(), args: ["config", "--null", "--list"] }, never)
-            let kept = Config.parse(settings.out).branch(to.branch) == row.settings
+            let kept = Config.parse(settings.out).mark(to.branch) == row.settings
             let old = row.branch is .Some(b) && b == from.branch
             let on: Option<str> = if old { .Some(to.branch.clone()) } else { row.branch.clone() }
             made == to.commit && core.tips.get_cloned("refs/heads/${from.branch}").is_none() && kept && info.head == row.head && info.branch == on

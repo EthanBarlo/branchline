@@ -23,14 +23,39 @@ priv enum Answer {
     Step { root: str, step: gitops.Progress }
     Ended { root: str, outcome: gitops.Outcome }
     GitFailed { root: str, text: str }
+    Cloud { answer: cloud.Answer }
+    /// A change to the accounts ended, with why it failed or nothing.
+    Account { problem: str }
+    Accounts { list: Vec<remote.Connection>, problem: str }
+    Suggested { seq: u64, found: remote.Suggestions, problem: str }
+    Issue { key: str, issue: Option<remote.Issue>, problem: str }
+    TicketSaved
+    /// Everything is saved before an update, or why not.
+    Flushed { problem: str }
+    Update { answer: updates.Answer }
+    Began { how: updates.Started }
 }
 
 priv struct Read { want: desk.Want, seq: u64, host: u64 }
-priv struct Save { data: store.Snapshot, host: u64 }
+/// `last` asks for an answer either way, before an update.
+/// `then` is Bitbucket work that may only start once the comments it is about are on disk.
+priv struct Save { data: store.Snapshot, host: u64, last: bool = false, then: Vec<cloud.Ask> = [] }
 /// A question for the Git tab's own thread.
 priv struct GitJob { ask: gittab.Ask, root: str, host: u64 }
 
+/// Work for Atlassian's servers that doesn't touch a review's saved state.
+priv enum Quick { Cloud(cloud.Ask), Account(settings.Ask), Ticket(ticket.Ask) }
+
 const PAGE: u64 = 200
+
+/// Saves review state, notes that it changed and wakes the window to show it.
+priv layer Keeping(details: integrations.Integrations, news: std.sync.Atomic<bool>, host: std.sync.Atomic<u64>): remote.Keeper needs { std.sys.Fs, Wake } {
+    fn keep(review: str, state: remote.ReviewState) fails { remote.Failure } {
+        details.set_review(review, state)?
+        news.store(true, .Release)
+        let _ = Wake.post_event(host.load(.Acquire), EV_READY, 0, 0, 0)
+    }
+}
 
 /// Answers one Git tab question. `history` keeps the open history between pages.
 priv fn answer(ask: gittab.Ask, env: gitops.Env, root: str, mut history: Option<gitops.History>, halt: () -> bool, tell: gitops.Progress -> ()) -> Answer needs { std.sys.Fs, std.sys.Process } {
@@ -58,6 +83,66 @@ priv fn answer(ask: gittab.Ask, env: gitops.Env, root: str, mut history: Option<
         }
     }
 }
+
+/// Does everything that touches a Bitbucket review's saved state, one thing at a time.
+priv fn cloud_work(details: integrations.Integrations, jobs: std.sync.Channel<cloud.Ask>, answers: std.sync.Channel<Answer>, news: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, host: std.sync.Atomic<u64>) needs { remote.Bitbucket, pointers.Pointers, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, Wake } {
+    loop {
+        let ask = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let got: Option<cloud.Answer> = provide { Keeping(details, news, host) } {
+            errands.run(ask, details, stop, { move a =>
+                let _ = answers.send(.Cloud { answer: move a })
+                let _ = Wake.post_event(host.load(.Acquire), EV_READY, 0, 0, 0)
+            })
+        }
+        news.store(true, .Release)
+        if move got is .Some(a) { let _ = answers.send(.Cloud { answer: move a }) }
+        let _ = Wake.post_event(host.load(.Acquire), EV_READY, 0, 0, 0)
+    }
+}
+
+priv fn ticket_errand(ask: ticket.Ask, details: integrations.Integrations) -> Answer needs { remote.Jira, std.sys.Fs } {
+    match ask {
+        .Suggest { account, query, seq } => try { .Suggested { seq, found: remote.Jira.suggest(account, query)?, problem: "" } } catch { e => .Suggested { seq, found: remote.Suggestions {}, problem: e.message.clone() } }
+        .Issue { account, key } => try { .Issue { key: key.clone(), issue: .Some(remote.Jira.issue(account, key)?), problem: "" } } catch { e => .Issue { key: key.clone(), issue: .None, problem: e.message.clone() } }
+        .Save { review, choice } => { let _ = try { details.set_ticket(review, choice)?; true } catch { _ => false }; .TicketSaved }
+        _ => .TicketSaved
+    }
+}
+
+/// Lists pull requests, checks accounts and the like, beside whatever a review is doing.
+priv fn quick_work(details: integrations.Integrations, jobs: std.sync.Channel<Quick>, answers: std.sync.Channel<Answer>, news: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>, host: std.sync.Atomic<u64>) needs { remote.Bitbucket, remote.Jira, accounts.Accounts, pointers.Pointers, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, Wake } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        match move job {
+            .Cloud(ask) => {
+                let got: Option<cloud.Answer> = provide { Keeping(details, news, host) } { errands.run(ask, details, stop, { move _a => () }) }
+                if move got is .Some(a) { let _ = answers.send(.Cloud { answer: move a }) }
+            }
+            .Ticket(ask) => { let _ = answers.send(ticket_errand(ask, details)) }
+            .Account(ask) => {
+                if !(ask is .Accounts) { let _ = answers.send(.Account { problem: errands.account(ask) }) }
+                let _ = answers.send(.Accounts { list: accounts.Accounts.list(), problem: accounts.Accounts.problem() })
+            }
+        }
+        let _ = Wake.post_event(host.load(.Acquire), EV_READY, 0, 0, 0)
+    }
+}
+
+/// Checks for, downloads and installs updates, and tidies up after the last one.
+priv fn update_work(dir: str, jobs: std.sync.Channel<updates.Job>, answers: std.sync.Channel<Answer>, halt: std.sync.Atomic<bool>, host: std.sync.Atomic<u64>) needs { std.sys.Fs, updates.Machine, net.Net, Wake } {
+    let _ = answers.send(.Began { how: updates.started(dir) })
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let got = updates.work(job, dir, { => halt.load(.Acquire) }, { a =>
+            let _ = answers.send(.Update { answer: a.clone() })
+            let _ = Wake.post_event(host.load(.Acquire), EV_READY, 0, 0, 0)
+        })
+        let _ = answers.send(.Update { answer: move got })
+        let _ = Wake.post_event(host.load(.Acquire), EV_READY, 0, 0, 0)
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
 
 /// Puts a Git tab answer on screen, unless another project has been opened since. An action that
 /// ran may have changed the review.
@@ -118,12 +203,14 @@ priv fn read_work(jobs: std.sync.Channel<Read>, answers: std.sync.Channel<Answer
 }
 
 /// Writes saved reviews, in the order they changed.
-priv fn save_work(jobs: std.sync.Channel<Save>, answers: std.sync.Channel<Answer>) needs { std.sys.Fs, Wake } {
+priv fn save_work(jobs: std.sync.Channel<Save>, clouds: std.sync.Channel<cloud.Ask>, answers: std.sync.Channel<Answer>) needs { std.sys.Fs, Wake } {
     loop {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
         let ok = try { store.write(job.data)?; true } catch { _ => false }
-        if ok { continue }
-        let _ = answers.send(.Unsaved)
+        // Without the comments on disk, the next look at Bitbucket finds the same changes again.
+        if ok { for a in job.then { let _ = clouds.send(a.clone()) } }
+        if ok && !job.last { continue }
+        let _ = answers.send(if job.last { Answer.Flushed { problem: if ok { "" } else { "Your last changes couldn't be saved." } } } else { Answer.Unsaved })
         let _ = Wake.post_event(job.host, EV_READY, 0, 0, 0)
     }
 }
@@ -143,6 +230,7 @@ priv fn fresh_id() -> str needs { std.sys.Random } { try { store.new_id()? } cat
 
 /// Tops up what the window can't make for itself: ids and the time.
 priv fn supply(mut s: desk.State) needs { std.sys.Random, std.sys.Clock } {
+    s.ms = now_ms()
     if s.view.next_id.len() == 0 { s.view.next_id = fresh_id() }
     while s.ids.len() < 4 { s.ids.push(fresh_id()) }
     s.view.now = store.now()
@@ -254,8 +342,25 @@ priv fn action(word: str) -> Option<desk.Msg> {
         "back" => .Some(.Back)
         "forward" => .Some(.Forward)
         "add" => .Some(.Added(arg.clone()))
-        "light" => .Some(.Theme(.Light))
-        "dark" => .Some(.Theme(.Dark))
+        "light" => .Some(.Settings(.Theme(.Light)))
+        "dark" => .Some(.Settings(.Theme(.Dark)))
+        "requests" => .Some(.Cloud(.Show(.Requests)))
+        "take" => .Some(.Cloud(.Open(inbox.Ref { folder: if parts.len() > 1 { arg[0..arg.len() - parts[parts.len() - 1].len() - 1].clone() } else { "." }, id: std.num.parse_u64(parts[parts.len() - 1]) ?? 0 })))
+        "ticket" => .Some(.Ticket(.Press))
+        "ticket-pick" => .Some(.Ticket(.Pick))
+        "ticket-type" => .Some(.Ticket(.Typed(arg.clone())))
+        "summary" => .Some(.Settings(.View(.Summary)))
+        "links" => .Some(.Cloud(.Show(.Project)))
+        "load" => .Some(.Cloud(.Show(.Load)))
+        "publish" => .Some(.Cloud(.Show(.Publish)))
+        "send" => .Some(.Cloud(.Publish))
+        "approve" => .Some(.Cloud(.Show(.Approve)))
+        "merge" => .Some(.Cloud(.Show(.Merge)))
+        "run" => .Some(.Cloud(.Run))
+        "cleanup" => .Some(.Cloud(.Show(.Cleanup)))
+        "shut" => .Some(.Cloud(.Close))
+        "section" => .Some(.Settings(.Go(if arg == "jira" { .Jira } else if arg == "bitbucket" { .Bitbucket } else if arg == "updates" { .Updates } else if arg == "log" { .Log } else { .Look })))
+        "add-account" => .Some(.Settings(.Add(if arg == "jira" { .Jira } else { .Bitbucket })))
         "git" => .Some(.Go(.Git))
         "branch" => .Some(.Git(.Pick(n)))
         "fetch" => .Some(.Git(.Act(.Fetch)))
@@ -271,6 +376,17 @@ priv fn action(word: str) -> Option<desk.Msg> {
     }
 }
 
+/// The script as one message, or nothing, for each frame.
+priv fn cues(script: str) -> Vec<Option<desk.Msg>> {
+    let queue: Vec<Option<desk.Msg>> = [.None, .None]
+    for w in script.split(",") {
+        let star = w.find("*") ?? w.len()
+        let times = if star < w.len() { std.num.parse_u64(w[star + 1..w.len()].clone()) ?? 1 } else { 1 }
+        for _i in 0..times { queue.push(action(w[0..star].clone())) }
+    }
+    queue
+}
+
 /// Plays a comma-separated script offscreen. `word*N` repeats a word on N frames. Saves the last
 /// frame at `out`, or every frame in that folder when `film` is set, and answers how many.
 priv fn play(move state: desk.State, out: str, script: str, film: bool) -> u64 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -279,12 +395,7 @@ priv fn play(move state: desk.State, out: str, script: str, film: bool) -> u64 n
     let r = ui.app.Runner.open_headless<ui.app.Main, desk.Msg>()
     defer r.close()
     let s = move state
-    let queue: Vec<Option<desk.Msg>> = [.None, .None]
-    for w in script.split(",") {
-        let star = w.find("*") ?? w.len()
-        let times = if star < w.len() { std.num.parse_u64(w[star + 1..w.len()].clone()) ?? 1 } else { 1 }
-        for _i in 0..times { queue.push(action(w[0..star].clone())) }
-    }
+    let queue = cues(script)
     if !film { for _i in 0..30 { queue.push(.None) } }
     let n: u64 = 0
     while r.next(mut s, { _s, mut sh => sh.window(ui.app.MAIN, "Branchline", W, H) }, { _w, s, mut v => desk.draw(s, mut v) }, desk.on) {
@@ -357,22 +468,87 @@ priv fn choose_folder(mut s: desk.State) -> str needs { std.sys.Fs, ui.desktop.H
     root
 }
 
+/// Keeps Jira's own page in step with its frame, and does what it asks of the app.
+priv fn run_page(mut s: desk.State, host: u64, jobs: std.sync.Channel<Quick>) needs { jira_page.Web, jira_page.Rule, shell.Held } {
+    if std.mem.replace(mut s.ticket.session, .None) is .Some(taken) {
+        let p = move taken
+        p.run(host, s.ticket.target())
+        let ended: Option<bool> = .None
+        for a in std.mem.replace(mut p.asks, []) {
+            match a {
+                .Save { key, branch } => {
+                    let choice = integrations.TicketChoice { ticket: if key is .Some(k) { .Chosen { key: k.clone() } } else { .Cleared }, branch: .Some(branch.clone()) }
+                    let _ = jobs.send(.Ticket(.Save { review: s.ticket.review.clone(), choice: choice.clone() }))
+                    s.ticket.choice = move choice
+                    p.saved(key, "")
+                }
+                .Done { details } => ended = .Some(details)
+                _ => p.asks.push(a.clone())
+            }
+        }
+        if p.id > 0 {
+            let at = ticket.page_rect(s.w, s.h)
+            jira_page.place(p.id, at.x, at.y, at.w, at.h, s.page == .Review)
+        }
+        if ended is .Some(summary) {
+            s.ticket.sheet = .None
+            { let kept = s.ticket.choice.clone(); s.turn_ticket(kept) }
+            if summary { let cmds = ui.Cmds.new<desk.Msg>(); desk.on(mut s, .Ticket(.Summary), mut cmds) }
+        } else { s.ticket.session = .Some(move p) }
+    }
+}
+
+/// Removes what an earlier launch left behind: details of reviews that are gone, and reviews whose
+/// merge had finished.
+priv fn clear_up(mut s: desk.State, details: integrations.Integrations) {
+    let done: Vec<str> = []
+    for r in s.view.data.reviews { if r.remote == .Some(true) && details.review(r.id) is .Some(state) && closed.is_merge_complete(state) { done.push(r.id.clone()) } }
+    for id in done { s.cloud.gone.push(id.clone()) }
+    s.follow_cloud()
+}
+
+/// Runs the whole app offscreen from a script, saving each frame, instead of opening a window.
+priv struct Reel { out: str, script: str }
+
 /// Opens the window at once and fills it as the workers answer. `extra` is a repository to add.
-priv fn window(dir: str, extra: str) needs { ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, Wake } fails { std.sys.IoError } {
+priv fn window(dir: str, extra: str, log: str, reel: Option<Reel>) needs { ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, Wake, shell.Native, shell.Held, jira_page.Rule, updates.Machine, net.Net, accounts.Accounts, remote.Bitbucket, remote.Jira, jira_page.Web, pointers.Pointers } fails { std.sys.IoError } {
+    let live = reel is .None
+    if live { match shell.claim(dir, extra) {
+        .Ours => ()
+        .HandedOver => return
+        _ => { std.sys.Stdio.eprintln("branchline: another copy is using these reviews and didn't answer"); return }
+    } }
+    defer { if live { shell.release() } }
+    if live { shell.prepare() }
     let disk = store.open(dir)?
+    let details = integrations.open(dir)?
+    defer integrations.Integrations.close(move details)
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let reads = std.sync.Channel.new<Read>(0)
     let saves = std.sync.Channel.new<Save>(0)
     let answers = std.sync.Channel.new<Answer>(0)
     let git_jobs = std.sync.Channel.new<GitJob>(0)
     let halt = std.sync.Atomic.new(false)
+    let update_jobs = std.sync.Channel.new<updates.Job>(0)
+    let stop_update = std.sync.Atomic.new(false)
+    let host_now: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let env = gitops.Env.read()
+    let cloud_jobs = std.sync.Channel.new<cloud.Ask>(0)
+    let quick_jobs = std.sync.Channel.new<Quick>(0)
+    let news = std.sync.Atomic.new(false)
+    let stop_cloud = std.sync.Atomic.new(false)
+    let stop_quick = std.sync.Atomic.new(false)
     scope {
+        let clouds = fork { cloud_work(details, cloud_jobs, answers, news, stop_cloud, host_now) }
+        let quick = fork { quick_work(details, quick_jobs, answers, news, stop_quick, host_now) }
+        let updater = fork { update_work(dir, update_jobs, answers, stop_update, host_now) }
         let reader = fork { read_work(reads, answers) }
         let second = fork { read_work(reads, answers) }
-        let saver = fork { save_work(saves, answers) }
+        let saver = fork { save_work(saves, cloud_jobs, answers) }
         let git_worker = fork { git_work(env, git_jobs, answers, halt) }
-        let r = ui.app.Runner.open<ui.app.Main, desk.Msg>()
+        let r = if live { ui.app.Runner.open<ui.app.Main, desk.Msg>() } else { ui.app.Runner.open_headless<ui.app.Main, desk.Msg>() }
+        let queue: Vec<Option<desk.Msg>> = if reel is .Some(film) { cues(film.script) } else { [] }
+        let turns: u64 = 0
         let s = desk.State.new(W, H)
         s.view.data = disk.state.clone()
         supply(mut s)
@@ -384,12 +560,22 @@ priv fn window(dir: str, extra: str) needs { ui.WindowHost, ui.desktop.Host, std
         let busy = false
         let measured = false
         let first = extra.clone()
+        let place = shell.remembered(dir)
+        let shown = true
+        let flushing = false
+        let after_save: Vec<cloud.Ask> = []
+        s.settings.updates = updates.Updates.new(updates.Machine.me(), now_ms())
+        s.settings.log = log.clone()
+        clear_up(mut s, details)
+        s.settings.asks.push(.Accounts)
+        if live { s.dark = shell.look(0).dark }
+        s.dress()
+        // Without this the first turn waits for an event before it returns.
+        r.wake_now()
         while r.next(
             mut s,
             { s, mut sh =>
-                sh.window_with(ui.app.MAIN, match store.project(s.view.data, s.project) { .Some(p) => p.name.clone(), .None => "Branchline" }, ui.app.WindowSpec {
-                    kind: .Standard { initial_size: ui.app.Size.new(W, H), min: .Some(ui.app.Size.new(900.0, 520.0)) }, theme: if s.look.dark { .Dark } else { .Light }
-                })
+                sh.window_with(ui.app.MAIN, match store.project(s.view.data, s.project) { .Some(p) => p.name.clone(), .None => "Branchline" }, if live { shell.window(place, W, H, s.look.dark, shown) } else { ui.app.WindowSpec.standard(W, H) })
                 sh.on_change { info => .Resize { w: info.w, h: info.h } }
                 if !s.loading && s.page != .Settings { sh.every("refresh", std.time.seconds(4), .Tick) }
                 if s.loading && !s.slow { sh.every("slow", std.time.millis(200), .Slow) }
@@ -399,6 +585,57 @@ priv fn window(dir: str, extra: str) needs { ui.WindowHost, ui.desktop.Host, std
             desk.on,
         ) {
             let host = r.window_handle(ui.app.MAIN)
+            host_now.store(host, .Release)
+            if reel is .Some(film) {
+                if turns > 0 { let file = std.path.join(film.out, "${100000 + turns}.png"); let _ = r.with_window(ui.app.MAIN, { mut sh => let _ = sh.screenshot(file) }) }
+                if turns >= queue.len() { r.request_quit() } else if queue[turns] is .Some(m) { let _ = r.send(mut s, ui.app.MAIN, m.clone(), desk.on) }
+                turns += 1
+                r.invalidate(ui.app.MAIN)
+                r.wake_now()
+            }
+            if live { shell.attach(host) }
+            if live { shell.set_menu(shell.Menu { back: s.back.len() > 0, forward: s.forward.len() > 0, git: s.page == .Git, updating: s.settings.updates.busy() }) }
+            // The turn with the window hidden is over, so it can be shown again.
+            if !shown { shown = true; r.wake_now() }
+            while live && shell.next() is .Some(c) {
+                let press: Option<desk.Msg> = match c {
+                    .Settings => .Some(.Go(.Settings))
+                    .AddProject => .Some(.AddProject)
+                    .NewReview => .Some(.NewReview)
+                    .Reload => .Some(.Refresh)
+                    .Back => .Some(.Back)
+                    .Forward => .Some(.Forward)
+                    .Review => .Some(.Go(.Review))
+                    .Git => .Some(.Go(.Git))
+                    .Help => .Some(.Show(.Help))
+                    _ => .None
+                }
+                if press is .Some(m) { let _ = r.send(mut s, ui.app.MAIN, m.clone(), desk.on) }
+                match c {
+                    .Quit => r.request_quit()
+                    .Open { path } => first = path.clone()
+                    .Reopen => if shell.look(host).closed { shown = false } else { shell.forward(host) }
+                    .Appearance => { s.dark = shell.look(host).dark; s.dress() }
+                    .Moved => if shell.place(host) is .Some(at) { let _ = shell.remember(dir, at) }
+                    .Returned => s.settings.updates.tick(now_ms())
+                    .Updates => s.settings.updates.check(now_ms())
+                    .Link { url } => { let _ = shell.open_link(url) }
+                    // Page, Cleared and Kept belong to the Jira dialog.
+                    _ => ()
+                }
+                r.invalidate(ui.app.MAIN)
+                r.wake_now()
+            }
+            if live { s.settings.updates.tick(now_ms()) }
+            if s.settings.updates.phase == .Preparing && !flushing {
+                flushing = true
+                s.view.finish()
+                s.view.dirty = false
+                disk.state = s.view.data.clone()
+                let _ = saves.send(Save { data: store.snapshot(disk), host, last: true })
+            }
+            if std.mem.replace(mut s.settings.updates.job, .None) is .Some(job) { stop_update.store(false, .Release); let _ = update_jobs.send(job.clone()) }
+            if s.settings.updates.quit { r.request_quit() }
             if !measured { measured = true; let _ = r.with_window(ui.app.MAIN, { mut sh => measure(mut s, sh) }); r.invalidate(ui.app.MAIN) }
             if s.choose_folder || first.len() > 0 {
                 s.choose_folder = false
@@ -418,6 +655,50 @@ priv fn window(dir: str, extra: str) needs { ui.WindowHost, ui.desktop.Host, std
                 } catch { _ => s.problem = "Your Branchline reviews couldn't be read. They haven't been changed." }
                 r.invalidate(ui.app.MAIN)
             }
+            if std.mem.replace(mut s.recall, false) {
+                s.cloud.turn_project(s.project, details.project(s.project))
+                s.cloud.turn_review(s.view.review, if s.view.remote { details.review(s.view.review) } else { .None })
+                if s.view.remote { s.cloud.refresh(s.view) }
+                s.turn_ticket(details.ticket(s.view.review))
+            }
+            if news.swap(false, .AcqRel) && s.view.remote && details.review(s.view.review) is .Some(now) { cloud.take(mut s.cloud, .State { review: s.view.review.clone(), state: now.clone() }, mut s.view); r.invalidate(ui.app.MAIN) }
+            for a in std.mem.replace(mut s.cloud.asks, []) {
+                match a {
+                    .OpenUrl(url) => if !shell.open_link(url) { s.problem = "That link couldn't be opened" }
+                    .Discover { .. } | .List { .. } | .Open { .. } | .Closed { .. } => { stop_quick.store(false, .Release); let _ = quick_jobs.send(.Cloud(a.clone())) }
+                    .Settle { .. } => { after_save.push(a.clone()); s.view.dirty = true }
+                    _ => { let _ = cloud_jobs.send(a.clone()) }
+                }
+            }
+            // A stop applies to what is running; the next long errand starts afresh.
+            if s.cloud.stopping != stop_cloud.load(.Acquire) { stop_cloud.store(s.cloud.stopping, .Release) }
+            if s.ticket_moved() { s.turn_ticket(details.ticket(s.view.review)) }
+            for a in std.mem.replace(mut s.ticket.asks, []) {
+                match a {
+                    .Open(url) => if !shell.open_link(url) { s.problem = "That link couldn't be opened" }
+                    .Act(what) => if s.ticket.session is .Some(p) && p.id > 0 && live { jira_page.act(p.id, what) }
+                    _ => { let _ = quick_jobs.send(.Ticket(a.clone())) }
+                }
+            }
+            if live { run_page(mut s, host, quick_jobs) }
+            for a in std.mem.replace(mut s.settings.asks, []) {
+                match a {
+                    .Copy(text) => s.view.copy = .Some(text.clone())
+                    .PasteToken => {
+                        let text: Option<str> = .None
+                        let _ = r.with_window(ui.app.MAIN, { mut sh => text = sh.clipboard_read() })
+                        let _ = r.send(mut s, ui.app.MAIN, .Settings(.Token(text ?? "")), desk.on)
+                    }
+                    .Open(url) => { let _ = shell.open_link(url) }
+                    .OpenLog => { try { ui.desktop.reveal_file(s.settings.log)? } catch { _ => s.settings.problem = "There is no log yet. It starts with the first request." } }
+                    _ => {
+                        // Signing in to Jira's website belongs to the account, so it goes with the token.
+                        if live && a is .Disconnect(id) { try { jira_page.clear(id)? } catch { _ => () } }
+                        let _ = quick_jobs.send(.Account(a.clone()))
+                    }
+                }
+                r.invalidate(ui.app.MAIN)
+            }
             for w in std.mem.replace(mut s.wants, []) {
                 if w.quiet && busy { continue }
                 seq += 1
@@ -434,7 +715,18 @@ priv fn window(dir: str, extra: str) needs { ui.WindowHost, ui.desktop.Host, std
             while answers.try_recv() is .Ok(got) {
                 let done = match got { .Loaded { seq: n, .. } | .Same { seq: n } | .Failed { seq: n, .. } => n == seq, _ => false }
                 if done { busy = false }
-                take(mut s, move got, seq)
+                match move got {
+                    .Cloud { answer } => { cloud.take(mut s.cloud, move answer, mut s.view); s.follow_cloud() }
+                    .Account { problem } => s.settings.done(problem)
+                    .Accounts { list, problem } => { s.settings.show(list, problem); s.cloud.accounts = move list; s.turn_ticket(details.ticket(s.view.review)) }
+                    .Suggested { seq, found, problem } => s.ticket.suggested(seq, found, problem)
+                    .Issue { key, issue, problem } => s.ticket.read(key, issue, problem)
+                    .TicketSaved => s.turn_ticket(details.ticket(s.view.review))
+                    .Update { answer } => s.settings.updates.take(answer)
+                    .Flushed { problem } => { flushing = false; s.settings.updates.saved(problem) }
+                    .Began { how } => if how == .PutBack { s.problem = "The new version couldn't start, so the earlier one was put back." }
+                    other => { take(mut s, other.clone(), seq); { let kept = s.ticket.choice.clone(); s.turn_ticket(kept) } }
+                }
                 r.invalidate(ui.app.MAIN)
                 r.wake_now()
             }
@@ -451,7 +743,7 @@ priv fn window(dir: str, extra: str) needs { ui.WindowHost, ui.desktop.Host, std
             supply(mut s)
             if std.mem.replace(mut s.view.dirty, false) {
                 disk.state = s.view.data.clone()
-                let _ = saves.send(Save { data: store.snapshot(disk), host })
+                let _ = saves.send(Save { data: store.snapshot(disk), host, then: std.mem.replace(mut after_save, []) })
             }
         }
         // Keep a half-written comment, and don't leave until it is on disk.
@@ -461,9 +753,19 @@ priv fn window(dir: str, extra: str) needs { ui.WindowHost, ui.desktop.Host, std
         std.sync.Channel.close(saves)
         halt.store(true, .Release)
         std.sync.Channel.close(git_jobs)
+        stop_update.store(true, .Release)
+        stop_cloud.store(true, .Release)
+        stop_quick.store(true, .Release)
+        std.tasks.Task.join_ok(move saver)
+        std.sync.Channel.close(cloud_jobs)
+        std.sync.Channel.close(quick_jobs)
+        std.tasks.Task.join_ok(move clouds)
+        std.tasks.Task.join_ok(move quick)
+        net.Net.stop(.Some(updates.GROUP))
+        std.sync.Channel.close(update_jobs)
+        std.tasks.Task.join_ok(move updater)
         std.tasks.Task.join_ok(move reader)
         std.tasks.Task.join_ok(move second)
-        std.tasks.Task.join_ok(move saver)
         std.tasks.Task.join_ok(move git_worker)
         disk.state = s.view.data.clone()
         try { store.save(disk)?; std.sys.Fs.write_atomic(std.path.join(dir, PREFS), std.json.encode(s.prefs()))? } catch { _ => std.sys.Stdio.eprintln("branchline: your last changes couldn't be saved") }
@@ -471,12 +773,34 @@ priv fn window(dir: str, extra: str) needs { ui.WindowHost, ui.desktop.Host, std
     std.sync.Channel.release(move reads)
     std.sync.Channel.release(move saves)
     std.sync.Channel.release(move git_jobs)
+    std.sync.Channel.release(move update_jobs)
+    std.sync.Channel.release(move cloud_jobs)
+    std.sync.Channel.release(move quick_jobs)
     std.sync.Channel.release(move answers)
+}
+
+/// `--demo DIR REPO OUT SCRIPT`: films the app against a pretend Bitbucket and Jira. `DIR` holds its
+/// data and must be a folder of its own.
+priv fn demonstrate(dir: str, path: str, out: str, script: str) needs { ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, Wake, shell.Native, shell.Held, jira_page.Rule, jira_page.Web, updates.Machine, net.Net } fails { std.sys.IoError } {
+    let root = root_of(path)
+    let id = "00000000-0000-4000-8000-000000000001"
+    let disk = store.open(dir)?
+    try { let _ = store.add_project(mut disk.state, id, root, .Some("Shop"), .Some("main"), store.now())? } catch { _ => () }
+    store.save(disk)?
+    let details = integrations.open(dir)?
+    try { details.set_project(id, demo.settings())? } catch { e => std.sys.Stdio.eprintln("branchline: ${e.message}") }
+    integrations.Integrations.close(move details)
+    let world = std.sync.Shared.new_mutex(demo.new_world(40))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { demo.Bitbucket(world), demo.Pointers(world), demo.Jira(world), demo.Accounts() } { window(dir, "", "", .Some(Reel { out: out.clone(), script: script.clone() }))? }
+    for w in std.sync.Shared.with_mutex(world, { mut x => x.writes.clone() }) { std.sys.Stdio.write_out("$w\n")? }
 }
 
 pub fn main() -> u8 {
     // Environment variables are copied once, because reading them live isn't safe on the workers.
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, Wake, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.Env = std.sys.Env.Snapshot } {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, Wake, std.tasks.Tasks = std.tasks.PoolTasks } { provide {
+        std.sys.Env = std.sys.Env.Snapshot, accounts.Keychain, accounts.Vault.Live, shell.Native, shell.Held, jira_page.Rule, jira_page.Web, updates.Native, updates.Machine.Mac, net.Native, net.Net.Live
+    } {
         let args = std.os.args()
         try {
             if args.len() == 4 && args[0] == "--bench" { bench(args[1], args[2], args[3])?; return 0 }
@@ -486,9 +810,18 @@ pub fn main() -> u8 {
                 std.sys.Stdio.write_out(frames(open(args[1], args[2], args[3])?, std.num.parse_u64(args[4]) ?? 300, args[5]))?
                 return 0
             }
+            if args.len() == 5 && args[0] == "--demo" { demonstrate(args[1], args[2], args[3], args[4])?; return 0 }
             if args.len() <= 1 && !(args.len() == 1 && args[0].starts_with("--")) {
                 // `BRANCHLINE_DATA` points tests at a folder of their own.
-                window(std.sys.Env.var("BRANCHLINE_DATA") ?? store.default_dir(std.sys.Env.var("HOME") ?? "/tmp"), if args.len() == 1 { args[0].clone() } else { "" })?
+                let home = std.sys.Env.var("HOME") ?? "/tmp"
+                let own = std.sys.Env.var("BRANCHLINE_DATA")
+                let dir = own.clone() ?? store.default_dir(home)
+                let log = std.path.join(if own is .Some(_) { dir.clone() } else { std.path.join(home, "Library/Logs/Branchline Native") }, diagnostics.FILE)
+                provide { diagnostics.Diagnostics.File(log.clone(), diagnostics.MAX_BYTES), pointers.Pointers.Live(pointers.Bench.new(std.path.join(dir, "git"))) } {
+                    provide { accounts.Accounts.Live(dir.clone()) } { provide { remote.Bitbucket.Live, remote.Jira.Live } {
+                        window(dir, if args.len() == 1 { args[0].clone() } else { "" }, log, .None)?
+                    } }
+                }
                 return 0
             }
         } catch {

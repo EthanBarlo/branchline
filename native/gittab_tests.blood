@@ -1,0 +1,555 @@
+/// The tab's rules, without a window, and the desk against temporary repositories.
+namespace branchline.gittab
+
+priv fn oid(n: u64) -> git.Oid { git.Oid.hash_object(.Sha1, .Blob, std.bytes.of_str("$n")) }
+
+priv fn commit(repository: u32, n: u64, parents: Vec<u64>, subject: str) -> branchline.gitops.Commit {
+    branchline.gitops.Commit { id: oid(n), parents: [oid(p) for p in parents], author: "A", email: "a@example.com", date: 0, zone: 0, committed: 0, subject: subject.clone(), body: "", labels: [], repository }
+}
+
+priv fn place(repository: u64, n: u64) -> branchline.gitops.Place { branchline.gitops.Place { repository, commit: oid(n) } }
+
+priv fn branch(remote: str, name: str, places: Vec<branchline.gitops.Place>) -> branchline.gitops.Branch { branchline.gitops.Branch { name: name.clone(), remote: remote.clone(), places: places.clone() } }
+
+/// Two repositories, with `main` checked out in both.
+priv fn sample() -> branchline.gitops.Snapshot {
+    let main: Vec<branchline.gitops.Place> = [branchline.gitops.Place { current: true, ..place(0, 1) }, branchline.gitops.Place { current: true, ..place(1, 2) }]
+    let ahead = branchline.gitops.Place { incoming: .Some(2), outgoing: .Some(1), ..place(0, 3) }
+    branchline.gitops.Snapshot {
+        repositories: [branchline.gitops.Repository { path: ".", directory: "/r", level: 0, remotes: ["origin"] }, branchline.gitops.Repository { path: "libs/core", directory: "/r/libs/core", level: 1, remotes: ["origin"] }]
+        branches: [branch("", "feature/deep/b", [ahead.clone(), place(1, 4)]), branch("", "feature/a", [place(0, 5)]), branch("", "feature", [place(1, 6)]), branch("", "main", main), branch("origin", "feature/a", [place(0, 5)]), branch("origin", "main", [place(0, 1)])]
+        refs: "one"
+    }
+}
+
+priv fn started() -> State {
+    let s = State.new(600.0)
+    s.open("p", "app", "/r")
+    s.work = []
+    s.take("p", .Opened { view: branchline.gitstore.View {}, snap: .None, unsure: .None, note: "", now: 0, zone: 0 })
+    s.take("p", .Status { snap: sample(), done: true })
+    s.take("p", .Settled { now: 0, zone: 0 })
+    s.work = []
+    s
+}
+
+priv fn listed(s: State) -> str {
+    let out: Vec<str> = []
+    for r in s.rows { out.push("${r.depth}${match r.kind { .Section => "#", .Folder => "/", .Branch => if r.star { "*" } else { "-" } }}${r.name}") }
+    std.text.join(out, " ")
+}
+
+priv fn go(mut s: State, move m: Msg) { on(mut s, move m, ui.key("t")) }
+
+priv fn row_named(s: State, name: str) -> u64 { for i in 0..s.rows.len() { if s.rows[i].name == name { return i } }; NONE }
+
+/// Finishes the preview the tab just asked for.
+priv fn plan(mut s: State, rows: Vec<branchline.gitops.Row>, ready: bool) {
+    let p = branchline.gitops.sample_preview(s.request, rows, ready)
+    s.take("p", .Planned(move p))
+}
+
+priv fn row(path: str) -> branchline.gitops.Row { branchline.gitops.Row { path: path.clone(), directory: "/r", level: 0 } }
+
+priv fn runs(s: State) -> u64 { let n: u64 = 0; for a in s.work { if a is .Run(_) { n += 1 } }; n }
+
+// ---- The graph ----
+
+test "a merge opens a second lane and closes it at the shared parent" {
+    let open: Vec<Option<Wait>> = []
+    let merge = trace(mut open, [commit(0, 4, [3, 2], "")])
+    assert merge.at == 0 && merge.merge && open.len() == 2
+    assert trace(mut open, [commit(0, 3, [1], "")]).at == 0
+    let side = trace(mut open, [commit(0, 2, [1], "")])
+    assert side.at == 1 && side.edges.contains(Edge { from: 1, to: 0, top: false }) && open.len() == 1
+    assert trace(mut open, [commit(0, 1, [], "")]).at == 0 && open.len() == 0
+}
+
+test "the same commit in two repositories keeps two lanes" {
+    let open: Vec<Option<Wait>> = []
+    let _ = trace(mut open, [commit(0, 2, [1], "")])
+    assert trace(mut open, [commit(1, 2, [1], "")]).at == 1
+    assert trace(mut open, [commit(1, 1, [], "")]).at == 1 && open.len() == 1
+}
+
+test "lanes stay few however many branches are open, and what has no lane is marked" {
+    let open: Vec<Option<Wait>> = []
+    let cut: u64 = 0
+    for i in 0..30 { if trace(mut open, [commit(0, 100 + i, [200 + i], "")]).cut { cut += 1 } }
+    assert open.len() == MAX_LANES && cut == 20
+    assert trace(mut open, [commit(0, 129, [300, 301, 302], "")]).edges.len() <= MAX_LANES * 2 + 2
+    let full: Vec<Option<Wait>> = []
+    for i in 0..MAX_LANES { let _ = trace(mut full, [commit(0, 400 + i, [500 + i], "")]) }
+    assert trace(mut full, [commit(0, 500, [600, 601], "")]).more
+}
+
+test "only merges that name both branches can be joined" {
+    assert merge_name(commit(0, 1, [2, 3], "Merge branch 'v3.5' into staging")) == "Merge branch 'v3.5' into staging"
+    assert merge_name(commit(0, 1, [2, 3], "Merge remote-tracking branch 'v3.5' into staging")).len() > 0
+    for x in ["Merge branch 'v3.5'", "Merge branch '' into x", "Merged in feature (pull request #42)"] { assert merge_name(commit(0, 1, [2, 3], x)).is_empty() }
+    assert merge_name(commit(0, 1, [2], "Merge branch 'a' into b")).is_empty() && merge_name(commit(0, 1, [2, 3, 4], "Merge branch 'a' into b")).is_empty()
+}
+
+test "neighbouring merges of the same branches become one line, also across pages, and keep every outside parent" {
+    let s = started()
+    let same = "Merge branch 'v3' into dev"
+    s.add_commits([commit(0, 9, [8], "Work"), commit(0, 8, [6, 7], same)], true, true)
+    s.add_commits([commit(1, 5, [4, 3], same), commit(0, 6, [2, 1], same), commit(1, 20, [], "Merge branch 'v3' into main")], false, false)
+    assert s.lines.len() == 3 && s.lines[1].count == 3
+    // 7, 4, 3, 2 and 1 are outside; 6 is one of the merges themselves.
+    let down: u64 = 0
+    for e in s.lines[1].lanes.edges { if !e.top { down += 1 } }
+    assert down == 5
+}
+
+// ---- The history ----
+
+test "a refresh keeps the chosen commit and the place in the list" {
+    let s = started()
+    let page: Vec<branchline.gitops.Commit> = []
+    for i in 0..500 { page.push(commit(0, 1000 - i, [999 - i], "Change $i")) }
+    s.add_commits(page.clone(), true, true)
+    go(mut s, .Choose { line: 300, open: true })
+    let off = s.history.offset()
+    page.push(commit(0, 500, [], "First"))
+    s.add_commits(move page, false, true)
+    assert s.chosen == 300 && s.opened && s.history.offset() == off
+    s.add_commits([commit(0, 1, [], "Other")], false, true)
+    assert s.chosen == NONE && !s.opened
+}
+
+test "the chosen branch's commit is looked for in later pages, until the user scrolls" {
+    let s = started()
+    s.seeking = true
+    s.sources = [".", "libs/core"]
+    s.work = []
+    s.picked = 1
+    s.add_commits([commit(0, 50, [5], "Newer")], true, true)
+    assert s.work.len() == 1 && s.work[0] is .More { .. }
+    s.add_commits([commit(0, 5, [], "Tip")], false, false)
+    assert s.chosen == 1 && !s.seeking
+    s.seeking = true
+    go(mut s, .HistoryScroll(10.0))
+    assert !s.seeking
+}
+
+test "history is read again only when a branch moved, and answers to old questions are dropped" {
+    let s = started()
+    let tag = s.tag
+    s.take("p", .Status { snap: sample(), done: true })
+    assert s.work.is_empty() && s.tag == tag
+    let moved = sample()
+    moved.refs = "two"
+    s.take("p", .Status { snap: move moved, done: true })
+    assert s.tag == tag + 1 && s.work.len() == 1 && s.work[0] is .History { folders, .. } && folders.len() == 2
+    s.take("p", .Commits { page: [commit(0, 1, [], "Old")], more: false, first: true, problems: [], tag })
+    assert s.commits.is_empty()
+    s.take("other", .Commits { page: [commit(0, 1, [], "Elsewhere")], more: false, first: true, problems: [], tag: s.tag })
+    assert s.commits.is_empty()
+}
+
+test "searching commits looks at messages, people, ids, labels and repositories" {
+    let s = started()
+    s.sources = [".", "libs/core"]
+    let named = commit(1, 3, [], "Third")
+    named.labels = [branchline.gitops.Label { kind: .Tag, name: "v9" }]
+    s.add_commits([commit(0, 1, [], "Fix the login"), commit(0, 2, [], "Other"), move named], false, true)
+    go(mut s, .HuntText("LOGIN"))
+    assert s.hits.len() == 1 && s.hits[0] == 0
+    for t in ["v9", "libs/core", oid(3).to_hex()[0..8].clone()] { go(mut s, .HuntText(t.clone())); assert s.hits.len() == 1 && s.hits[0] == 2 }
+    go(mut s, .HuntNext)
+    assert s.chosen == 2
+    go(mut s, .HuntDone)
+    assert s.hits.is_empty()
+}
+
+test "dates are shown on the user's clock" {
+    let noon: i64 = 1_798_113_600
+    assert when(noon, 0, noon, 0) == "Today 12:00" && when(noon, 0, noon, 3600) == "Today 13:00"
+    assert when(noon - 86400, 0, noon, 0) == "Yesterday 12:00" && when(noon - 13 * 3600, 0, noon, 0) == "Yesterday 23:00"
+    assert when(noon - 86400 * 3, 0, noon, 0) == "21 Dec" && when(951782400, 0, noon, 0) == "29 Feb 2000"
+    assert when(0, -60, 0, 0) == "1969-12-31" && when(951782400, 0, 0, 0) == "2000-02-29"
+}
+
+// ---- The branch list ----
+
+test "branches sit in folders under Local and each remote, with checked-out ones on top" {
+    let s = started()
+    assert listed(s) == "0#Local 1-main 1/feature 2/deep 3-b 2-a 1-feature 0#Remote 1/origin 2/feature 3-a 2-main"
+    go(mut s, .Star(1))
+    assert listed(s).starts_with("0#Local 1*feature/a 1-main 1/feature 2/deep 3-b 1-feature")
+    assert s.work.len() == 1 && s.work[0] is .Remember(v) && v.favourites[0] == "Local/feature/a"
+}
+
+test "a shut folder adds up what it hides, is remembered, and search looks inside" {
+    let s = started()
+    go(mut s, .Press(row_named(s, "feature")))
+    assert listed(s).starts_with("0#Local 1-main 1/feature 1-feature 0#Remote") && s.rows[2].down == 2 && s.rows[2].up == 1
+    assert s.work[0] is .Remember(v) && v.folded.len() == 1 && v.folded[0] == "Local/feature"
+    go(mut s, .Query("DEEP"))
+    assert listed(s) == "0#Local 1/feature 2/deep 3-b"
+    // A repository's path finds the branches it has.
+    go(mut s, .Query("libs/core"))
+    assert listed(s) == "0#Local 1-main 1/feature 2/deep 3-b 1-feature"
+    go(mut s, .Query("nothing like it"))
+    assert s.rows.is_empty()
+    go(mut s, .FindDone { clear: true })
+    assert listed(s).starts_with("0#Local 1-main 1/feature 1-feature")
+}
+
+test "counts say when some repositories can't tell" {
+    let known = branchline.gitops.Place { incoming: .Some(2), outgoing: .Some(0), ..place(0, 1) }
+    assert counts([known.clone(), known.clone()], true) == "4" && counts([known.clone(), place(1, 1)], true) == "2+?"
+    assert counts([known.clone()], false) == "" && counts([place(0, 1)], true) == ""
+}
+
+test "the keyboard walks the list, folds, picks, and crosses to the history" {
+    let s = started()
+    assert s.rows[s.at].name == "main"
+    go(mut s, .Move(1))
+    go(mut s, .Fold { open: false })
+    assert s.rows[s.at].name == "feature" && !s.rows[s.at].open
+    go(mut s, .Fold { open: true })
+    assert s.rows[s.at].open
+    go(mut s, .Fold { open: true })
+    assert s.rows[s.at].name == "deep"
+    go(mut s, .Move(1))
+    go(mut s, .Enter)
+    assert s.branch() is .Some(b) && b.name == "feature/deep/b"
+    go(mut s, .Fold { open: false })
+    assert s.rows[s.at].name == "deep"
+    go(mut s, .Move(std.i64.MIN))
+    assert s.at == 0
+    go(mut s, .Move(std.i64.MAX))
+    assert s.at == s.rows.len() - 1
+    s.add_commits([commit(0, 2, [1], "Two"), commit(0, 1, [], "One")], false, true)
+    go(mut s, .Fold { open: true })
+    assert s.pane == .Log && s.chosen == 0
+    go(mut s, .Move(1))
+    go(mut s, .Enter)
+    assert s.chosen == 1 && s.opened
+    go(mut s, .Fold { open: false })
+    go(mut s, .Fold { open: false })
+    assert !s.opened && s.pane == .Branches
+}
+
+test "the menu skips what can't be used, and says so for the right branches" {
+    let s = started()
+    let main = row_named(s, "main")
+    go(mut s, .MenuAt { row: main, x: 10.0, y: 10.0 })
+    assert s.menu is .Some(_)
+    let all = entries(s, .Branch)
+    for e in all { if e.label == "Delete" { assert !e.ready } else if e.label == "Pull" { assert e.ready } }
+    go(mut s, .MenuMove(-1))
+    assert s.menu is .Some(m) && all[m.at].label == "Add to favourites"
+    go(mut s, .MenuMove(-1))
+    assert s.menu is .Some(m) && all[m.at].label == "Rename"
+    go(mut s, .MenuClose)
+    s.at = s.rows.len() - 1
+    go(mut s, .MenuHere)
+    for e in entries(s, .Branch) { if e.label == "Delete" || e.label == "Check out" { assert e.ready } else if e.label == "Pull" || e.label == "Push" || e.label == "Rename" { assert !e.ready } }
+}
+
+// ---- Which actions ask ----
+
+test "a ready action runs straight away" {
+    for action in [branchline.gitops.Action.Pull, branchline.gitops.Action.Push, branchline.gitops.Action.Checkout] {
+        let s = started()
+        go(mut s, .Act(action))
+        assert s.stage == .Preparing && s.sheet == .None && runs(s) == 0
+        plan(mut s, [row(".")], true)
+        assert s.stage == .Running && runs(s) == 1
+        s.take("p", .Ended(branchline.gitops.Outcome { end: .Completed, rows: [] }))
+        assert s.stage == .Closed && s.toast is .Some(t) && t.mood == .Good
+    }
+}
+
+test "creating a branch on a remote and every delete ask first" {
+    let s = started()
+    go(mut s, .Act(.Push))
+    plan(mut s, [branchline.gitops.Row { publishes: true, ..row(".") }], true)
+    assert s.sheet == .Confirm && runs(s) == 0
+    go(mut s, .Confirm)
+    assert s.stage == .Running && runs(s) == 1
+    let d = started()
+    go(mut d, .Pick(1))
+    go(mut d, .Act(.Delete))
+    assert d.sheet == .Confirm
+    go(mut d, .Confirm)
+    assert runs(d) == 0
+    plan(mut d, [branchline.gitops.Row { unmerged: 1, blockers: ["1 unmerged commit"], ..row(".") }], false)
+    go(mut d, .Confirm)
+    assert runs(d) == 0
+    go(mut d, .Force(true))
+    // An answer to the question before this one changes nothing.
+    let old = branchline.gitops.sample_preview(branchline.gitops.Request { force: false, ..d.request.clone() }, [row(".")], true)
+    d.take("p", .Planned(move old))
+    assert d.stage == .Preparing && d.hurry == false
+    plan(mut d, [row(".")], true)
+    assert d.stage == .Asking && runs(d) == 0
+    go(mut d, .Confirm)
+    assert runs(d) == 1
+}
+
+test "what can't run explains itself and never runs" {
+    let s = started()
+    go(mut s, .Act(.Checkout))
+    plan(mut s, [branchline.gitops.Row { blockers: ["Commit or stash your file changes first."], ..row(".") }], false)
+    assert s.toast is .Some(t) && t.mood == .Bad && t.details && t.lines[0].contains("Commit or stash")
+    go(mut s, .Details)
+    assert s.sheet == .Details
+    go(mut s, .Confirm)
+    go(mut s, .Close)
+    assert runs(s) == 0 && s.sheet == .None
+    go(mut s, .Act(.Push))
+    plan(mut s, [branchline.gitops.Row { incoming: .Some(2), outgoing: .Some(0), blockers: ["Pull first."], ..row(".") }], false)
+    assert s.sheet == .Incoming
+    go(mut s, .Close)
+    go(mut s, .Act(.Push))
+    plan(mut s, [branchline.gitops.Row { choices: ["origin", "backup"], blockers: ["Choose a remote."], ..row(".") }], false)
+    assert s.sheet == .Confirm
+    go(mut s, .Publish { path: ".", remote: "backup" })
+    go(mut s, .Publish { path: ".", remote: "origin" })
+    let mine = [p.remote.clone() for p in s.request.publish if p.path == "."]
+    assert mine.len() == 1 && mine[0] == "origin"
+    go(mut s, .Close)
+    assert s.stopping
+    plan(mut s, [row(".")], true)
+    assert s.stage == .Closed && runs(s) == 0
+    go(mut s, .Act(.Pull))
+    plan(mut s, [branchline.gitops.Row { noop: true, ..row(".") }], true)
+    assert runs(s) == 0 && s.toast is .Some(t) && t.title == "Already up to date"
+}
+
+test "a bad new name keeps the dialog open, and a good one ends on the new branch" {
+    let s = started()
+    go(mut s, .Star(1))
+    go(mut s, .Pick(1))
+    go(mut s, .Act(.Rename))
+    assert s.sheet == .Name && s.request.name == "feature/a"
+    go(mut s, .NameDone)
+    assert s.stage == .Asking
+    go(mut s, .Name(" main "))
+    go(mut s, .NameDone)
+    plan(mut s, [branchline.gitops.Row { blockers: ["A branch called main already exists."], ..row(".") }], false)
+    assert s.sheet == .Name && s.said.contains("already exists") && s.stage == .Asking
+    go(mut s, .Name("topic/new"))
+    go(mut s, .NameDone)
+    plan(mut s, [row(".")], true)
+    assert runs(s) == 1 && s.sheet == .None
+    s.take("p", .Ended(branchline.gitops.Outcome { end: .Completed, rows: [] }))
+    let after = sample()
+    after.branches[1] = branch("", "topic/new", [place(0, 5)])
+    s.take("p", .Status { snap: move after, done: true })
+    assert s.branch() is .Some(b) && b.name == "topic/new" && s.view.favourites[0] == "Local/topic/new"
+}
+
+// ---- Keeping up to date ----
+
+test "a fetch is due on opening, every five minutes, and on focus only when stale" {
+    let min: u64 = 60_000_000_000
+    assert branchline.gitstore.fetch_due(0, .None, true) && !branchline.gitstore.fetch_due(9 * min, .None, false)
+    assert !branchline.gitstore.fetch_due(9 * min, .Some(5 * min), true) && branchline.gitstore.fetch_due(10 * min, .Some(5 * min), true)
+}
+
+test "the timer fetches when due, reads otherwise, and never piles up or interrupts an action" {
+    let min: u64 = 60_000_000_000
+    let s = started()
+    s.tick(min, true)
+    assert s.work.len() == 1 && s.work[0] is .Fetch && s.fetching
+    s.tick(2 * min, true)
+    assert s.work.len() == 1
+    s.take("p", .Fetched)
+    s.take("p", .Settled { now: 0, zone: 0 })
+    s.tick(3 * min, true)
+    assert s.work.len() == 2 && s.work[1] is .Status && s.toast is .None
+    s.take("p", .Settled { now: 0, zone: 0 })
+    s.tick(7 * min, false)
+    assert s.work.len() == 2
+    s.tick(7 * min, true)
+    assert s.work.len() == 3 && s.work[2] is .Fetch
+    // The user goes first: the fetch makes way and is due again afterwards.
+    go(mut s, .Act(.Push))
+    assert s.hurry && s.last_fetch is .None
+    s.take("p", .Settled { now: 0, zone: 0 })
+    s.tick(8 * min, true)
+    assert s.work.len() == 4
+}
+
+test "saved branches show at once and give way to live ones, keeping the choice" {
+    let s = State.new(600.0)
+    s.open("p", "app", "/r")
+    let old = sample()
+    old.refs = "saved"
+    s.take("p", .Opened { view: branchline.gitstore.View { picked: "Local/feature/a" }, snap: .Some(move old), unsure: .None, note: "", now: 0, zone: 0 })
+    assert !s.live && s.rows.len() > 0 && s.branch() is .Some(b) && b.name == "feature/a"
+    let part = sample()
+    part.pending = ["libs/core"]
+    s.take("p", .Status { snap: move part, done: false })
+    assert !s.live
+    s.take("p", .Status { snap: sample(), done: true })
+    assert s.live && s.branch() is .Some(b) && b.name == "feature/a"
+}
+
+namespace branchline.gitops
+
+/// Asks `d` something and returns everything it said.
+priv fn hear(mut d: branchline.gitstore.Desk, move ask: branchline.gitstore.Ask) -> Vec<branchline.gitstore.News> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<branchline.gitstore.News> = []
+    d.answer(ask, never, { n => out.push(n.clone()) })
+    out
+}
+
+priv fn planned(news: Vec<branchline.gitstore.News>) -> Preview {
+    for n in news { if n is .Planned(p) { return p.clone() } }
+    sample_preview(Request { action: .Fetch }, [], false)
+}
+
+priv fn ended(news: Vec<branchline.gitstore.News>) -> Outcome {
+    for n in news { if n is .Ended(o) { return o.clone() } }
+    Outcome { end: .Refused, message: "nothing ended" }
+}
+
+priv fn unsure(news: Vec<branchline.gitstore.News>) -> Option<branchline.gitstore.Receipt> {
+    let out: Option<branchline.gitstore.Receipt> = .None
+    for n in news { if n is .Unsure(r) { out = r.clone() } }
+    out
+}
+
+/// Opens `root` as project `id` on a desk that has just started, as after a restart.
+priv fn desk(data: str, id: str, root: str) -> branchline.gitstore.Desk needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let d = branchline.gitstore.Desk.open(Env.read(), data)
+    let _ = hear(mut d, .Open { project: id.clone(), root: root.clone() })
+    d
+}
+
+/// Makes the last action in the saved receipts look as if the app stopped in the middle of it.
+priv fn cut_short(data: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "$data/git-workflow.json"
+    let text = std.sys.Fs.read_text(path)?
+    std.sys.Fs.write(path, std.bytes.of_str(text.replace("\"Completed\"", "\"Running\"").replace("\"Failed\"", "\"Running\"").replace("\"Done\"", "\"Running\"")))?
+}
+
+test "the desk shows saved branches before reading Git, and not for a project that moved" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitstore")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let data = "$base/data"
+        let d = desk(data, "p", dir)
+        let first = hear(mut d, .Status)
+        assert first[first.len() - 1] is .Settled { .. }
+        let file = "$data/git-status-cache.json"
+        let was = std.sys.Fs.stat(file)?
+        // Nothing changed, so nothing is said or written.
+        assert hear(mut d, .Status).len() == 1 && std.sys.Fs.stat(file)? == was
+        let _ = hear(mut d, .Remember(branchline.gitstore.View { favourites: ["Local/main"] }))
+        let _ = git_in(dir, ["branch", "later"], T0)?
+        let again = branchline.gitstore.Desk.open(Env.read(), data)
+        let opened = hear(mut again, .Open { project: "p", root: dir.clone() })
+        assert opened[0] is .Opened { snap, view, .. } && snap is .Some(s) && s.branches.len() == 2 && view.favourites.len() == 1
+        assert hear(mut again, .Open { project: "p", root: base.clone() })[0] is .Opened { snap: .None, .. }
+        std.sys.Fs.write(file, std.bytes.of_str("{damaged"))?
+        let third = branchline.gitstore.Desk.open(Env.read(), data)
+        assert hear(mut third, .Open { project: "p", root: dir.clone() })[0] is .Opened { snap: .None, .. }
+    }
+}
+
+test "every action leaves a receipt, and an interrupted one is settled by Git and not repeated" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitstore")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let data = "$base/data"
+        let d = desk(data, "p", dir)
+        let plan = planned(hear(mut d, .Preview(Request { action: .Create, branch: "main", name: "made" })))
+        assert plan.ready
+        let ran = hear(mut d, .Run(plan.clone()))
+        assert ended(ran).end == .Completed
+        assert std.sys.Fs.read_text("$data/git-workflow.json")?.contains("Completed")
+        cut_short(data)?
+        let again = desk(data, "p", dir)
+        assert unsure(hear(mut again, .Status)) is .None
+        assert std.sys.Fs.read_text("$data/git-workflow.json")?.contains("Git confirms this finished.")
+        // Undone by hand: Git confirms it isn't there, and it isn't made again.
+        let _ = git_in(dir, ["branch", "-D", "made"], T0)?
+        cut_short(data)?
+        std.sys.Fs.write("$data/git-workflow.json", std.bytes.of_str(std.sys.Fs.read_text("$data/git-workflow.json")?.replace("\"Interrupted\"", "\"Running\"")))?
+        let third = desk(data, "p", dir)
+        assert unsure(hear(mut third, .Status)) is .None && !has(dir, "refs/heads/made")
+    }
+}
+
+test "an uncertain result blocks every project on that repository until the user has looked" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitstore")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let data = "$base/data"
+        let _ = git_in(dir, ["branch", "feature"], T0)?
+        let d = desk(data, "p", dir)
+        let plan = planned(hear(mut d, .Preview(Request { action: .Checkout, branch: "feature" })))
+        let _ = hear(mut d, .Run(plan.clone()))
+        cut_short(data)?
+        let _ = git_in(dir, ["switch", "-qc", "elsewhere"], T0)?
+        let _ = commit(dir, "x.txt", "x", T0 + 10)?
+        let other = desk(data, "alias", dir)
+        assert unsure(hear(mut other, .Status)) is .Some(r) && r.phase == .Interrupted && r.unsure()
+        let want = Request { action: .Create, branch: "main", name: "next" }
+        let held = planned(hear(mut other, .Preview(want.clone())))
+        assert !held.ready && held.rows[0].blockers[0].contains("uncertain results")
+        assert unsure(hear(mut other, .Acknowledge)) is .None
+        assert planned(hear(mut other, .Preview(want.clone()))).ready
+        // Also after another restart.
+        let last = desk(data, "p", dir)
+        assert unsure(hear(mut last, .Status)) is .None
+    }
+}
+
+test "nothing starts when its receipt can't be written, and damaged receipts are kept" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitstore")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        // A file where the folder should be.
+        std.sys.Fs.write("$base/data", std.bytes.of_str("x"))?
+        let d = desk("$base/data", "p", dir)
+        let plan = planned(hear(mut d, .Preview(Request { action: .Create, branch: "main", name: "made" })))
+        let ran = hear(mut d, .Run(plan.clone()))
+        assert ended(ran).end == .Cancelled && ended(ran).message.contains("couldn't be written down")
+        assert !has(dir, "refs/heads/made")
+        std.sys.Fs.make_dir_all("$base/other")?
+        std.sys.Fs.write("$base/other/git-workflow.json", std.bytes.of_str("{oops"))?
+        let e = branchline.gitstore.Desk.open(Env.read(), "$base/other")
+        assert hear(mut e, .Open { project: "p", root: dir.clone() })[0] is .Opened { note, .. } && note.contains("couldn't be read")
+        assert std.sys.Fs.read_text("$base/other/git-workflow.json.damaged")? == "{oops"
+        // One that is there but can't be read isn't taken for none, and isn't written over.
+        std.sys.Fs.make_dir_all("$base/third/git-workflow.json/inside")?
+        let f = branchline.gitstore.Desk.open(Env.read(), "$base/third")
+        assert hear(mut f, .Open { project: "p", root: dir.clone() })[0] is .Opened { note, .. } && note.contains("couldn't be read")
+        assert std.sys.Fs.exists("$base/third/git-workflow.json.damaged/inside")?
+    }
+}
+
+test "a fetch on the desk remembers when it worked, across restarts and failures" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitstore")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let data = "$base/data"
+        let d = desk(data, "p", dir)
+        let _ = hear(mut d, .Fetch)
+        let _ = git_in(dir, ["remote", "set-url", "origin", "$base/gone.git"], T0)?
+        let again = desk(data, "p", dir)
+        let news = hear(mut again, .Fetch)
+        let seen: Option<Repository> = .None
+        for n in news { if n is .Status { snap, .. } { seen = .Some(snap.repositories[0].clone()) } }
+        assert seen is .Some(r) && !r.fetched.is_empty() && !r.fetch_error.is_empty()
+        assert news[news.len() - 1] is .Settled { .. }
+    }
+}

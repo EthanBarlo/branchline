@@ -92,6 +92,24 @@ priv fn closed_comparison(account: str, row: branchline.remote.BranchRow, pr: br
     Found { row: next, pr: .Some(kept) }
 }
 
+/// Whether the account can open the repository, the linked request and the open ones for the branch.
+priv struct Asked {
+    access: Result<str, branchline.remote.Failure>
+    current: Result<Option<branchline.remote.PullRequest>, branchline.remote.Failure>
+    listed: Result<Vec<branchline.remote.PullRequest>, branchline.remote.Failure>
+}
+
+/// Apart from [[inspect]] because the release compiler can't lower four of these in one `all`.
+priv fn ask_repository(account: str, row: branchline.remote.BranchRow, link: Option<branchline.remote.PullRequest>) -> Asked needs { branchline.remote.Bitbucket, std.tasks.Tasks } {
+    let open: Vec<str> = ["OPEN"]
+    let (access, current, listed) = all {
+        try branchline.remote.Bitbucket.default_branch(account, row.repository),
+        try read_linked(account, row.repository, link),
+        try branchline.remote.Bitbucket.find_pull_requests(account, row.repository, row.source_branch, open)
+    }
+    Asked { access, current, listed }
+}
+
 /// What Bitbucket says about one repository now. The reads run together but are judged in order: a
 /// repository the account can't open must never look like a missing branch.
 priv fn inspect(account: str, initial: branchline.remote.BranchRow, link: Option<branchline.remote.PullRequest>) -> Found needs { branchline.remote.Bitbucket, std.tasks.Tasks } fails { branchline.remote.Failure } {
@@ -100,13 +118,8 @@ priv fn inspect(account: str, initial: branchline.remote.BranchRow, link: Option
     let from = row.source_branch.clone()
     let onto = row.target_branch.clone()
     if from == onto { fail failure("The source and target branches must be different.") }
-    let open: Vec<str> = ["OPEN"]
-    let (access, current, listed, live) = all {
-        try branchline.remote.Bitbucket.default_branch(account, repo),
-        try read_linked(account, repo, link),
-        try branchline.remote.Bitbucket.find_pull_requests(account, repo, from, open),
-        try read_heads(account, row)
-    }
+    let (asked, live) = all { ask_repository(account, row, link), try read_heads(account, initial) }
+    let Asked { access, current, listed } = move asked
     let _ = got(move access)?
     let pr = got(move current)?
     if pr is .Some(p) {

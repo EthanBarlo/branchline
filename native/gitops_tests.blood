@@ -121,18 +121,18 @@ test "history pages match git log and carry labels" {
         let _ = commit(dir, "d.txt", "d", T0 - 500)?
         let _ = git_in(dir, ["tag", "-a", "v1", "-m", "v1"], T0)?
         let want = git_in(dir, ["log", "--all", "--date-order", "--format=%H"], T0)?.lines()
-        let h = History.open(dir, "", "")?
+        let h = History.across([dir.clone()], "", "")
         let got: Vec<Commit> = []
-        while h.more() { for c in h.next(2)? { got.push(c.clone()) } }
+        while h.more() { for c in h.page(2, never) { got.push(c.clone()) } }
         assert got.len() == want.len()
         for i in 0..want.len() { assert got[i].id.to_hex() == want[i] }
         assert got[0].labels.len() == 3
         let joined = for c in got { if c.parents.len() == 2 { break c.clone() } } else { got[0].clone() }
         assert joined.subject == "join the two" && joined.body == "body text" && joined.author == "Test"
-        let side = History.open(dir, "side", "")?
-        assert side.next(10)?.len() == 2 && !side.more()
-        let missing: Option<History> = try History.open(dir, "nope", "")
-        assert missing.is_none()
+        let side = History.across([dir.clone()], "side", "")
+        assert side.page(10, never).len() == 2 && !side.more()
+        let missing = History.across([dir.clone()], "nope", "")
+        assert !missing.more() && missing.problems[0].contains("doesn't have the branch")
     }
 }
 
@@ -451,4 +451,401 @@ test "an action can run on a worker thread, send its progress back and be stoppe
         assert seen.len() == 2 && seen[0] == .Running && seen[1] == .Done
         assert find(status(env, dir, never), "", "two").name == "missing"
     }
+}
+
+// ---- Deleting ----
+
+priv fn wipe(name: str) -> Request { Request { action: .Delete, branch: name.clone() } }
+
+priv fn wipe_on(remote: str, name: str) -> Request { Request { action: .Delete, branch: name.clone(), remote: remote.clone() } }
+
+priv fn plan_for(dir: str, r: Request) -> Preview needs { std.sys.Env, std.sys.Fs, std.sys.Process } { preview(Env.read(), dir, r, never, quiet) }
+
+/// Prepares and runs `r`, which must be ready.
+priv fn go(dir: str, r: Request) -> Outcome needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let p = plan_for(dir, r)
+    for row in p.rows { for b in row.blockers { std.sys.Stdio.eprintln("${row.path}: $b") } }
+    assert p.ready
+    run(Env.read(), p, never, quiet)
+}
+
+priv fn has(dir: str, name: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let r = run_one(child_env(), Job { dir: dir.clone(), args: ["rev-parse", "--verify", "--quiet", "$name^{commit}"] }, never)
+    r.ok
+}
+
+/// `nested`, with the branch `feature` in both repositories and on both remotes.
+priv fn doubled(base: str) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let root = nested(base)?
+    for d in [root.clone(), "$root/lib"] {
+        let _ = git_in(d, ["branch", "feature"], T0)?
+        let _ = git_in(d, ["push", "-q", "origin", "feature"], T0)?
+    }
+    root
+}
+
+priv fn hook(dir: str, name: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/hooks")?
+    std.sys.Fs.write("$dir/hooks/$name", std.bytes.of_str("#!/bin/sh\n$text\n"))?
+    let chmod = std.sys.command("chmod")
+    chmod.args.push("+x")
+    chmod.args.push("$dir/hooks/$name")
+    let _ = std.sys.Process.run_status(chmod)?
+}
+
+test "deleting a local branch leaves files, checkouts and remotes alone and skips repositories without it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = doubled(base)?
+        let _ = git_in(root, ["config", "branch.feature.description", "goes too"], T0)?
+        std.sys.Fs.write("$root/lib/new.txt", std.bytes.of_str("kept"))?
+        let head = tip(root, "HEAD")?
+        let out = go(root, wipe("feature"))
+        assert out.end == .Completed && out.rows[0].message == "Branch deleted."
+        assert !has(root, "refs/heads/feature") && !has("$root/lib", "refs/heads/feature")
+        assert !git_in(root, ["config", "--list"], T0)?.contains("branch.feature.")
+        assert has("$base/root.git", "feature") && has("$base/lib.git", "feature")
+        assert tip(root, "HEAD")? == head && git_in(root, ["branch", "--show-current"], T0)? == "main"
+        assert std.sys.Fs.read_text("$root/lib/new.txt")? == "kept"
+        let _ = git_in(root, ["branch", "solo"], T0)?
+        let p = plan_for(root, wipe("solo"))
+        assert p.ready && !p.rows[0].noop && p.rows[1].noop
+        assert run(Env.read(), p, never, quiet).end == .Completed
+    }
+}
+
+test "a branch checked out anywhere can't be deleted, even with force" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = doubled(base)?
+        let _ = git_in("$root/lib", ["switch", "-q", "feature"], T0)?
+        let here = plan_for(root, Request { force: true, ..wipe("feature") })
+        assert !here.ready && here.rows[1].blockers[0].contains("Check out another branch")
+        assert run(Env.read(), here, never, quiet).end == .Refused && has(root, "refs/heads/feature")
+        let _ = git_in("$root/lib", ["switch", "-q", "main"], T0)?
+        let _ = git_in("$root/lib", ["worktree", "add", "-q", "$base/tree", "feature"], T0)?
+        let there = plan_for(root, Request { force: true, ..wipe("feature") })
+        assert !there.ready && there.rows[1].blockers[0].contains("another worktree")
+        for bad in ["--bad", "a..b", ""] { assert !plan_for(root, wipe(bad)).ready && !plan_for(root, wipe_on("origin", bad)).ready }
+    }
+}
+
+test "unmerged commits are counted against the upstream and need force" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(dir, ["switch", "-qc", "feature"], T0)?
+        let _ = commit(dir, "f.txt", "f", T0 + 10)?
+        let _ = git_in(dir, ["switch", "-q", "main"], T0)?
+        let p = plan_for(dir, wipe("feature"))
+        assert !p.ready && p.rows[0].unmerged == 1 && p.rows[0].blockers[0].contains("1 unmerged commit.")
+        // Published to its own upstream, it isn't unmerged any more.
+        let _ = git_in(dir, ["push", "-qu", "origin", "feature"], T0)?
+        assert plan_for(dir, wipe("feature")).ready
+        let _ = git_in("$dir.git", ["update-ref", "refs/heads/feature", "main"], T0)?
+        let _ = git_in(dir, ["fetch", "-q"], T0)?
+        assert !plan_for(dir, wipe("feature")).ready
+        let forced = plan_for(dir, Request { force: true, ..wipe("feature") })
+        assert forced.ready && forced.rows[0].warnings[0].contains("1 unmerged commit")
+        assert run(Env.read(), forced, never, quiet).end == .Completed && !has(dir, "refs/heads/feature")
+    }
+}
+
+test "a branch that changed after the preview is not deleted" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = doubled(base)?
+        let first = plan_for(root, wipe("feature"))
+        let _ = git_in("$root/lib", ["config", "branch.feature.description", "new"], T0)?
+        assert first.ready && run(Env.read(), first, never, quiet).end == .Refused
+        let second = plan_for(root, wipe("feature"))
+        let _ = commit("$root/lib", "x.txt", "x", T0 + 10)?
+        let _ = git_in("$root/lib", ["update-ref", "refs/heads/feature", "HEAD"], T0)?
+        assert second.ready && run(Env.read(), second, never, quiet).end == .Refused
+        assert has(root, "refs/heads/feature") && has("$root/lib", "refs/heads/feature")
+        // The same goes for a remote branch, before anything is written.
+        let far = plan_for(root, wipe_on("origin", "feature"))
+        let _ = git_in("$root/lib", ["push", "-q", "origin", "main:feature"], T0)?
+        assert far.ready && run(Env.read(), far, never, quiet).end == .Refused
+        assert has("$base/root.git", "feature") && has("$base/lib.git", "feature")
+    }
+}
+
+test "deleting a remote branch keeps local ones and other remotes, and a late push wins" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = doubled(base)?
+        let _ = git_in(base, ["clone", "-q", "--bare", "$base/root.git", "other.git"], T0)?
+        let _ = git_in(root, ["remote", "add", "backup", "$base/other.git"], T0)?
+        let _ = git_in(root, ["fetch", "-q", "backup"], T0)?
+        assert go(root, wipe_on("origin", "feature")).end == .Completed
+        for d in ["$base/root.git", "$base/lib.git"] { assert !has(d, "refs/heads/feature") }
+        for d in [root.clone(), "$root/lib"] { assert has(d, "refs/heads/feature") && !has(d, "refs/remotes/origin/feature") }
+        assert has("$base/other.git", "feature") && has(root, "refs/remotes/backup/feature")
+        // A repository without the remote is left out.
+        assert go(root, wipe_on("backup", "feature")).end == .Completed && !has("$base/other.git", "refs/heads/feature")
+        let _ = git_in(root, ["push", "-q", "origin", "feature"], T0)?
+        let newer = commit(root, "late.txt", "l", T0 + 10)?
+        let late = plan_for(root, wipe_on("origin", "feature"))
+        let out = run(Env.read(), late, never, { p => if p.state == .Running { let _ = run_one(child_env(), Job { dir: root.clone(), args: ["push", "-q", "$base/root.git", "HEAD:feature"] }, never) } })
+        assert out.end == .Failed && out.rows[0].message.contains("changed in the meantime")
+        assert tip("$base/root.git", "feature")? == newer
+    }
+}
+
+test "repositories sharing a remote delete its branch once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = doubled(base)?
+        let _ = git_in("$root/lib", ["remote", "set-url", "origin", "$base/root.git"], T0)?
+        let _ = git_in("$root/lib", ["fetch", "-q"], T0)?
+        hook("$base/root.git", "post-receive", "echo pushed >> $base/pushes")?
+        assert go(root, Request { also_remote: true, force: true, ..wipe("feature") }).end == .Completed
+        assert std.sys.Fs.read_text("$base/pushes")? == "pushed\n"
+        for d in [root.clone(), "$root/lib"] { assert !has(d, "refs/heads/feature") && !has(d, "refs/remotes/origin/feature") }
+        assert !has("$base/root.git", "refs/heads/feature")
+    }
+}
+
+test "a server that refuses keeps the local branch, and finished repositories stay finished" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = doubled(base)?
+        hook("$base/lib.git", "pre-receive", "echo 'Branch protected' >&2; exit 1")?
+        let out = go(root, Request { also_remote: true, ..wipe("feature") })
+        assert out.end == .Failed && out.rows[0].state == .Done && out.rows[1].state == .Failed
+        assert out.rows[0].message == "Deleted here and on the remote." && out.rows[1].message.contains("Branch protected")
+        assert !has(root, "refs/heads/feature") && !has("$base/root.git", "refs/heads/feature")
+        assert has("$root/lib", "refs/heads/feature") && has("$base/lib.git", "feature")
+        // The server agrees, but then the local branch is stuck.
+        std.sys.Fs.remove("$base/lib.git/hooks/pre-receive")?
+        let git_dir = git_in("$root/lib", ["rev-parse", "--absolute-git-dir"], T0)?
+        std.sys.Fs.write("$git_dir/refs/heads/feature.lock", [])?
+        let half = go(root, Request { also_remote: true, ..wipe("feature") })
+        assert half.end == .Failed && half.rows[1].message.contains("The remote branch was deleted, but the local one is still here")
+        std.sys.Fs.remove("$git_dir/refs/heads/feature.lock")?
+        assert go(root, Request { also_remote: true, ..wipe("feature") }).end == .Completed
+    }
+}
+
+test "only branches the remote confirms are offered, and an unreachable remote doesn't block a local delete" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(dir, ["branch", "feature"], T0)?
+        assert plan_for(dir, wipe("feature")).found[0].is_empty()
+        let _ = git_in(dir, ["push", "-q", "origin", "feature"], T0)?
+        let there = plan_for(dir, wipe("feature")).found[0].clone()
+        assert there.len() == 1 && there[0].remote == "origin" && there[0].commit is .Some(id) && id.to_hex() == tip(dir, "feature")?
+        // Somebody else deleted it, and the copy here is stale.
+        let _ = git_in("$dir.git", ["update-ref", "-d", "refs/heads/feature"], T0)?
+        assert has(dir, "refs/remotes/origin/feature") && plan_for(dir, wipe("feature")).found[0].is_empty()
+        let _ = git_in(dir, ["remote", "set-url", "origin", "$base/missing.git"], T0)?
+        let p = plan_for(dir, wipe("feature"))
+        assert p.ready && p.found[0].is_empty()
+        assert !plan_for(dir, Request { also_remote: true, ..wipe("feature") }).ready
+        assert run(Env.read(), p, never, quiet).end == .Completed
+    }
+}
+
+test "the remote branch to delete follows the upstream's name, and two remotes need a choice" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(dir, ["switch", "-qc", "near"], T0)?
+        let _ = commit(dir, "n.txt", "n", T0 + 10)?
+        let _ = git_in(dir, ["push", "-qu", "origin", "near:far"], T0)?
+        let _ = git_in(dir, ["switch", "-q", "main"], T0)?
+        let _ = git_in(dir, ["branch", "far"], T0)?
+        let p = plan_for(dir, Request { also_remote: true, ..wipe("near") })
+        assert p.ready && p.rows[0].unmerged == 0 && p.rows[0].also is .Some(a) && a.branch == "far"
+        assert run(Env.read(), p, never, quiet).end == .Completed
+        assert !has(dir, "refs/heads/near") && !has("$dir.git", "refs/heads/far") && has(dir, "refs/heads/far")
+        // Two remotes, no upstream.
+        let _ = git_in(dir, ["push", "-q", "origin", "far"], T0)?
+        let _ = git_in(base, ["clone", "-q", "--bare", "$dir.git", "two.git"], T0)?
+        let _ = git_in(dir, ["remote", "add", "two", "$base/two.git"], T0)?
+        let _ = git_in(dir, ["fetch", "-q", "two"], T0)?
+        let unsure = plan_for(dir, Request { also_remote: true, ..wipe("far") })
+        assert !unsure.ready && unsure.rows[0].blockers[0].contains("Choose the remote") && unsure.found[0].len() == 2
+        assert go(dir, Request { also_remote: true, publish: [Publish { path: ".", remote: "two" }], ..wipe("far") }).end == .Completed
+        assert has("$dir.git", "far") && !has("$base/two.git", "refs/heads/far") && !has(dir, "refs/heads/far")
+    }
+}
+
+test "deleting from a separate push address keeps the fetched copy, and odd remotes are refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(dir, ["push", "-q", "origin", "main:feature"], T0)?
+        let _ = git_in(base, ["clone", "-q", "--bare", "$dir.git", "fork.git"], T0)?
+        let _ = git_in(dir, ["config", "remote.origin.pushurl", "$base/fork.git"], T0)?
+        let p = plan_for(dir, wipe_on("origin", "feature"))
+        assert p.ready && p.rows[0].warnings[0].contains("another address")
+        assert run(Env.read(), p, never, quiet).end == .Completed
+        assert !has("$base/fork.git", "refs/heads/feature") && has("$dir.git", "feature") && has(dir, "refs/remotes/origin/feature")
+        let _ = git_in(dir, ["config", "remote.origin.mirror", "true"], T0)?
+        assert plan_for(dir, wipe_on("origin", "feature")).rows[0].blockers[0].contains("mirror")
+        let _ = git_in(dir, ["config", "--unset", "remote.origin.mirror"], T0)?
+        let _ = git_in(dir, ["config", "--add", "remote.origin.pushurl", "$dir.git"], T0)?
+        assert plan_for(dir, wipe_on("origin", "feature")).rows[0].blockers[0].contains("more than one address")
+    }
+}
+
+test "an interrupted step is looked up in Git and never repeated" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(dir, ["branch", "feature"], T0)?
+        let _ = git_in(dir, ["push", "-q", "origin", "feature"], T0)?
+        for r in [wipe("feature"), wipe_on("origin", "feature"), Request { action: .Create, branch: "main", name: "made" }, Request { action: .Rename, branch: "made", name: "named" }, Request { action: .Checkout, branch: "named" }] {
+            let p = plan_for(dir, r)
+            assert p.ready
+            assert recheck(Env.read(), r.action, p.rows[0]).0 == .Failed
+            assert run(Env.read(), p, never, quiet).end == .Completed
+            assert recheck(Env.read(), r.action, p.rows[0]).0 == .Done
+        }
+        let _ = commit(dir, "p.txt", "p", T0 + 10)?
+        let push = plan_for(dir, Request { action: .Push, branch: "named", publish: [Publish { path: ".", remote: "origin" }] })
+        assert push.ready && recheck(Env.read(), .Push, push.rows[0]).0 == .Failed
+        assert run(Env.read(), push, never, quiet).end == .Completed && recheck(Env.read(), .Push, push.rows[0]).0 == .Done
+        // Moved on by hand since, so neither result is there.
+        let away = plan_for(dir, Request { action: .Checkout, branch: "main" })
+        let _ = git_in(dir, ["switch", "-qc", "elsewhere"], T0)?
+        assert recheck(Env.read(), .Checkout, away.rows[0]).0 == .Unknown
+    }
+}
+
+// ---- Reading again ----
+
+test "an unchanged project says so, and a new branch, edit, setting or fetch is noticed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = doubled(base)?
+        let r = Reader.new(Env.read(), root)
+        assert r.status(false, never, { _s => () }) is .Some(_)
+        assert r.status(false, never, { _s => () }) is .None
+        let _ = git_in("$root/lib", ["branch", "topic/new"], T0)?
+        let refs = r.snapshot().refs
+        assert r.status(false, never, { _s => () }) is .Some(s) && find(s, "", "topic/new").places[0].repository == 1 && s.refs != refs
+        std.sys.Fs.write("$root/lib/new.txt", std.bytes.of_str("x"))?
+        assert r.status(false, never, { _s => () }) is .Some(s) && s.repositories[1].changes == 1 && s.refs == r.snapshot().refs
+        assert r.status(false, never, { _s => () }) is .None
+        // Counts follow a branch that moves, and one that starts tracking another branch.
+        let _ = git_in("$root/lib", ["config", "branch.topic/new.remote", "origin"], T0)?
+        let _ = git_in("$root/lib", ["config", "branch.topic/new.merge", "refs/heads/main"], T0)?
+        assert r.status(false, never, { _s => () }) is .Some(s) && find(s, "", "topic/new").incoming() == .Some(0)
+        let _ = commit("$root/lib", "ahead.txt", "a", T0 + 10)?
+        assert r.status(false, never, { _s => () }) is .Some(s) && find(s, "", "main").outgoing() == .Some(1)
+        std.sys.Fs.write("$root/.git/MERGE_HEAD", std.bytes.of_str(tip(root, "HEAD")?))?
+        assert r.status(false, never, { _s => () }) is .Some(s) && s.repositories[0].hold.contains("Finish the current merge")
+        assert r.status(false, { => true }, { _s => () }) is .None
+    }
+}
+
+test "a finished repository is shown while a slow one is still being read" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = nested(base)?
+        // A clean filter that sleeps makes checking the parent's files slow.
+        let _ = git_in(root, ["config", "filter.slow.clean", "sleep 0.6; cat"], T0)?
+        std.sys.Fs.write("$root/.git/info/attributes", std.bytes.of_str("file.txt filter=slow\n"))?
+        std.sys.Fs.write("$root/file.txt", std.bytes.of_str("two\n"))?
+        let r = Reader.new(Env.read(), root)
+        let early = false
+        let done = r.status(true, never, { s => if s.pending.len() == 1 && s.pending[0] == "." && find(s, "", "main").places.len() == 2 { early = true } })
+        assert early && done is .Some(s) && s.pending.is_empty() && s.repositories[0].changes == 1
+    }
+}
+
+test "a saved snapshot is shown until each repository has been read" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = doubled(base)?
+        let old = status(Env.read(), root, never)
+        let r = Reader.new(Env.read(), root)
+        r.seed(old)
+        assert r.snapshot().branches == old.branches
+        let _ = git_in(root, ["branch", "-D", "feature"], T0)?
+        assert r.status(false, never, { _s => () }) is .Some(s) && find(s, "", "feature").places.len() == 1
+    }
+}
+
+test "a failed fetch keeps the counts and the last good time" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(base, ["clone", "-q", "$dir.git", "peer"], T0)?
+        let _ = commit("$base/peer", "a.txt", "a", T0 + 10)?
+        let _ = git_in("$base/peer", ["push", "-q"], T0)?
+        let r = Reader.new(Env.read(), dir)
+        let shown: u64 = 0
+        r.fetch("one", never, { _p, s => if s is .Some(_) { shown += 1 } })
+        let good = r.snapshot()
+        assert shown == 1 && good.repositories[0].fetched == "one" && find(good, "", "main").incoming() == .Some(1)
+        let _ = git_in(dir, ["remote", "set-url", "origin", "$base/missing"], T0)?
+        r.fetch("two", { => true }, { _p, _s => () })
+        assert r.fetches.get_view(good.repositories[0].directory) is .Some(f) && f.at == "one" && f.error.is_empty()
+        r.fetch("three", never, { _p, _s => () })
+        let bad = r.snapshot()
+        assert bad.repositories[0].fetched == "one" && !bad.repositories[0].fetch_error.is_empty() && find(bad, "", "main").incoming() == .Some(1)
+    }
+}
+
+test "history joins repositories by date and leaves out one without the branch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = nested(base)?
+        let a = commit("$root/lib", "a.txt", "a", T0 + 100)?
+        let b = commit(root, "b.txt", "b", T0 + 200)?
+        let c = commit("$root/lib", "c.txt", "c", T0 + 300)?
+        let folders: Vec<str> = [root.clone(), "$root/lib"]
+        let h = History.across(folders, "", "")
+        let all: Vec<Commit> = []
+        while h.more() { for x in h.page(2, never) { all.push(x.clone()) } }
+        assert all.len() == 6 && all[0].id.to_hex() == c && all[1].id.to_hex() == b && all[2].id.to_hex() == a
+        assert all[0].repository == 1 && all[1].repository == 0
+        let _ = git_in(root, ["branch", "solo"], T0)?
+        let one = History.across(folders, "solo", "")
+        assert one.page(50, never).len() == 3 && one.problems[0].is_empty() && !one.problems[1].is_empty()
+        assert !History.across([base.clone()], "", "").more()
+    }
+}
+
+test "names sort as a tree, folders first and case aside" {
+    let names: Vec<str> = ["main", "feature", "feature/b", "Feature/a", "feature/deep/x", "beta", "feature/A"]
+    names.sort_by { a, b => tree_order(a, b) }
+    assert std.text.join(names, " ") == "Feature/a feature/deep/x feature/A feature/b beta feature main"
 }

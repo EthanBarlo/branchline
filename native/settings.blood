@@ -1,0 +1,375 @@
+/// The Settings screen: how the app looks, the Atlassian accounts, updates and the diagnostic log.
+/// It changes no files itself; what it wants done waits in `asks` for the main loop.
+namespace branchline.settings
+
+@derive(Copy, Eq, Show)
+pub enum Section { Look, Jira, Bitbucket, Updates, Log }
+
+/// An account being added, or reconnected when `id` is set.
+@derive(Eq)
+pub struct Form {
+    pub kind: branchline.remote.Provider
+    pub id: Option<str> = .None
+    pub site: str = ""
+    pub email: str = ""
+    pub label: str = ""
+    /// Never drawn: only its length and last characters are.
+    pub token: str = ""
+}
+
+pub enum Ask {
+    Accounts
+    Save(branchline.accounts.Input)
+    Test(str)
+    Disconnect(str)
+    /// Read the clipboard and answer with [[Msg.Token]].
+    PasteToken
+    Copy(str)
+    Open(str)
+    OpenLog
+}
+
+pub struct State {
+    pub look: branchline.theme.Look = branchline.theme.Look.night()
+    pub section: Section = .Look
+    pub accounts: Vec<branchline.remote.Connection> = []
+    pub known: bool = false
+    pub form: Option<Form> = .None
+    /// What is being done, such as `save` or `test:ID`, or empty.
+    pub busy: str = ""
+    pub problem: str = ""
+    /// The account that was just checked and works.
+    pub good: str = ""
+    pub url: str = ""
+    pub url_problem: str = ""
+    pub url_saved: bool = false
+    pub updates: branchline.updates.Updates = branchline.updates.Updates.new(branchline.updates.Me {}, 0)
+    pub log: str = ""
+    pub asks: Vec<Ask> = []
+    pub focus: Option<ui.Id> = .None
+}
+
+pub enum Msg {
+    Go(Section)
+    Add(branchline.remote.Provider)
+    Reconnect(str)
+    Site(str)
+    Email(str)
+    Label(str)
+    PasteToken
+    Token(str)
+    CopyScopes(branchline.remote.Provider)
+    Save
+    Cancel
+    Test(str)
+    Disconnect(str)
+    Open(str)
+    Url(str)
+    UrlSave
+    View(branchline.store.TicketView)
+    Theme(branchline.store.Theme)
+    OpenLog
+    Check
+    Download
+    Install
+}
+
+/// The accounts, or why they couldn't be read.
+pub fn State.show(mut s: State, accounts: Vec<branchline.remote.Connection>, problem: str) {
+    s.accounts = accounts.clone()
+    s.known = true
+    if problem.len() > 0 { s.problem = problem.clone() }
+}
+
+/// The end of a save, test or disconnect.
+pub fn State.done(mut s: State, problem: str) {
+    let was = std.mem.replace(mut s.busy, "")
+    s.problem = problem.clone()
+    if problem.len() > 0 { return }
+    if was == "save" { s.form = .None }
+    if was.starts_with("test:") { s.good = was[5..was.len()].clone() }
+}
+
+priv fn State.edit(mut s: State, change: |mut Form| -> ()) {
+    if std.mem.replace(mut s.form, .None) is .Some(taken) {
+        let f = move taken
+        change(mut f)
+        s.form = .Some(move f)
+    }
+}
+
+/// `now` is in milliseconds. The theme and the Jira link settings live with the reviews, in `data`.
+/// Answers whether `data` changed.
+pub fn on(mut s: State, move msg: Msg, mut data: branchline.store.State, now: u64) -> bool {
+    match move msg {
+        .Go(to) => {
+            s.section = to
+            s.problem = ""
+            s.url = data.settings.jira_base_url.clone()
+            s.url_saved = false
+            if to is .Jira | .Bitbucket { s.asks.push(.Accounts) }
+        }
+        .Add(kind) => { s.form = .Some(Form { kind }); s.problem = "" }
+        .Reconnect(id) => for a in s.accounts {
+            if a.id != id { continue }
+            s.form = .Some(Form { kind: a.kind, id: .Some(a.id.clone()), site: a.site_url.clone() ?? "", email: a.email.clone(), label: a.label.clone() })
+            s.problem = ""
+            break
+        }
+        .Site(t) => s.edit({ mut f => f.site = t.clone() })
+        .Email(t) => s.edit({ mut f => f.email = t.clone() })
+        .Label(t) => s.edit({ mut f => f.label = t.clone() })
+        .PasteToken => s.asks.push(.PasteToken)
+        .Token(t) => {
+            let clean = t.trim().clone()
+            // A whole page copied by mistake is not a token.
+            if clean.len() == 0 || clean.len() > 4096 || clean.contains("\n") || clean.contains(" ") { s.problem = "The clipboard doesn't hold a token. Copy it from Atlassian, then paste again."; return false }
+            s.problem = ""
+            s.edit({ mut f => f.token = clean.clone() })
+        }
+        .CopyScopes(kind) => s.asks.push(.Copy(branchline.accounts.scopes_text(kind)))
+        .Save => if s.form is .Some(f) && s.busy == "" {
+            s.busy = "save"
+            s.problem = ""
+            s.asks.push(.Save(branchline.accounts.Input { id: f.id.clone(), kind: f.kind, label: f.label.clone(), email: f.email.clone(), token: f.token.clone(), site_url: f.site.clone() }))
+        }
+        .Cancel => { s.form = .None; s.problem = "" }
+        .Test(id) => if s.busy == "" { s.busy = "test:$id"; s.good = ""; s.problem = ""; s.asks.push(.Test(move id)) }
+        .Disconnect(id) => if s.busy == "" { s.busy = "drop:$id"; s.good = ""; s.problem = ""; s.asks.push(.Disconnect(move id)) }
+        .Open(url) => s.asks.push(.Open(move url))
+        .Url(t) => { s.url = move t; s.url_problem = ""; s.url_saved = false }
+        .UrlSave => {
+            try {
+                let changed = branchline.store.set_jira_url(mut data, s.url)?
+                s.url = data.settings.jira_base_url.clone()
+                s.url_saved = true
+                return changed
+            } catch { e => s.url_problem = e.message }
+        }
+        .View(v) => return branchline.store.set_ticket_view(mut data, v)
+        .Theme(t) => return branchline.store.set_theme(mut data, t)
+        .OpenLog => s.asks.push(.OpenLog)
+        .Check => s.updates.check(now)
+        .Download => s.updates.download()
+        .Install => s.updates.install()
+    }
+    false
+}
+
+/// A dot for the gear when something in Settings wants attention.
+pub fn State.wants_attention(s: State) -> bool { s.updates.phase is .Available | .Downloaded }
+
+// ---- Drawing ----
+
+const NAMES: [(Section, str, str); 5] = [
+    (.Look, "Appearance", "circle.lefthalf.filled"), (.Jira, "Jira", "ticket"), (.Bitbucket, "Bitbucket", "arrow.triangle.branch"), (.Updates, "Updates", "arrow.down.circle"), (.Log, "Diagnostics", "stethoscope")
+]
+
+priv fn heading(mut v: ui.View<Msg>, s: State, title: str, words: str) {
+    let k = s.look
+    v.text("title", title, branchline.kit.ink(mut v, 20.0, ui.FACE_SEMIBOLD, k.text_strong))
+    if words.len() > 0 { v.text_box("about", words, .Fixed(620.0), .Hug, branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_muted)) }
+}
+
+priv fn label(mut v: ui.View<Msg>, s: State, key: str, text: str) { v.text(key, text, branchline.kit.ink(mut v, 12.0, ui.FACE_SEMIBOLD, s.look.text_default)) }
+
+priv fn panel_style(mut v: ui.View<Msg>, s: State) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(s.look.panel), radius: 8.0, border_w: 1.0, border: .Some(s.look.interactive), pad: ui.Insets.all(14.0), clip_children: true })
+}
+
+priv fn account(mut v: ui.View<Msg>, s: State, a: branchline.remote.Connection, ix: u64) {
+    let k = s.look
+    let st = panel_style(mut v, s)
+    v.row_ix(ix, ui.Box { w: .Fixed(620.0), h: .Hug, gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.col("who", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.text("name", if a.label.len() > 0 { "${a.label}  (${a.display_name})" } else { a.display_name }, branchline.kit.ink(mut v, 13.0, ui.FACE_SEMIBOLD, k.text_primary))
+            v.text("mail", if a.site_url is .Some(u) { "${a.email}, $u" } else { a.email }, branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet))
+            let word = if s.good == a.id { "Working" } else if !a.connected { "Reconnect to use this account" } else if a.storage == .Session { "The Keychain refused the token, so it lasts until you quit" } else { "Token kept in your Keychain" }
+            v.text("state", word, branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, if s.good == a.id { k.success_strong } else if a.connected && a.storage == .Secure { k.text_quiet } else { k.warning_text }))
+        }
+        let free = s.busy.len() == 0
+        branchline.kit.button(mut v, k, "test", if s.busy == "test:${a.id}" { "Checking" } else { "Test" }, .Plain, free && a.connected, .Test(a.id.clone()))
+        branchline.kit.button(mut v, k, "again", if a.connected { "Replace token" } else { "Reconnect" }, .Plain, free, .Reconnect(a.id.clone()))
+        if a.connected { branchline.kit.button(mut v, k, "drop", "Disconnect", .Quiet, free, .Disconnect(a.id.clone())) }
+    }
+}
+
+priv fn form(mut v: ui.View<Msg>, s: State, f: Form) {
+    let k = s.look
+    let g = branchline.accounts.guide(f.kind)
+    let words = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.text_muted)
+    let st = panel_style(mut v, s)
+    v.col("form", ui.Box { w: .Fixed(620.0), h: .Hug, gap: 10.0, style: st }) { mut v =>
+        label(mut v, s, "one", if f.id is .Some(_) { "Replace the token for ${f.email}" } else { "1. Your ${g.provider} account" })
+        if f.id is .None {
+            if f.kind == .Jira { branchline.kit.field(mut v, k, "site", "https://your-team.atlassian.net", f.site, { move t => .Site(move t) }) }
+            branchline.kit.field(mut v, k, "email", "The email you sign in to Atlassian with", f.email, { move t => .Email(move t) })
+            branchline.kit.field(mut v, k, "label", "A name for it, if you want one", f.label, { move t => .Label(move t) })
+        }
+        label(mut v, s, "two", "2. Make a token at Atlassian")
+        v.text_box("steps", g.steps, .Fill, .Hug, words)
+        for i in 0..g.scopes.len() {
+            v.row_at("scope", i, ui.Box { gap: 10.0 }) { mut v =>
+                v.text_box("name", g.scopes[i].name, .Fixed(230.0), .Fixed(16.0), branchline.kit.ink(mut v, 11.5, ui.FACE_MONO, k.text_default))
+                v.text("means", g.scopes[i].means, words)
+            }
+        }
+        v.text_box("note", g.note, .Fill, .Hug, words)
+        v.row("links", ui.Box { gap: 8.0 }) { mut v =>
+            branchline.kit.button(mut v, k, "page", "Open Atlassian's token page", .Plain, true, .Open(branchline.accounts.TOKEN_PAGE))
+            branchline.kit.button(mut v, k, "copy", "Copy permissions", .Quiet, true, .CopyScopes(f.kind))
+        }
+        label(mut v, s, "three", "3. Bring the token here")
+        v.row("token", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            branchline.kit.button(mut v, k, "paste", "Paste token", .Plain, true, .PasteToken)
+            let n = f.token.len()
+            v.text("have", if n == 0 { "Copy it at Atlassian first. It is never shown here." } else { "Token ending in ${f.token[n - std.num.min(n, 4)..n]}" }, words)
+        }
+        if s.problem.len() > 0 { v.text_box("problem", s.problem, .Fill, .Hug, branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text)) }
+        v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            branchline.kit.button(mut v, k, "cancel", "Cancel", .Quiet, s.busy.len() == 0, .Cancel)
+            let ready = f.email.trim().len() > 0 && f.token.len() > 0 && (f.kind == .Bitbucket || f.site.trim().len() > 0)
+            branchline.kit.button(mut v, k, "save", if s.busy == "save" { "Checking with Atlassian" } else { "Connect" }, .Primary, ready && s.busy.len() == 0, .Save)
+        }
+    }
+}
+
+priv fn accounts(mut v: ui.View<Msg>, s: State, kind: branchline.remote.Provider, data: branchline.store.State) {
+    let k = s.look
+    let name = if kind == .Jira { "Jira" } else { "Bitbucket" }
+    heading(mut v, s, name, branchline.accounts.guide(kind).about)
+    for i in 0..s.accounts.len() { if s.accounts[i].kind == kind { account(mut v, s, s.accounts[i], i) } }
+    if s.form is .Some(f) && f.kind == kind { form(mut v, s, f) } else {
+        if s.problem.len() > 0 { v.text_box("problem", s.problem, .Fixed(620.0), .Hug, branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text)) }
+        let any = s.accounts.any({ a => a.kind == kind })
+        branchline.kit.button(mut v, k, "add", if any { "Add another account" } else { "Connect $name" }, if any { .Plain } else { .Primary }, s.known && s.busy.len() == 0, .Add(kind))
+    }
+    if kind != .Jira { return }
+    label(mut v, s, "open", "Opening tickets")
+    v.row("views", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+        let now = data.settings.jira_ticket_view
+        branchline.kit.pill(mut v, k, "site", "Jira's own page", now == .Website, .View(.Website))
+        branchline.kit.pill(mut v, k, "short", "Short summary", now == .Summary, .View(.Summary))
+    }
+    label(mut v, s, "links", "Links without an account")
+    let words = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.text_muted)
+    v.text_box("why", "Ticket keys in branch names open at this address in your browser, for projects without a Jira account.", .Fixed(620.0), .Hug, words)
+    v.row("url", ui.Box { w: .Fixed(620.0), gap: 8.0, align: .Center }) { mut v =>
+        branchline.kit.field(mut v, k, "base", "https://jira.example.com/jira", s.url, { move t => .Url(move t) })
+        branchline.kit.button(mut v, k, "save", if s.url_saved { "Saved" } else { "Save" }, .Plain, s.url != data.settings.jira_base_url, .UrlSave)
+    }
+    if s.url_problem.len() > 0 { v.text_box("bad", s.url_problem, .Fixed(620.0), .Hug, branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text)) }
+}
+
+priv fn updates(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    let u = s.updates
+    let words = branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_muted)
+    heading(mut v, s, "Updates", if u.current.len() > 0 { "This is version ${u.current}. You choose when to download and restart." } else { "You choose when to download and restart." })
+    let line = match u.phase {
+        .Disabled => u.disabled.clone()
+        .Checking => "Checking for updates"
+        .Available => if u.release is .Some(r) { "Version ${r.version} is available" } else { "An update is available" }
+        .Downloading => "Downloading, ${u.percent}%. You can keep reviewing."
+        .Downloaded => "Ready. Your work is saved before the restart."
+        .Preparing | .Installing => "Installing"
+        .Idle => if u.checked_at is .Some(_) { "Branchline is up to date" } else { "Checked automatically every few hours" }
+    }
+    v.text_box("line", line, .Fixed(620.0), .Hug, words)
+    if u.problem is .Some(p) { v.text_box("problem", p.message, .Fixed(620.0), .Hug, branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text)) }
+    match u.phase {
+        .Idle => branchline.kit.button(mut v, k, "go", "Check now", .Plain, true, .Check)
+        .Available => branchline.kit.button(mut v, k, "go", "Download", .Primary, true, .Download)
+        .Downloaded => branchline.kit.button(mut v, k, "go", "Restart to update", .Primary, true, .Install)
+        _ => ()
+    }
+    let .Some(r) = u.release else { return }
+    let body = branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_default)
+    let strong = branchline.kit.ink(mut v, 12.5, ui.FACE_SEMIBOLD, k.text_primary)
+    let n: u64 = 0
+    for note in r.notes {
+        n += 1
+        match note {
+            .Paragraph { text } => v.text_box("p$n", text, .Fixed(620.0), .Hug, body)
+            .List { items } => for i in items {
+                n += 1
+                v.text_box("t$n", "\u{2022} ${i.title}", .Fixed(620.0), .Hug, strong)
+                for p in i.paragraphs { n += 1; v.text_box("w$n", p, .Fixed(620.0), .Hug, body) }
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, data: branchline.store.State, mut v: ui.View<Msg>) {
+    let k = s.look
+    v.row("settings", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(k.canvas) }) }) { mut v =>
+        v.col("sections", ui.Box { w: .Fixed(200.0), h: .Fill, gap: 2.0, style: v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(10.0, 14.0) }) }) { mut v =>
+            for i in 0..NAMES.len() {
+                let (to, name, symbol) = NAMES[i]
+                let on = s.section == to
+                let st = v.style(ui.Style { bg: if on { .Some(k.interactive) } else { .None }, hover_bg: .Some(k.raised), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+                v.row_ix(i, ui.Box { h: .Fixed(30.0), gap: 9.0, align: .Center, style: st }) { mut v =>
+                    branchline.kit.symbol(mut v, "icon", symbol, 13.0, if on { k.text_strong } else { k.text_muted })
+                    v.text_box("name", name, .Fill, .Fixed(17.0), branchline.kit.ink(mut v, 12.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { k.text_strong } else { k.text_secondary }))
+                }
+                v.on_click(.Go(to))
+            }
+        }
+        v.scroll("page", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets.xy(36.0, 28.0) }) }) { mut v =>
+            match s.section {
+                .Look => {
+                    heading(mut v, s, "Appearance", "")
+                    v.row("themes", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                        let now = data.settings.theme
+                        branchline.kit.pill(mut v, k, "system", "Match macOS", now == .System, .Theme(.System))
+                        branchline.kit.pill(mut v, k, "light", "Light", now == .Light, .Theme(.Light))
+                        branchline.kit.pill(mut v, k, "dark", "Dark", now == .Dark, .Theme(.Dark))
+                    }
+                }
+                .Jira => accounts(mut v, s, .Jira, data)
+                .Bitbucket => accounts(mut v, s, .Bitbucket, data)
+                .Updates => updates(mut v, s)
+                .Log => {
+                    heading(mut v, s, "Diagnostics", "Branchline keeps a small log of its Jira and Bitbucket requests on this Mac: what was asked, the result and how long it took. It never holds tokens, comments or ticket text, and it isn't sent anywhere.")
+                    branchline.kit.button(mut v, k, "open", "Show the log in Finder", .Plain, true, .OpenLog)
+                    if s.log.len() > 0 { v.text("where", s.log, branchline.kit.ink(mut v, 11.5, ui.FACE_MONO, k.text_quiet)) }
+                    if s.problem.len() > 0 { v.text_box("problem", s.problem, .Fixed(620.0), .Hug, branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text)) }
+                }
+            }
+        }
+    }
+}
+
+test "an account is saved once, and its form closes only when that works" {
+    let s = State {}
+    let data = branchline.store.State {}
+    let _ = on(mut s, .Go(.Bitbucket), mut data, 0)
+    let _ = on(mut s, .Add(.Bitbucket), mut data, 0)
+    let _ = on(mut s, .Email("me@example.com"), mut data, 0)
+    let _ = on(mut s, .Token(" abc123 \n"), mut data, 0)
+    let _ = on(mut s, .Save, mut data, 0)
+    let _ = on(mut s, .Save, mut data, 0)
+    assert s.asks.len() == 2 && s.asks[1] is .Save(i) && i.token == "abc123"
+    s.done("Wrong token")
+    assert s.form is .Some(_) && s.problem == "Wrong token" && s.busy == ""
+    let _ = on(mut s, .Save, mut data, 0)
+    s.done("")
+    assert s.form is .None && s.problem == ""
+}
+
+test "text that can't be a token is refused" {
+    let s = State { form: .Some(Form { kind: .Jira }) }
+    let data = branchline.store.State {}
+    let _ = on(mut s, .Token("two words"), mut data, 0)
+    assert s.problem.len() > 0 && s.form is .Some(f) && f.token == ""
+}
+
+test "the link address is tidied when saved and refused when it isn't one" {
+    let s = State {}
+    let data = branchline.store.State {}
+    let _ = on(mut s, .Url("ftp://x"), mut data, 0)
+    assert !on(mut s, .UrlSave, mut data, 0) && s.url_problem.len() > 0
+    let _ = on(mut s, .Url("https://jira.example.com/"), mut data, 0)
+    assert on(mut s, .UrlSave, mut data, 0) && s.url == "https://jira.example.com" && s.url_saved
+}

@@ -1,17 +1,27 @@
-/// The Git tab: branches on the left, the chosen branch and its history on the right. Every action
-/// is previewed first. This file only draws and decides; the worker thread runs Git.
+/// The Git tab: branches on the left, the chosen branch and the project's history on the right. This
+/// file only draws and decides. [[branchline.gitstore.Desk]] does the work, on another thread.
 namespace branchline.gittab
 
 const LIST_W: f32 = 330.0
 const ROW_H: f32 = 27.0
 const FIND_H: f32 = 44.0
+const FOOT_H: f32 = 30.0
+const BAR_H: f32 = 40.0
 const COMMIT_H: f32 = 28.0
+const DETAIL_H: f32 = 210.0
 const LANE_W: f32 = 14.0
 const PLACE_H: f32 = 22.0
-const MAX_LANES: u64 = 12
+const MENU_W: f32 = 270.0
+/// Lanes drawn beside the commits. History that needs more is marked as going on elsewhere.
+const MAX_LANES: u64 = 10
+/// How far to read ahead when looking for the chosen branch's commit.
+const SEEK: u64 = 5_000
 const NONE: u64 = std.u64.MAX
 
-/// Work for the Git thread.
+// ---- Bridge ----
+// The main loop as it was before `gitstore.Desk`: one repository's history, and nothing remembered.
+// It is used while no project has been opened with `State.open`. Remove this section, `asks`, and
+// `History.open` and `History.next` in `gitops`, once the main loop uses a desk.
 pub enum Ask {
     Status
     History { directory: str, branch: str, remote: str }
@@ -20,66 +30,205 @@ pub enum Ask {
     Run(branchline.gitops.Preview)
 }
 
-/// One line of the branch list: a heading, or an index into the branches.
-priv struct Row { heading: str = "", branch: u64 = NONE }
+/// Hands work to the Git thread.
+priv fn send(mut s: State, move ask: branchline.gitstore.Ask) {
+    if !s.project.is_empty() { s.work.push(move ask); return }
+    match move ask {
+        .Status => s.asks.push(.Status)
+        .Fetch => { s.request = branchline.gitops.Request { action: .Fetch }; s.stage = .Preparing; s.asks.push(.Preview(s.request.clone())) }
+        .History { folders, branch, remote, .. } => if folders.len() > 0 { s.asks.push(.History { directory: folders[0].clone(), branch: branch.clone(), remote: remote.clone() }) }
+        .More { .. } => s.asks.push(.More)
+        .Preview(r) => s.asks.push(.Preview(r.clone()))
+        .Run(p) => s.asks.push(.Run(p.clone()))
+        _ => ()
+    }
+}
+
+// ---- End of the bridge ----
+
+@derive(Copy, Eq)
+pub enum Kind { Section, Folder, Branch }
+
+/// One line of the branch list. `path` is its key; a folder that is shut adds up what it hides.
+pub struct Row {
+    pub kind: Kind
+    pub depth: u64
+    pub path: str
+    pub name: str
+    pub branch: u64 = NONE
+    pub open: bool = true
+    pub star: bool = false
+    pub down: u64 = 0
+    pub up: u64 = 0
+}
+
+/// A commit a lane is waiting for. Two repositories can hold the same commit without sharing history.
+@derive(Copy, Eq)
+pub struct Wait { pub repository: u32, pub id: git.Oid }
 
 /// A piece of the graph beside a commit. `top` pieces run from the row's top to its middle or, for
 /// a branch passing by, straight through; the rest run from the middle to the bottom.
 @derive(Copy, Eq, Show)
 pub struct Edge { pub from: u8, pub to: u8, pub top: bool }
 
-pub struct Lanes { pub at: u8, pub edges: Vec<Edge> }
+/// `more` means a parent had no lane left, and `cut` that a lane was given up for this commit.
+pub struct Lanes { pub at: u8, pub edges: Vec<Edge>, pub merge: bool = false, pub more: bool = false, pub cut: bool = false }
 
-/// What the dialog is doing.
+/// One line of the history: a commit, or several repositories' merges of the same two branches.
+pub struct Line { pub first: u64, pub count: u64, pub lanes: Lanes }
+
 @derive(Copy, Eq)
-pub enum Stage { Closed, Naming, Preparing, Asking, Running, Done }
+pub enum Stage { Closed, Preparing, Asking, Running }
+
+/// Which dialog is open.
+@derive(Copy, Eq)
+pub enum Sheet { None, Name, Confirm, Incoming, Details }
+
+@derive(Copy, Eq)
+pub enum Pane { Branches, Log }
+
+@derive(Copy, Eq)
+pub enum Mood { Busy, Good, Bad }
+
+/// The card that follows an action from the click to its result.
+pub struct Toast {
+    pub mood: Mood
+    pub title: str
+    pub lines: Vec<str> = []
+    /// How far along it is, from 0 to 1.
+    pub part: f32 = 0.0
+    /// Ticks left before it goes away.
+    pub left: u64 = 0
+    pub details: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum MenuOf { Branch, Places }
+
+@derive(Copy)
+pub struct Menu { pub of: MenuOf, pub x: f32, pub y: f32, pub at: u64 = NONE }
 
 pub struct State {
     pub look: branchline.theme.Look = branchline.theme.Look.night()
+    pub project: str = ""
+    /// What the project is called. Its own repository goes by this name.
+    pub name: str = ""
+    /// Work for the Git thread, for the main loop to hand over in order.
+    pub work: Vec<branchline.gitstore.Ask> = []
+    /// Set when the user is waiting, so what is running should make way if it can.
+    pub hurry: bool = false
+    pub asks: Vec<Ask> = []
     pub snap: Option<branchline.gitops.Snapshot> = .None
+    /// Git has been read in this run; until then the last known state is shown.
+    pub live: bool = false
     pub loading: bool = false
+    pub fetching: bool = false
+    pub view: branchline.gitstore.View = branchline.gitstore.View {}
+    pub wide: f32 = LIST_W
     pub rows: Vec<Row> = []
     pub list: ui.VList
+    /// The chosen branch, and the row the keyboard is on.
     pub picked: u64 = NONE
+    pub at: u64 = NONE
+    pub pane: Pane = .Branches
     pub finding: bool = false
     pub query: str = ""
     pub commits: Vec<branchline.gitops.Commit> = []
-    pub lanes: Vec<Lanes> = []
-    /// Which commit each open lane is waiting for, carried from page to page.
-    pub open: Vec<Option<git.Oid>> = []
+    pub lines: Vec<Line> = []
     pub history: ui.VList
+    /// Whether the history shows only the chosen branch, and only one repository.
+    pub alone: bool = false
+    pub place: str = ""
     pub more: bool = false
     pub reading: bool = false
+    pub chosen: u64 = NONE
+    pub opened: bool = false
+    pub hunting: bool = false
+    pub hunt: str = ""
+    pub hits: Vec<u64> = []
+    pub missing: Vec<str> = []
     pub body: f32
-    pub asks: Vec<Ask> = []
     pub stage: Stage = .Closed
+    pub sheet: Sheet = .None
     pub request: branchline.gitops.Request = branchline.gitops.Request { action: .Fetch }
     pub plan: Option<branchline.gitops.Preview> = .None
     pub steps: Vec<branchline.gitops.Progress> = []
     pub outcome: Option<branchline.gitops.Outcome> = .None
     pub stopping: bool = false
+    pub toast: Option<Toast> = .None
+    pub menu: Option<Menu> = .None
+    pub unsure: Option<branchline.gitstore.Receipt> = .None
     /// A branch to open in the review.
     pub review: Option<str> = .None
+    /// Text to put on the clipboard.
+    pub copy: Option<str> = .None
     pub problem: str = ""
     /// A control to focus once it is drawn.
     pub focus: Option<ui.Id> = .None
+    /// How far below the window's top the tab starts, for placing menus opened from the keyboard.
+    pub top: f32 = 44.0
+    /// The time in Unix seconds, and the local zone in seconds east of UTC.
+    pub now: i64 = 0
+    pub zone: i64 = 0
+    priv root: str = ""
+    /// Which repository each number in `commits` stands for, by path.
+    priv sources: Vec<str> = []
+    priv tag: u64 = 0
+    priv refs: str = ""
+    /// Which commits each lane waits for after the last line, and before it.
+    priv open: Vec<Option<Wait>> = []
+    priv before: Vec<Option<Wait>> = []
+    priv widest: u8 = 0
+    priv seeking: bool = false
+    priv loud: bool = false
+    priv wish: str = ""
+    priv said: str = ""
+    priv fetched: i64 = 0
+    priv ticked: u64 = 0
+    priv last_fetch: Option<u64> = .None
+    priv wide_from: f32 = 0.0
 }
 
 pub enum Msg {
     Scroll(f32)
     HistoryScroll(f32)
     Pick(u64)
+    /// A press on a list row, by its place in the list.
+    Press(u64)
+    Star(u64)
+    Move(i64)
+    Fold { open: bool }
+    Enter
     Find
     Query(str)
     FindDone { clear: bool }
+    MenuAt { row: u64, x: f32, y: f32 }
+    MenuHere
+    Places
+    MenuMove(i64)
+    MenuClose
+    Choose { line: u64, open: bool }
+    Alone(bool)
+    Place(str)
+    Hunt
+    HuntText(str)
+    HuntNext
+    HuntDone
+    Copy(str)
+    Widen { dx: f32, start: bool, done: bool }
     Act(branchline.gitops.Action)
     Name(str)
     NameDone
     Leave(str)
     Publish { path: str, remote: str }
+    Force(bool)
+    AlsoRemote(bool)
     Confirm
+    Details
     Stop
     Close
+    ToastClose
+    Acknowledge
     Review
     Refresh
 }
@@ -88,6 +237,62 @@ priv fn empty_list() -> ui.VList { ui.VList.from(1, 0, [], [], 0.0, 0.0) }
 
 pub fn State.new(body: f32) -> State { State { list: empty_list(), history: empty_list(), body } }
 
+/// Turns the tab to a project. Its last known branches come back at once, then the live ones.
+pub fn State.open(mut s: State, project: str, name: str, root: str) {
+    s = State { look: s.look, wide: s.wide, top: s.top, project: project.clone(), name: name.clone(), root: root.clone(), loading: true, ..State.new(s.body) }
+    send(mut s, .Open { project: project.clone(), root: root.clone() })
+    send(mut s, .Status)
+}
+
+/// Reads the project again now, unless that is already happening.
+pub fn State.refresh(mut s: State) {
+    s.problem = ""
+    if !s.loading { s.loading = true; send(mut s, .Status) }
+}
+
+/// Call every few seconds, and when the window gets focus. `now` is any steadily growing time in
+/// nanoseconds; `active` says whether the user can see this project. Keeps the branches fresh.
+pub fn State.tick(mut s: State, now: u64, active: bool) {
+    s.ticked = now
+    if s.toast is .Some(t) && t.mood != .Busy {
+        s.toast = if t.left <= 1 { .None } else { .Some(Toast { left: t.left - 1, ..t.clone() }) }
+    }
+    if s.project.is_empty() || !active || s.loading || s.stage != .Closed { return }
+    s.loading = true
+    if branchline.gitstore.fetch_due(now, s.last_fetch, active) {
+        s.last_fetch = .Some(now)
+        s.fetching = true
+        send(mut s, .Fetch)
+    } else { send(mut s, .Status) }
+}
+
+/// Takes what the Git thread has to say. News of another project than the one shown is dropped.
+pub fn State.take(mut s: State, project: str, move news: branchline.gitstore.News) {
+    if project != s.project { return }
+    match move news {
+        .Opened { view, snap, unsure, note, now, zone } => {
+            s.view = view.clone()
+            s.unsure = unsure.clone()
+            s.problem = note.clone()
+            s.now = now
+            s.zone = zone
+            if snap is .Some(x) { s.show(x.clone()) }
+        }
+        .Status { snap, done } => { if done { s.live = true }; s.show(snap.clone()) }
+        .Settled { now, zone } => { s.now = now; s.zone = zone; s.loading = false; s.fetching = false }
+        .Fetched => { s.fetching = false; if s.loud { s.loud = false; s.toast = .Some(fetch_result(s)) } }
+        .Commits { page, more, first, problems, tag } => if tag == s.tag {
+            s.missing = [p.clone() for p in problems if !p.is_empty()]
+            s.add_commits(page.clone(), more, first)
+        }
+        .Planned(plan) => s.planned(plan.clone())
+        .Step(p) => s.step(p)
+        .Ended(o) => s.ended(o.clone())
+        .Unsure(r) => { s.unsure = r.clone(); let body = s.body; s.resize(body) }
+        .Trouble(text) => s.problem = text.clone()
+    }
+}
+
 pub fn State.branch(s: State) -> Option<branchline.gitops.Branch> {
     match s.snap {
         .Some(snap) => if s.picked < snap.branches.len() { .Some(snap.branches[s.picked].clone()) } else { .None }
@@ -95,273 +300,1017 @@ pub fn State.branch(s: State) -> Option<branchline.gitops.Branch> {
     }
 }
 
-/// How tall the panel above the history is: one line per repository, up to six.
-fn detail_height(s: State) -> f32 {
-    let n: u64 = if s.branch() is .Some(b) { std.num.min(b.places.len(), 6) } else { 0 }
-    104.0 + PLACE_H * n.to_f32()
+/// What a branch is called in the saved view, and the folders it is in.
+pub fn branch_key(remote: str, name: str) -> str { if remote.is_empty() { "Local/$name" } else { "Remote/$remote/$name" } }
+
+priv fn full_name(b: branchline.gitops.Branch) -> str { if b.remote.is_empty() { b.name.clone() } else { "${b.remote}/${b.name}" } }
+
+priv fn is_current(b: branchline.gitops.Branch) -> bool { for p in b.places { if p.current { return true } }; false }
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// A repository's name for the user.
+priv fn called(s: State, path: str) -> str { if path != "." { path.clone() } else if s.name.is_empty() { "Main repository" } else { s.name.clone() } }
+
+// ---- Sizes ----
+
+/// How tall the panel above the history is: one line per repository, up to five.
+priv fn detail_height(s: State) -> f32 {
+    let n: u64 = if s.snap is .Some(snap) && s.picked < snap.branches.len() { std.num.min(snap.branches[s.picked].places.len(), 5) } else { 0 }
+    98.0 + PLACE_H * n.to_f32()
 }
+
+priv fn unsure_height(s: State) -> f32 {
+    let n: u64 = 0
+    if s.unsure is .Some(r) { for x in r.rows { if x.state == .Unknown { n += 1 } } }
+    if n == 0 { 0.0 } else { 58.0 + 22.0 * std.num.min(n, 4).to_f32() }
+}
+
+priv fn log_height(s: State) -> f32 {
+    std.num.max(s.body - detail_height(s) - BAR_H - (if s.opened { DETAIL_H } else { 0.0 }) - unsure_height(s), 0.0)
+}
+
+priv fn list_height(s: State) -> f32 { std.num.max(s.body - FIND_H - FOOT_H, 0.0) }
 
 pub fn State.resize(mut s: State, body: f32) {
     s.body = body
-    s.list.view = ui.engine.height_units(std.num.max(body - FIND_H, 0.0))
-    s.history.view = ui.engine.height_units(std.num.max(body - detail_height(s), 0.0))
+    s.list.view = ui.engine.height_units(list_height(s))
+    s.history.view = ui.engine.height_units(log_height(s))
     let _ = s.list.scroll_by(0.0)
     let _ = s.history.scroll_by(0.0)
 }
 
-fn layout(mut s: State) {
-    let rows: Vec<Row> = []
-    if s.snap is .Some(snap) {
-        let section = "?"
-        for i in 0..snap.branches.len() {
-            let b = snap.branches[i]
-            let full = if b.remote.len() > 0 { "${b.remote}/${b.name}" } else { b.name.clone() }
-            if !branchline.app.matches(full, s.query) { continue }
-            if b.remote != section {
-                section = b.remote.clone()
-                rows.push(Row { heading: if section.len() == 0 { "Local" } else { section.clone() } })
-            }
-            rows.push(Row { branch: i })
-        }
-    }
-    let heights: Vec<i64> = []
-    let heads: Vec<bool> = []
-    for r in rows { heights.push(ui.engine.units(ROW_H)); heads.push(r.branch == NONE) }
-    let off = s.list.offset()
-    s.rows = move rows
-    s.list = ui.VList.from(heights.len() + 1, 0, heights, heads, std.num.max(s.body - FIND_H, 0.0), ROW_H * 6.0)
-    let _ = s.list.scroll_to(off)
+/// Scrolls just enough to show `row` whole.
+priv fn reveal(mut l: ui.VList, row: u64, high: f32) {
+    if row >= l.len() { return }
+    let h = ui.engine.units(high)
+    let top = l.rows.top(row)
+    let off = l.offset()
+    if top < off { let _ = l.scroll_to(top) }
+    if top + h > off + l.view { let _ = l.scroll_to(top + h - l.view) }
 }
 
-/// Takes a fresh branch list, keeping the picked branch by name.
-pub fn State.show(mut s: State, move snap: branchline.gitops.Snapshot) {
-    let was = s.branch()
-    s.loading = false
-    s.picked = NONE
-    for i in 0..snap.branches.len() {
+// ---- The branch list ----
+
+priv fn found(s: State, snap: branchline.gitops.Snapshot, b: branchline.gitops.Branch, query: str) -> bool {
+    if query.is_empty() || branchline.app.matches(full_name(b), query) { return true }
+    for p in b.places { if p.repository > 0 && branchline.app.matches(snap.repositories[p.repository].path, query) { return true } }
+    false
+}
+
+/// Lists `snap.branches[from..to]`, all local or all of one remote, under the folder `base`: first
+/// favourites and checked-out branches, then the rest in folders.
+priv fn emit(mut rows: Vec<Row>, s: State, snap: branchline.gitops.Snapshot, stars: Set<str>, shut: Set<str>, from: u64, to: u64, base: str, depth: u64) {
+    let query = s.query.trim()
+    let first: Vec<Row> = []
+    let heads: Vec<Row> = []
+    let rest: Vec<u64> = []
+    for i in from..to {
         let b = snap.branches[i]
-        if was is .Some(w) { if w.name == b.name && w.remote == b.remote { s.picked = i } }
+        if !found(s, snap, b, query) { continue }
+        let star = stars.len() > 0 && stars.contains(branch_key(b.remote, b.name))
+        if !star && !is_current(b) { rest.push(i); continue }
+        let row = Row { kind: .Branch, depth, path: branch_key(b.remote, b.name), name: b.name.clone(), branch: i, star }
+        if star { first.push(move row) } else { heads.push(move row) }
     }
-    if s.picked == NONE {
-        for i in 0..snap.branches.len() {
-            if s.picked != NONE { break }
-            for p in snap.branches[i].places { if p.current && p.repository == 0 { s.picked = i } }
+    rows.append_move(move first)
+    rows.append_move(move heads)
+    // The folders the last branch was in, and the outermost of them that is shut.
+    let inside: Vec<str> = []
+    let hidden = NONE
+    let holder: u64 = 0
+    for i in rest {
+        let b = snap.branches[i]
+        let level: u64 = 0
+        let start: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(b.name, start, b.name.len(), '/')
+            if end == b.name.len() { break }
+            let folder: view str = b.name[start..end]
+            if level >= inside.len() || inside[level] != folder {
+                inside.truncate(level)
+                if hidden != NONE && hidden >= level { hidden = NONE }
+                inside.push(folder.to_owned())
+                if hidden == NONE {
+                    let path = "$base/${b.name[0..end].clone()}"
+                    let open = !query.is_empty() || !shut.contains(path)
+                    if !open { hidden = level; holder = rows.len() }
+                    rows.push(Row { kind: .Folder, depth: depth + level, path: move path, name: folder.to_owned(), open })
+                }
+            }
+            level += 1
+            start = end + 1
+        }
+        inside.truncate(level)
+        if hidden != NONE && hidden >= level { hidden = NONE }
+        if hidden != NONE { rows[holder].down += b.incoming() ?? 0; rows[holder].up += b.outgoing() ?? 0; continue }
+        rows.push(Row { kind: .Branch, depth: depth + level, path: branch_key(b.remote, b.name), name: b.name[start..b.name.len()].clone(), branch: i })
+    }
+}
+
+/// Rebuilds the branch list, keeping the scroll position and the row the keyboard is on.
+fn layout(mut s: State) {
+    let rows: Vec<Row> = []
+    // A folder and a branch can share a path.
+    let (was, folder): (str, bool) = if s.at < s.rows.len() { (s.rows[s.at].path.clone(), s.rows[s.at].kind != .Branch) } else { ("", false) }
+    if s.snap is .Some(snap) {
+        let stars: Set<str> = Set.new()
+        for f in s.view.favourites { let _ = stars.insert(f.clone()) }
+        let shut: Set<str> = Set.new()
+        for f in s.view.folded { let _ = shut.insert(f.clone()) }
+        let all = !s.query.trim().is_empty()
+        let n = snap.branches.len()
+        let local = for i in 0..n { if !snap.branches[i].remote.is_empty() { break i } } else { n }
+        for part in ["Local", "Remote"] {
+            let open = all || !shut.contains(part)
+            let head = rows.len()
+            rows.push(Row { kind: .Section, depth: 0, path: part.clone(), name: part.clone(), open })
+            if part == "Local" && open { emit(mut rows, s, snap, stars, shut, 0, local, part, 1) }
+            let i = if part == "Local" { n } else { local }
+            while open && i < n {
+                let remote = snap.branches[i].remote.clone()
+                let end = for k in i..n { if snap.branches[k].remote != remote { break k } } else { n }
+                let path = "Remote/$remote"
+                let unfolded = all || !shut.contains(path)
+                let top = rows.len()
+                rows.push(Row { kind: .Folder, depth: 1, path: path.clone(), name: move remote, open: unfolded })
+                if unfolded { emit(mut rows, s, snap, stars, shut, i, end, path, 2) }
+                if all && rows.len() == top + 1 { rows.truncate(top) }
+                i = end
+            }
+            let bare = rows.len() == head + 1 && (all || (part == "Remote" && local == n))
+            if bare { rows.truncate(head) }
         }
     }
+    let heights: Vec<i64> = [ui.engine.units(ROW_H) for _r in rows]
+    let heads: Vec<bool> = [r.kind == .Section for r in rows]
+    let off = s.list.offset()
+    s.rows = move rows
+    s.list = ui.VList.from(heights.len() + 1, 0, heights, heads, list_height(s), ROW_H * 6.0)
+    let _ = s.list.scroll_to(off)
+    s.at = NONE
+    for i in 0..s.rows.len() { if s.rows[i].path == was && (s.rows[i].kind != .Branch) == folder { s.at = i } }
+    if s.at == NONE { s.at = row_of(s, s.picked) }
+}
+
+priv fn row_of(s: State, branch: u64) -> u64 {
+    if branch != NONE { for i in 0..s.rows.len() { if s.rows[i].branch == branch { return i } } }
+    NONE
+}
+
+/// Opens every folder a branch is in.
+priv fn unfold(mut s: State, key: str) {
+    let n = s.view.folded.len()
+    s.view.folded.retain { f => !(key.len() > f.len() && key.starts_with(f) && key.byte(f.len()) == '/') }
+    if s.view.folded.len() != n { remember(mut s) }
+}
+
+priv fn remember(mut s: State) { let view = s.view.clone(); send(mut s, .Remember(move view)) }
+
+/// Shows a freshly read project, keeping the chosen branch by name.
+pub fn State.show(mut s: State, move snap: branchline.gitops.Snapshot) {
+    let key = if !s.wish.is_empty() { s.wish.clone() } else if s.branch() is .Some(b) { branch_key(b.remote, b.name) } else { s.view.picked.clone() }
+    let same = s.snap is .Some(old) && old.branches == snap.branches
+    let settled = snap.pending.is_empty()
+    let first = s.picked == NONE
+    if s.project.is_empty() { s.loading = false; s.live = true }
+    s.fetched = oldest_fetch(snap)
+    if !same {
+        let to = NONE
+        for i in 0..snap.branches.len() { if branch_key(snap.branches[i].remote, snap.branches[i].name) == key { to = i } }
+        if to != NONE && !s.wish.is_empty() { s.wish = ""; s.view.picked = key.clone(); unfold(mut s, key); s.seeking = true }
+        if to == NONE { for i in 0..snap.branches.len() { for p in snap.branches[i].places { if p.current && p.repository == 0 && to == NONE { to = i } } } }
+        if to == NONE && settled && snap.branches.len() > 0 { to = 0 }
+        s.picked = to
+    }
+    let refs = snap.refs.clone()
+    let ready = !snap.repositories.is_empty()
     s.snap = .Some(move snap)
-    layout(mut s)
-    read_history(mut s)
+    if !same { layout(mut s) }
+    if first && s.picked != NONE { s.seeking = true; let to = row_of(s, s.picked); s.at = to; reveal(mut s.list, to, ROW_H) }
+    // History changes only when a branch, tag or checkout does.
+    if ready && settled && refs != s.refs { s.refs = move refs; read_log(mut s, true) }
     let body = s.body
     s.resize(body)
 }
 
-priv fn read_history(mut s: State) {
-    let ask: Option<Ask> = {
-        if s.branch() is .Some(b) && s.snap is .Some(snap) && b.places.len() > 0 {
-            .Some(.History { directory: snap.repositories[b.places[0].repository].directory.clone(), branch: b.name.clone(), remote: b.remote.clone() })
-        } else { .None }
+priv fn oldest_fetch(snap: branchline.gitops.Snapshot) -> i64 {
+    let out: i64 = 0
+    for r in snap.repositories {
+        if r.remotes.is_empty() || r.fetched.is_empty() { continue }
+        let at = (std.time.parse_rfc3339(r.fetched) catch { _ => continue }).ns / 1_000_000_000
+        if out == 0 || at < out { out = at }
     }
-    if move ask is .Some(a) { s.reading = true; s.asks.push(move a) }
+    out
 }
 
-/// Works out the graph for commits as they arrive, newest first.
-pub fn trace(mut open: Vec<Option<git.Oid>>, c: branchline.gitops.Commit) -> Lanes {
-    let at = NONE
-    let edges: Vec<Edge> = []
-    for i in 0..open.len() { if open[i] == .Some(c.id) && at == NONE { at = i } }
-    let fresh = at == NONE
-    if fresh {
-        for i in 0..open.len() { if open[i] is .None && at == NONE { at = i } }
-        if at == NONE { at = open.len(); open.push(.None) }
+priv fn pick(mut s: State, i: u64) {
+    let .Some(snap) = s.snap else { return }
+    if i >= snap.branches.len() { return }
+    let key = branch_key(snap.branches[i].remote, snap.branches[i].name)
+    let again = s.picked == i
+    s.picked = i
+    s.wish = ""
+    let to = row_of(s, i)
+    if to != NONE { s.at = to }
+    if !again { s.view.picked = move key; remember(mut s) }
+    let body = s.body
+    s.resize(body)
+    if s.alone && !again { read_log(mut s, false) } else { s.seeking = true; seek(mut s) }
+}
+
+// ---- History ----
+
+/// Asks for the history again. `keep` is for a refresh of what is already shown.
+priv fn read_log(mut s: State, keep: bool) {
+    let .Some(snap) = s.snap else { return }
+    let folders: Vec<str> = []
+    let sources: Vec<str> = []
+    for r in snap.repositories {
+        if !r.error.is_empty() || (!s.place.is_empty() && r.path != s.place) { continue }
+        folders.push(r.directory.clone())
+        sources.push(r.path.clone())
     }
+    let (branch, remote) = if s.alone && s.branch() is .Some(b) { (b.name.clone(), b.remote.clone()) } else { ("", "") }
+    if !keep { s.chosen = NONE; s.opened = false; s.seeking = true; clear_log(mut s) }
+    s.sources = move sources
+    s.tag += 1
+    s.reading = true
+    let (count, tag) = (s.commits.len(), s.tag)
+    send(mut s, .History { folders: move folders, branch, remote, count, tag })
+}
+
+priv fn clear_log(mut s: State) {
+    s.commits = []
+    s.lines = []
+    s.open = []
+    s.before = []
+    s.widest = 0
+    s.hits = []
+    s.history = ui.VList.from(256, 0, [], [], log_height(s), COMMIT_H * 6.0)
+}
+
+/// Whether a commit merges one named branch into another and says so. Repositories merging the same
+/// two branches one after the other are shown as one line.
+pub fn merge_name(c: branchline.gitops.Commit) -> str {
+    if c.parents.len() != 2 { return "" }
+    for lead in ["Merge branch '", "Merge remote-tracking branch '"] {
+        if !c.subject.starts_with(lead) { continue }
+        let quote = std.bytes.find_byte(c.subject, lead.len(), c.subject.len(), '\'')
+        let rest: view str = c.subject[quote..c.subject.len()]
+        if quote > lead.len() && rest.starts_with("' into ") && rest.len() > 7 { return c.subject.clone() }
+    }
+    ""
+}
+
+/// Works out the graph beside one line as commits arrive, newest first. The members of a joined line
+/// share a dot, and what they are to each other isn't drawn.
+pub fn trace(mut open: Vec<Option<Wait>>, members: [branchline.gitops.Commit]) -> Lanes {
+    let ours: Vec<Wait> = [Wait { repository: c.repository, id: c.id } for c in members]
+    let out = Lanes { at: 0, edges: [] }
+    let at = NONE
+    for i in 0..open.len() { if open[i] is .Some(w) && ours.contains(w) { at = i; break } }
+    if at == NONE { for i in 0..open.len() { if open[i] is .None { at = i; break } } }
+    if at == NONE && open.len() < MAX_LANES { at = open.len(); open.push(.None) }
+    if at == NONE { at = MAX_LANES - 1; open[at] = .None; out.cut = true }
     for i in 0..open.len() {
-        if open[i] is .None { continue }
-        if open[i] == .Some(c.id) {
-            edges.push(Edge { from: i.to_u8(), to: at.to_u8(), top: true })
+        let .Some(w) = open[i] else { continue }
+        if ours.contains(w) {
+            out.edges.push(Edge { from: i.to_u8(), to: at.to_u8(), top: true })
             open[i] = .None
         } else {
-            edges.push(Edge { from: i.to_u8(), to: i.to_u8(), top: true })
-            edges.push(Edge { from: i.to_u8(), to: i.to_u8(), top: false })
+            out.edges.push(Edge { from: i.to_u8(), to: i.to_u8(), top: true })
+            out.edges.push(Edge { from: i.to_u8(), to: i.to_u8(), top: false })
         }
     }
-    for k in 0..c.parents.len() {
-        let to = NONE
-        for i in 0..open.len() { if open[i] == .Some(c.parents[k]) && to == NONE { to = i } }
-        if to == NONE {
-            if open[at] is .None { to = at } else {
-                for i in 0..open.len() { if open[i] is .None && to == NONE { to = i } }
-                if to == NONE { to = open.len(); open.push(.None) }
+    let taken = false
+    for c in members {
+        if c.parents.len() > 1 { out.merge = true }
+        for id in c.parents {
+            let w = Wait { repository: c.repository, id }
+            if ours.contains(w) { continue }
+            let to = for i in 0..open.len() { if open[i] == .Some(w) { break i } } else { NONE }
+            if to == NONE {
+                if !taken { to = at } else {
+                    to = for i in 0..open.len() { if open[i] is .None { break i } } else { NONE }
+                    if to == NONE && open.len() < MAX_LANES { to = open.len(); open.push(.None) }
+                }
+                if to == NONE { out.more = true; continue }
+                if to == at { taken = true }
+                open[to] = .Some(w)
             }
-            open[to] = .Some(c.parents[k])
+            let e = Edge { from: at.to_u8(), to: to.to_u8(), top: false }
+            if !out.edges.contains(e) { out.edges.push(e) }
         }
-        edges.push(Edge { from: at.to_u8(), to: to.to_u8(), top: false })
     }
     while open.len() > 0 && open[open.len() - 1] is .None { open.truncate(open.len() - 1) }
-    Lanes { at: at.to_u8(), edges: move edges }
+    out.at = at.to_u8()
+    out
 }
 
 /// Adds a page of history, or starts again when `first`.
 pub fn State.add_commits(mut s: State, move page: Vec<branchline.gitops.Commit>, more: bool, first: bool) {
-    if first {
-        s.commits = []
-        s.lanes = []
-        s.open = []
-        s.history = ui.VList.from(1, 0, [], [], std.num.max(s.body - detail_height(s), 0.0), COMMIT_H * 6.0)
+    let off = s.history.offset()
+    let was: Option<Wait> = if s.chosen < s.lines.len() { let c = s.commits[s.lines[s.chosen].first]; .Some(Wait { repository: c.repository, id: c.id }) } else { .None }
+    if first { clear_log(mut s) }
+    let from = s.lines.len()
+    for c in move page {
+        let name = merge_name(c)
+        let joined = !name.is_empty() && s.lines.len() > 0 && merge_name(s.commits[s.lines[s.lines.len() - 1].first]) == name
+        s.commits.push(move c)
+        let n = s.commits.len()
+        if joined {
+            // Drawn again with one member more.
+            let l = s.lines.len() - 1
+            s.open = s.before.clone()
+            s.lines[l].count += 1
+            s.lines[l].lanes = trace(mut s.open, s.commits.view_of()[s.lines[l].first..n])
+        } else {
+            s.before = s.open.clone()
+            let lanes = trace(mut s.open, s.commits.view_of()[n - 1..n])
+            s.lines.push(Line { first: n - 1, count: 1, lanes: move lanes })
+            if !s.history.push(COMMIT_H, false) { grow(mut s) }
+        }
+        let l = s.lines.len() - 1
+        for e in s.lines[l].lanes.edges { s.widest = std.num.max(s.widest, std.num.max(e.from, e.to)) }
     }
-    for c in page { s.lanes.push(trace(mut s.open, c)) }
-    s.commits.append_move(move page)
     s.more = more
     s.reading = false
+    if first {
+        let _ = s.history.scroll_to(off)
+        s.chosen = NONE
+        if was is .Some(w) { for i in 0..s.lines.len() { if s.holds(i, w) { s.chosen = i } } }
+        if s.chosen == NONE && s.opened { s.opened = false; let body = s.body; s.resize(body) }
+    }
+    if !s.hunt.is_empty() { for i in (if first { 0 } else { from })..s.lines.len() { if s.line_has(i, s.hunt) { s.hits.push(i) } } }
+    seek(mut s)
+}
+
+/// Makes room for twice as many lines, so adding a page costs the same however many there are.
+priv fn grow(mut s: State) {
+    let n = s.lines.len()
     let off = s.history.offset()
-    let heights: Vec<i64> = []
-    let heads: Vec<bool> = []
-    for _c in s.commits { heights.push(ui.engine.units(COMMIT_H)); heads.push(false) }
-    s.history = ui.VList.from(heights.len() + 1, 0, heights, heads, std.num.max(s.body - detail_height(s), 0.0), COMMIT_H * 6.0)
+    s.history = ui.VList.from(n * 2 + 256, 0, Vec.filled(n, ui.engine.units(COMMIT_H)), Vec.filled(n, false), log_height(s), COMMIT_H * 6.0)
     let _ = s.history.scroll_to(off)
 }
 
-priv fn prepare(mut s: State) {
-    s.stage = .Preparing
-    s.stopping = false
-    s.plan = .None
-    s.steps = []
-    s.outcome = .None
-    s.asks.push(.Preview(s.request.clone()))
+priv fn State.holds(s: State, line: u64, w: Wait) -> bool {
+    let l = s.lines[line]
+    for i in l.first..l.first + l.count { if s.commits[i].id == w.id && s.commits[i].repository == w.repository { return true } }
+    false
 }
 
-/// Takes a finished preview. A fetch changes no files or branches, so it goes ahead by itself.
+/// Moves to the chosen branch's newest commit, reading on for a while if it hasn't come yet.
+priv fn seek(mut s: State) {
+    if !s.seeking { return }
+    let tips: Vec<Wait> = []
+    if s.snap is .Some(snap) && s.picked < snap.branches.len() {
+        for p in snap.branches[s.picked].places {
+            for i in 0..s.sources.len() { if s.sources[i] == snap.repositories[p.repository].path { tips.push(Wait { repository: i.to_u32(), id: p.commit }) } }
+        }
+    }
+    if tips.is_empty() { s.seeking = false; return }
+    for i in 0..s.lines.len() {
+        for w in tips {
+            if !s.holds(i, w) { continue }
+            s.seeking = false
+            s.chosen = i
+            reveal(mut s.history, i, COMMIT_H)
+            return
+        }
+    }
+    if s.more && !s.reading && s.commits.len() < SEEK { s.reading = true; let tag = s.tag; send(mut s, .More { tag }) }
+    if !s.more || s.commits.len() >= SEEK { s.seeking = false }
+}
+
+/// Whether any commit of a line mentions `text`: its message, author, branches, id or repository.
+priv fn State.line_has(s: State, line: u64, text: str) -> bool {
+    let l = s.lines[line]
+    for i in l.first..l.first + l.count {
+        let c = s.commits[i]
+        if branchline.app.matches(c.subject, text) || branchline.app.matches(c.author, text) || branchline.app.matches(c.body, text) || branchline.app.matches(c.email, text) { return true }
+        if c.id.to_hex().starts_with(text) { return true }
+        for x in c.labels { if branchline.app.matches(x.name, text) { return true } }
+        if c.repository.to_u64() < s.sources.len() && branchline.app.matches(s.sources[c.repository.to_u64()], text) { return true }
+    }
+    false
+}
+
+priv fn hunt(mut s: State) {
+    let text = s.hunt.trim()
+    s.hits = if text.is_empty() { [] } else { [i for i in 0..s.lines.len() if s.line_has(i, text)] }
+}
+
+priv fn choose(mut s: State, line: u64, open: bool) {
+    if line >= s.lines.len() { return }
+    s.pane = .Log
+    s.seeking = false
+    s.chosen = line
+    s.opened = open
+    let body = s.body
+    s.resize(body)
+    reveal(mut s.history, line, COMMIT_H)
+}
+
+priv fn read_on(mut s: State) {
+    if s.more && !s.reading && s.history.shown().end + 200 > s.lines.len() { s.reading = true; let tag = s.tag; send(mut s, .More { tag }) }
+}
+
+// ---- Actions ----
+
+/// The words for an action: its name, what it is doing, and that it is done.
+priv fn words(a: branchline.gitops.Action) -> (str, str, str) {
+    match a {
+        .Fetch => ("Fetch", "Fetching", "Fetch completed")
+        .Pull => ("Pull", "Pulling", "Pull completed")
+        .Push => ("Push", "Pushing", "Push completed")
+        .Checkout => ("Check out", "Checking out", "Branch checked out")
+        .Create => ("Create branch", "Creating", "Branch created")
+        .Rename => ("Rename branch", "Renaming", "Branch renamed")
+        .Delete => ("Delete branch", "Deleting", "Branch deleted")
+    }
+}
+
+/// The branch an action is about, as the user knows it.
+priv fn subject(r: branchline.gitops.Request) -> str { if r.action == .Create { r.name.clone() } else if r.remote.is_empty() { r.branch.clone() } else { "${r.remote}/${r.branch}" } }
+
+priv fn busy_toast(s: State, line: str, part: f32) -> Toast { Toast { mood: .Busy, title: "${words(s.request.action).1} ${subject(s.request)}", lines: [line.clone()], part } }
+
+priv fn prepare(mut s: State) {
+    if s.stage == .Preparing { s.hurry = true }
+    s.stage = .Preparing
+    s.stopping = false
+    s.steps = []
+    s.outcome = .None
+    s.said = ""
+    // A fetch in the background makes way, and is due again afterwards.
+    if s.loading { s.hurry = true; if s.fetching { s.last_fetch = .None } }
+    if s.sheet == .None { s.toast = .Some(busy_toast(s, "Checking repositories", 0.0)) }
+    let r = s.request.clone()
+    send(mut s, .Preview(move r))
+}
+
+priv fn start(mut s: State, plan: branchline.gitops.Preview) {
+    s.stage = .Running
+    s.sheet = .None
+    s.steps = []
+    s.loading = true
+    s.toast = .Some(busy_toast(s, "Starting", 0.55))
+    send(mut s, .Run(plan.clone()))
+}
+
+/// A push row that would create a branch the remote doesn't have yet.
+priv fn creates(r: branchline.gitops.Row) -> bool { r.publishes && !r.noop && !r.skipped }
+
+priv fn wants_remote(r: branchline.gitops.Row) -> bool { r.choices.len() > 1 && r.destination is .None && !r.blockers.is_empty() }
+
+/// Takes a finished preview. An action that is ready runs straight away, unless it deletes something
+/// or creates a branch on a remote. One that isn't says why.
 pub fn State.planned(mut s: State, move plan: branchline.gitops.Preview) {
-    if !(s.stage is .Preparing) { return }
-    if s.stopping { s.stage = .Closed; return }
-    if s.request.action == .Fetch && plan.ready {
-        s.stage = .Running
-        s.steps = []
-        s.asks.push(.Run(plan.clone()))
-    } else { s.stage = .Asking }
-    s.plan = .Some(move plan)
+    // An answer to an earlier version of the question.
+    if s.stage != .Preparing || plan.request != s.request { return }
+    let halted = s.stopping
+    s.stopping = false
+    s.stage = .Closed
+    if halted { s.toast = .None; s.sheet = .None; return }
+    let action = s.request.action
+    let ready = plan.ready
+    let made = false
+    let behind = false
+    let torn = false
+    let idle = true
+    let why: Vec<str> = []
+    for r in plan.rows {
+        if creates(r) { made = true }
+        if (r.incoming ?? 0) > 0 && !r.blockers.is_empty() { behind = true }
+        if wants_remote(r) { torn = true }
+        if !r.noop || r.track { idle = false }
+        for b in r.blockers { let line = if plan.rows.len() == 1 { b.clone() } else { "${called(s, r.path)}: $b" }; if !why.contains(line) { why.push(move line) } }
+    }
+    s.plan = .Some(plan.clone())
+    if s.sheet == .Name {
+        if ready { start(mut s, plan) } else { s.said = std.text.join(why, " "); s.stage = .Asking }
+    } else if s.sheet == .Confirm {
+        s.stage = .Asking
+    } else if ready && !(action == .Push && made) {
+        if idle {
+            let title = match action { .Push => "Nothing to push", .Checkout => "Already checked out", _ => "Already up to date" }
+            s.toast = .Some(Toast { mood: .Good, title: title.clone(), lines: [s.name.clone()], left: 2 })
+        } else { start(mut s, plan) }
+    } else if ready || (action == .Push && (behind || torn)) {
+        s.toast = .None
+        s.stage = .Asking
+        s.sheet = if !ready && behind { .Incoming } else { .Confirm }
+    } else {
+        s.toast = .Some(Toast { mood: .Bad, title: "${words(action).0} blocked", lines: some_of(why), left: 4, details: true })
+    }
+}
+
+priv fn some_of(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(lines.len(), 2) { out.push(lines[i].clone()) }
+    if lines.len() > 2 { out.push("and ${lines.len() - 2} more") }
+    out
 }
 
 pub fn State.step(mut s: State, p: branchline.gitops.Progress) {
-    for i in 0..s.steps.len() { if s.steps[i].path == p.path { s.steps[i] = p.clone(); return } }
-    s.steps.push(p.clone())
+    let new = true
+    for i in 0..s.steps.len() { if s.steps[i].path == p.path { s.steps[i] = p.clone(); new = false } }
+    if new { s.steps.push(p.clone()) }
+    let .Some(t) = s.toast else { return }
+    if t.mood != .Busy { return }
+    let done = if p.total == 0 { 1.0 } else { p.done.to_f32() / p.total.to_f32() }
+    let (line, part): (str, f32) = if s.stage == .Running { ("${p.done} of ${plural(p.total, "repository", "repositories")}", 0.55 + 0.45 * done) } else { ("Fetching remotes, ${p.done} of ${p.total}", done * (if s.loud { 1.0 } else { 0.45 })) }
+    // Only ever forward, though steps can arrive out of order.
+    s.toast = .Some(Toast { lines: [move line], part: std.num.max(t.part, part), ..t.clone() })
 }
 
 pub fn State.ended(mut s: State, move o: branchline.gitops.Outcome) {
-    s.stage = if o.end == .Completed && s.request.action == .Fetch { .Closed } else { .Done }
+    let action = s.request.action
+    let label = words(action)
+    s.stage = .Closed
+    s.stopping = false
+    let wrong: Vec<str> = []
+    let unknown = false
+    for r in o.rows {
+        if r.state is .Failed | .Unknown { wrong.push("${called(s, r.path)}: ${r.message}") }
+        if r.state == .Unknown { unknown = true }
+    }
+    if !o.message.is_empty() { wrong.push(o.message.clone()) }
+    let changed: u64 = 0
+    let notes: Vec<str> = []
+    if s.plan is .Some(p) {
+        for r in p.rows {
+            if !r.noop || r.track { changed += 1 }
+            for w in r.warnings { if !notes.contains(w) { notes.push(w.clone()) } }
+        }
+    }
+    s.toast = .Some(match o.end {
+        .Completed => {
+            let lines: Vec<str> = [plural(changed, "repository", "repositories")]
+            lines.append_move(some_of(notes))
+            Toast { mood: .Good, title: label.2, lines: move lines, left: if notes.is_empty() { 2 } else { 3 } }
+        }
+        .Cancelled => Toast { mood: .Bad, title: "${label.0} stopped", lines: ["Finished repositories keep their result."], left: 3 }
+        .Refused => Toast { mood: .Bad, title: "${label.0} not started", lines: some_of(wrong), left: 4 }
+        .Failed => Toast { mood: .Bad, title: if unknown { "${label.0}: result uncertain" } else { "${label.0} failed" }, lines: some_of(wrong), left: 4 }
+    })
+    if o.end == .Completed && (action == .Create || action == .Rename) {
+        s.wish = branch_key("", s.request.name)
+        if action == .Rename {
+            let old = branch_key("", s.request.branch)
+            for f in mut s.view.favourites { if f == old { f = s.wish.clone() } }
+            remember(mut s)
+        }
+    }
     s.outcome = .Some(move o)
-    s.asks.push(.Status)
+    if s.project.is_empty() { s.loading = false; s.fetching = false; s.asks.push(.Status) }
+}
+
+priv fn fetch_result(s: State) -> Toast {
+    let bad: Vec<str> = []
+    let commits: u64 = 0
+    let behind: u64 = 0
+    if s.snap is .Some(snap) {
+        for r in snap.repositories { if !r.fetch_error.is_empty() { bad.push("${called(s, r.path)}: ${r.fetch_error}") } }
+        for b in snap.branches { for p in b.places { if p.current && b.remote.is_empty() && p.incoming is .Some(n) && n > 0 { commits += n; behind += 1 } } }
+    }
+    if !bad.is_empty() { return Toast { mood: .Bad, title: "Fetch failed", lines: some_of(bad), left: 4 } }
+    let line = if commits == 0 { "${called(s, ".")} is up to date" } else { "${plural(commits, "incoming commit", "incoming commits")} in ${plural(behind, "repository", "repositories")}" }
+    Toast { mood: .Good, title: "Fetch completed", lines: [move line], left: 2 }
+}
+
+priv fn begin(mut s: State, action: branchline.gitops.Action, base: ui.Id) {
+    s.menu = .None
+    if s.stage != .Closed || s.sheet != .None { return }
+    if action == .Fetch {
+        s.request = branchline.gitops.Request { action }
+        s.loud = true
+        s.toast = .Some(Toast { mood: .Busy, title: "Fetching ${called(s, ".")}", lines: ["Fetching remotes"] })
+        if s.fetching { return }
+        s.fetching = true
+        s.loading = true
+        s.last_fetch = .Some(s.ticked)
+        send(mut s, .Fetch)
+        return
+    }
+    let .Some(b) = s.branch() else { return }
+    if allowed(s, b, action) is .Some(_) { return }
+    let r = branchline.gitops.Request { action, branch: b.name.clone(), remote: b.remote.clone() }
+    // With one remote there is nothing to choose.
+    if action == .Push && s.snap is .Some(snap) { for x in snap.repositories { if x.remotes.len() == 1 { r.publish.push(branchline.gitops.Publish { path: x.path.clone(), remote: x.remotes[0].clone() }) } } }
+    s.plan = .None
+    s.said = ""
+    s.toast = .None
+    match action {
+        .Create | .Rename => {
+            if action == .Rename { r.name = b.name.clone() }
+            s.request = move r
+            s.sheet = .Name
+            s.stage = .Asking
+            s.focus = .Some(base.child("dialog").child("place").child("panel").child("name"))
+        }
+        .Delete => { s.request = move r; s.sheet = .Confirm; prepare(mut s) }
+        _ => { s.request = move r; prepare(mut s) }
+    }
+}
+
+/// Why an action can't be used on a branch, or `.None` when it can.
+priv fn allowed(s: State, b: branchline.gitops.Branch, a: branchline.gitops.Action) -> Option<str> {
+    let .Some(snap) = s.snap else { return .Some("Branches are still being read.") }
+    match a {
+        .Pull => {
+            let all = b.remote.is_empty() && b.places.len() == snap.repositories.len()
+            for p in b.places { if !p.current { all = false } }
+            if all { .None } else { .Some("Check out this branch in every repository first.") }
+        }
+        .Push => if b.remote.is_empty() { .None } else { .Some("Only a local branch can be pushed.") }
+        .Rename => if b.remote.is_empty() { .None } else { .Some("Only a local branch can be renamed.") }
+        .Delete => if b.remote.is_empty() && is_current(b) { .Some("Check out another branch first.") } else { .None }
+        _ => .None
+    }
 }
 
 /// Whether single letters are text rather than shortcuts.
-pub fn State.typing(s: State) -> bool { s.finding || s.stage != .Closed }
+pub fn State.typing(s: State) -> bool { s.finding || s.hunting || s.sheet != .None || s.menu is .Some(_) }
+
+/// `at` moved by `by`, stopping at both ends of a list of `n`.
+priv fn moved(at: u64, by: i64, n: u64) -> u64 {
+    if n == 0 { return NONE }
+    if at >= n { return if by > 0 { 0 } else { n - 1 } }
+    let to = at.to_i64() + std.num.clamp(by, -1_000_000_000, 1_000_000_000)
+    std.num.clamp(to, 0, n.to_i64() - 1).to_u64()
+}
 
 pub fn on(mut s: State, move msg: Msg, base: ui.Id) {
     match move msg {
         .Scroll(dy) => { let _ = s.list.scroll_by(dy) }
-        .HistoryScroll(dy) => {
-            let _ = s.history.scroll_by(dy)
-            if s.more && !s.reading && s.history.shown().end + 40 > s.commits.len() { s.reading = true; s.asks.push(.More) }
+        .HistoryScroll(dy) => { s.seeking = false; let _ = s.history.scroll_by(dy); read_on(mut s) }
+        .Pick(i) => pick(mut s, i)
+        .Press(row) => if row < s.rows.len() {
+            s.pane = .Branches
+            s.at = row
+            if s.rows[row].kind == .Branch { let i = s.rows[row].branch; pick(mut s, i) } else { fold(mut s, row, !s.rows[row].open) }
         }
-        .Pick(i) => {
-            s.picked = i
-            read_history(mut s)
-            let body = s.body
-            s.resize(body)
+        .Star(i) => {
+            s.menu = .None
+            let .Some(snap) = s.snap else { return }
+            if i >= snap.branches.len() { return }
+            let key = branch_key(snap.branches[i].remote, snap.branches[i].name)
+            if s.view.favourites.contains(key) { s.view.favourites.retain { f => f != key } } else { s.view.favourites.push(move key) }
+            layout(mut s)
+            remember(mut s)
+        }
+        .Move(by) => if s.pane == .Branches {
+            s.at = moved(s.at, by, s.rows.len())
+            reveal(mut s.list, s.at, ROW_H)
+        } else {
+            choose(mut s, moved(s.chosen, by, s.lines.len()), s.opened)
+            read_on(mut s)
+        }
+        .Fold { open } => if s.pane == .Log {
+            if open { if s.chosen != NONE { choose(mut s, s.chosen, true) } } else if s.opened { choose(mut s, s.chosen, false) } else { s.pane = .Branches }
+        } else if s.at < s.rows.len() {
+            let r = s.rows[s.at]
+            let folds = r.kind != .Branch && r.open != open && s.query.trim().is_empty()
+            if folds { fold(mut s, s.at, open) } else if open {
+                if r.kind == .Branch { s.pane = .Log; if s.chosen == NONE { choose(mut s, 0, false) } } else { s.at = moved(s.at, 1, s.rows.len()) }
+            } else {
+                // Out to the folder this is in.
+                let depth = r.depth
+                let to = s.at
+                while to > 0 && s.rows[to].depth >= depth && depth > 0 { to -= 1 }
+                s.at = to
+            }
+            reveal(mut s.list, s.at, ROW_H)
+        }
+        .Enter => if s.pane == .Log { if s.chosen != NONE { choose(mut s, s.chosen, !s.opened) } } else if s.at < s.rows.len() {
+            if s.rows[s.at].kind == .Branch { let i = s.rows[s.at].branch; pick(mut s, i) } else { fold(mut s, s.at, !s.rows[s.at].open) }
         }
         .Find => { s.finding = true; s.focus = .Some(base.child("side").child("find").child("query")) }
-        .Query(t) => { s.query = move t; layout(mut s) }
-        .FindDone { clear } => { s.finding = false; if clear { s.query = ""; layout(mut s) } }
-        .Refresh => { s.loading = true; s.asks.push(.Status) }
-        .Act(action) => {
-            if s.stage != .Closed { return }
-            let b = s.branch()
-            s.request = branchline.gitops.Request {
-                action
-                branch: if b is .Some(x) { x.name.clone() } else { "" }
-                remote: if b is .Some(x) { x.remote.clone() } else { "" }
-            }
-            if action == .Create || action == .Rename {
-                s.stage = .Naming
-                s.focus = .Some(base.child("dialog").child("place").child("panel").child("name"))
-            } else { prepare(mut s) }
+        .Query(t) => { s.query = move t; layout(mut s); s.at = first_branch(s) }
+        .FindDone { clear } => {
+            s.finding = false
+            s.pane = .Branches
+            if clear { s.query = ""; layout(mut s); s.at = row_of(s, s.picked); reveal(mut s.list, s.at, ROW_H) } else if s.at < s.rows.len() && s.rows[s.at].kind == .Branch { let i = s.rows[s.at].branch; pick(mut s, i) }
         }
-        .Name(t) => s.request.name = move t
-        .NameDone => if s.request.name.trim().len() > 0 { s.request.name = s.request.name.trim(); prepare(mut s) }
-        .Leave(path) => {
-            let at = NONE
-            for i in 0..s.request.skip.len() { if s.request.skip[i] == path { at = i } }
-            if at == NONE { s.request.skip.push(path.clone()) } else { let _ = s.request.skip.try_remove(at) }
+        .MenuAt { row, x, y } => if row < s.rows.len() && s.rows[row].kind == .Branch {
+            s.pane = .Branches
+            s.at = row
+            let i = s.rows[row].branch
+            pick(mut s, i)
+            s.menu = .Some(Menu { of: .Branch, x, y })
+        }
+        .MenuHere => {
+            if s.at >= s.rows.len() || s.rows[s.at].kind != .Branch { s.at = row_of(s, s.picked) }
+            if s.at >= s.rows.len() { return }
+            reveal(mut s.list, s.at, ROW_H)
+            let i = s.rows[s.at].branch
+            pick(mut s, i)
+            let y = ui.engine.points(s.list.rows.top(s.at) - s.list.offset())
+            s.menu = .Some(Menu { of: .Branch, x: 40.0, y: s.top + FIND_H + y + ROW_H, at: 0 })
+        }
+        .Places => s.menu = .Some(Menu { of: .Places, x: s.wide + 200.0, y: s.top + detail_height(s) + BAR_H - 4.0 })
+        .MenuMove(by) => if s.menu is .Some(m) {
+            let ready = menu_ready(s, m.of)
+            if ready.is_empty() { return }
+            let was = for i in 0..ready.len() { if ready[i] == m.at { break i } } else { NONE }
+            let to = if was == NONE { if by > 0 { 0 } else { ready.len() - 1 } } else if by > 0 { (was + 1) % ready.len() } else { (was + ready.len() - 1) % ready.len() }
+            s.menu = .Some(Menu { at: ready[to], ..m })
+        }
+        .MenuClose => s.menu = .None
+        .Choose { line, open } => choose(mut s, line, open)
+        .Alone(on) => if s.alone != on { s.alone = on; read_log(mut s, false) }
+        .Place(path) => { s.menu = .None; if s.place != path { s.place = move path; read_log(mut s, false); let body = s.body; s.resize(body) } }
+        .Hunt => { s.hunting = true; s.pane = .Log; s.focus = .Some(base.child("pane").child("bar").child("box").child("hunt")) }
+        .HuntText(t) => { s.hunt = move t; hunt(mut s) }
+        .HuntNext => {
+            s.hunting = false
+            if s.hits.is_empty() { return }
+            let to = for h in s.hits { if s.chosen == NONE || h > s.chosen { break h } } else { s.hits[0] }
+            choose(mut s, to, s.opened)
+        }
+        .HuntDone => { s.hunting = false; s.hunt = ""; s.hits = [] }
+        .Copy(text) => s.copy = .Some(move text)
+        .Widen { dx, start, done } => {
+            if start { s.wide_from = s.wide }
+            s.wide = std.num.clamp(s.wide_from + dx, 260.0, 520.0)
+            let _ = done
+        }
+        .Refresh => s.refresh()
+        .Act(action) => begin(mut s, action, base)
+        .Name(t) => { s.request.name = move t; s.said = "" }
+        .NameDone => if s.sheet == .Name && s.stage == .Asking && !s.request.name.trim().is_empty() && !(s.request.action == .Rename && s.request.name.trim() == s.request.branch) {
+            s.request.name = s.request.name.trim()
             prepare(mut s)
         }
-        .Publish { path, remote } => { s.request.publish.push(branchline.gitops.Publish { path: path.clone(), remote: remote.clone() }); prepare(mut s) }
-        .Confirm => if s.stage == .Asking && s.plan is .Some(p) && p.ready {
-            s.asks.push(.Run(p.clone()))
-            s.steps = []
-            s.stage = .Running
+        .Leave(path) => {
+            if s.request.skip.contains(path) { s.request.skip.retain { p => p != path } } else { s.request.skip.push(move path) }
+            prepare(mut s)
         }
-        .Stop => s.stopping = true
-        .Close => if s.stage != .Running && s.stage != .Preparing { s.stage = .Closed }
-        .Review => if s.branch() is .Some(b) { s.review = .Some(if b.remote.len() > 0 { "${b.remote}/${b.name}" } else { b.name.clone() }) }
+        .Publish { path, remote } => {
+            s.request.publish.retain { p => p.path != path }
+            s.request.publish.push(branchline.gitops.Publish { path: path.clone(), remote: remote.clone() })
+            prepare(mut s)
+        }
+        .Force(on) => { s.request.force = on; prepare(mut s) }
+        .AlsoRemote(on) => { s.request.also_remote = on; prepare(mut s) }
+        .Confirm => if s.sheet == .Confirm && s.stage == .Asking && s.plan is .Some(p) && p.ready { let plan = p.clone(); start(mut s, plan) }
+        .Details => if s.plan is .Some(_) { s.toast = .None; s.sheet = .Details }
+        .Stop => if s.stage != .Closed { s.stopping = true }
+        .Close => {
+            // A check that is still running has nothing left to answer.
+            if s.stage == .Preparing { s.stopping = true } else if s.stage == .Asking { s.stage = .Closed }
+            s.sheet = .None
+        }
+        .ToastClose => if s.toast is .Some(t) && t.mood != .Busy { s.toast = .None }
+        .Acknowledge => send(mut s, .Acknowledge)
+        .Review => { s.menu = .None; if s.branch() is .Some(b) && b.places[0].repository == 0 { s.review = .Some(full_name(b)) } }
     }
 }
 
-// ---- Drawing ----
+priv fn first_branch(s: State) -> u64 { for i in 0..s.rows.len() { if s.rows[i].kind == .Branch { return i } }; NONE }
 
+priv fn fold(mut s: State, row: u64, open: bool) {
+    let path = s.rows[row].path.clone()
+    if !s.query.trim().is_empty() { return }
+    if open { s.view.folded.retain { f => f != path } } else if !s.view.folded.contains(path) { s.view.folded.push(move path) }
+    layout(mut s)
+    remember(mut s)
+}
+
+// ---- The menus ----
+
+priv struct Entry { label: str, msg: Msg, ready: bool = true, danger: bool = false, on: bool = false, gap: bool = false }
+
+/// The lines of an open menu. A line that can't be used is shown, so its place never changes.
+priv fn entries(s: State, of: MenuOf) -> Vec<Entry> {
+    let .Some(snap) = s.snap else { return [] }
+    if of == .Places {
+        let out: Vec<Entry> = [Entry { label: "All repositories", msg: .Place(""), on: s.place.is_empty() }]
+        for r in snap.repositories { out.push(Entry { label: called(s, r.path), msg: .Place(r.path.clone()), ready: r.error.is_empty(), on: s.place == r.path }) }
+        return out
+    }
+    let .Some(b) = s.branch() else { return [] }
+    let idle = s.stage == .Closed
+    let star = s.view.favourites.contains(branch_key(b.remote, b.name))
+    [
+        Entry { label: "New branch from here", msg: .Act(.Create), ready: idle }
+        Entry { label: "Review", msg: .Review, ready: b.places[0].repository == 0 }
+        Entry { label: "Check out", msg: .Act(.Checkout), ready: idle }
+        Entry { label: "Fetch", msg: .Act(.Fetch), ready: idle, gap: true }
+        Entry { label: "Pull", msg: .Act(.Pull), ready: idle && allowed(s, b, .Pull) is .None }
+        Entry { label: "Push", msg: .Act(.Push), ready: idle && allowed(s, b, .Push) is .None }
+        Entry { label: "Rename", msg: .Act(.Rename), ready: idle && allowed(s, b, .Rename) is .None, gap: true }
+        Entry { label: "Delete", msg: .Act(.Delete), ready: idle && allowed(s, b, .Delete) is .None, danger: true }
+        Entry { label: if star { "Remove from favourites" } else { "Add to favourites" }, msg: .Star(s.picked), gap: true }
+    ]
+}
+
+priv fn menu_ready(s: State, of: MenuOf) -> Vec<u64> {
+    let all = entries(s, of)
+    [i for i in 0..all.len() if all[i].ready]
+}
+
+priv fn menu(mut v: ui.View<Msg>, s: State, m: Menu) {
+    let k = s.look
+    let all = entries(s, m.of)
+    let high: f32 = 14.0 + 29.0 * all.len().to_f32() + (if m.of == .Branch { 27.0 + 33.0 } else { 0.0 })
+    let x = std.num.max(std.num.min(m.x, v.width() - MENU_W - 8.0), 8.0)
+    let y = std.num.max(std.num.min(m.y, v.height() - high - 8.0), 8.0)
+    branchline.kit.popup(mut v, k, "menu", x, y, MENU_W, .MenuClose) { mut v => menu_lines(mut v, s, m, all) }
+}
+
+priv fn menu_lines(mut v: ui.View<Msg>, s: State, m: Menu, all: Vec<Entry>) {
+    let k = s.look
+    v.key(.Down, ui.Mods {}, .MenuMove(1))
+    v.key(.Up, ui.Mods {}, .MenuMove(-1))
+    if m.at < all.len() { v.key(.Enter, ui.Mods {}, all[m.at].msg.clone()) }
+    if m.of == .Branch && s.branch() is .Some(b) {
+        let head = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(k.text_quiet), pad: ui.Insets.xy(9.0, 5.0) })
+        v.text_box("head", full_name(b), .Fill, .Fixed(26.0), head)
+    }
+    for i in 0..all.len() {
+        let e = all[i]
+        if e.gap { v.row("gap$i", ui.Box { h: .Fixed(9.0), align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0) }) }) { mut v => v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(k.raised) }) }) } }
+        if e.ready { branchline.kit.item(mut v, k, "i$i", e.label, "", i == m.at || (e.on && m.at == NONE), e.danger, e.msg.clone()); continue }
+        let st = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), opacity: 0.4 })
+        v.row("i$i", ui.Box { h: .Fixed(28.0), align: .Center, style: st }) { mut v =>
+            v.describe(ui.DISABLED, e.label)
+            v.text_box("label", e.label, .Fill, .Fixed(17.0), branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_secondary))
+        }
+    }
+}
+
+// ---- Times ----
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Rounds down, also below zero.
+priv fn floor_div(a: i64, b: i64) -> i64 { if a % b < 0 { a / b - 1 } else { a / b } }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The year, month and day that many days after 1 January 1970.
+priv fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1i64 } else { 0i64 }), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// When a commit was made, on the user's own clock. Before the time is known, the author's date.
+pub fn when(date: i64, author_zone: i32, now: i64, zone: i64) -> str {
+    if now == 0 {
+        let (y, m, d) = civil(floor_div(date + author_zone.to_i64() * 60, 86400))
+        return "$y-${two(m)}-${two(d)}"
+    }
+    let days = floor_div(date + zone, 86400)
+    let today = floor_div(now + zone, 86400)
+    let secs = date + zone - days * 86400
+    let clock = "${two(secs / 3600)}:${two(secs / 60 % 60)}"
+    if days == today { return "Today $clock" }
+    if days == today - 1 { return "Yesterday $clock" }
+    let (y, m, d) = civil(days)
+    let short = "$d ${MONTHS[(m - 1).to_u64()]}"
+    if y == civil(today).0 { short } else { "$short $y" }
+}
+
+priv fn ago(then: i64, now: i64) -> str {
+    let mins = (now - then) / 60
+    if mins < 1 { "just now" } else if mins < 60 { "$mins min ago" } else if mins < 1440 { "${mins / 60} h ago" } else { "${plural((mins / 1440).to_u64(), "day", "days")} ago" }
+}
+
+// ---- Drawing the list ----
+
+/// Known counts, and a mark when some repositories can't say. Nothing when there is nothing to move.
+pub fn counts(places: Vec<branchline.gitops.Place>, incoming: bool) -> str {
+    let sum: u64 = 0
+    let blank = false
+    for p in places { if (if incoming { p.incoming } else { p.outgoing }) is .Some(n) { sum += n } else { blank = true } }
+    if sum == 0 { "" } else if blank { "$sum+?" } else { "$sum" }
+}
+
+priv fn arrows(mut v: ui.View<Msg>, k: branchline.theme.Look, down: str, up: str) {
+    if !down.is_empty() { v.text("down", "\u{2193}$down", branchline.kit.ink(mut v, 11.0, ui.FACE_TABULAR_MONO, k.warning_strong)) }
+    if !up.is_empty() { v.text("up", "\u{2191}$up", branchline.kit.ink(mut v, 11.0, ui.FACE_TABULAR_MONO, k.success_strong)) }
+}
+
+priv fn list_row(mut v: ui.View<Msg>, s: State, row: u64) {
+    let k = s.look
+    let r = s.rows[row]
+    let on = r.kind == .Branch && r.branch == s.picked
+    let here = row == s.at && s.pane == .Branches
+    let bg: Option<ui.Color> = if r.kind == .Section { .Some(k.panel) } else if on { .Some(k.interactive) } else { .None }
+    let st = v.style(ui.Style {
+        pad: ui.Insets { left: 6.0 + 14.0 * r.depth.to_f32(), top: 0.0, right: 6.0, bottom: 0.0 }, radius: 5.0, clip_children: true, bg, hover_bg: .Some(k.raised)
+        border_w: 1.0, border: .Some(if here && !on { k.border } else { ui.Color.clear() })
+    })
+    v.row_ix(row, ui.Box { h: .Fixed(ROW_H), gap: 6.0, align: .Center, style: st }) { mut v =>
+        // First, so it is the row that is pressed and not the last thing in it.
+        v.on_click(.Press(row))
+        v.describe(if r.kind == .Branch { if on { ui.SELECTED } else { ui.SELECTABLE } } else if r.open { ui.EXPANDED } else { 0 }, r.path)
+        if r.kind != .Branch {
+            branchline.kit.symbol(mut v, "fold", if r.open { "chevron.down" } else { "chevron.right" }, 9.0, k.text_quiet)
+            if r.kind == .Folder { branchline.kit.symbol(mut v, "kind", if r.depth == 1 && r.path.starts_with("Remote/") { "cloud" } else { "folder" }, 11.0, k.text_quiet) }
+            let name = if r.kind == .Section { branchline.kit.ink(mut v, 11.5, ui.FACE_SEMIBOLD, k.text_default) } else { branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_muted) }
+            v.text_box("name", r.name, .Fill, .Fixed(18.0), name)
+            if !r.open { arrows(mut v, k, if r.down > 0 { "${r.down}" } else { "" }, if r.up > 0 { "${r.up}" } else { "" }) }
+        } else if s.snap is .Some(snap) {
+            let b = snap.branches[r.branch]
+            let current = is_current(b)
+            if r.star { branchline.kit.symbol(mut v, "kind", "star.fill", 10.5, k.warning_strong) } else if current { branchline.kit.symbol(mut v, "kind", "checkmark.circle.fill", 11.0, k.warning_strong) } else { branchline.kit.symbol(mut v, "kind", "arrow.triangle.branch", 10.5, k.text_faint) }
+            let ink = if on { k.text_strong } else if current { k.text_primary } else { k.text_secondary }
+            v.text_box("name", r.name, .Fill, .Fixed(18.0), branchline.kit.ink(mut v, 12.5, if current { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, ink))
+            if current && r.star { branchline.kit.symbol(mut v, "here", "checkmark.circle.fill", 10.0, k.warning_strong) }
+            if b.places.len() < snap.repositories.len() {
+                // Only some repositories have it, so say which.
+                let names = std.text.join([called(s, snap.repositories[p.repository].path) for p in b.places], ", ")
+                let quiet = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Right), color: .Some(k.text_faint) })
+                let w = std.num.min(v.measure_text(names, ui.Font.sized(10.5, ui.FACE_REGULAR)) + 2.0, s.wide * 0.34)
+                v.text_box("some", names, .Fixed(w), .Fixed(15.0), quiet)
+            }
+            arrows(mut v, k, counts(b.places, true), counts(b.places, false))
+            let quick = v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true })
+            v.row("star", ui.Box { w: .Fixed(18.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: quick }) { mut v =>
+                v.on_click(.Star(r.branch))
+                v.describe(0, if r.star { "Remove from favourites" } else { "Add to favourites" })
+                branchline.kit.symbol(mut v, "star", if r.star { "star.slash" } else { "star" }, 10.5, k.text_muted)
+            }
+        }
+    }
+}
+
+/// The line under the list: what is going on, and how far the counts can be trusted.
+priv fn footer(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    let stale = false
+    let waiting: u64 = 0
+    let remotes = false
+    if s.snap is .Some(snap) {
+        waiting = snap.pending.len()
+        for r in snap.repositories { if !r.fetch_error.is_empty() { stale = true }; if !r.remotes.is_empty() { remotes = true } }
+    }
+    let line = if s.fetching { "Fetching remotes" } else if !s.live && s.snap is .Some(_) { "Saved branches, refreshing" } else if waiting > 0 { "Reading ${plural(waiting, "more repository", "more repositories")}" } else if stale { "Couldn't fetch, so counts may be out of date" } else if s.fetched > 0 && s.now > 0 { "Fetched ${ago(s.fetched, s.now)}" } else if !s.live { "" } else if remotes { "Not fetched yet" } else { "No remotes" }
+    let hue = if s.fetching || !s.live || waiting > 0 { k.text_faint } else if stale { k.warning_strong } else { k.success_text }
+    let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("foot", ui.Box { h: .Fixed(FOOT_H), gap: 7.0, align: .Center, style: st }) { mut v =>
+        if line.is_empty() { return }
+        v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(hue), radius: 3.0 }) })
+        v.text_box("line", line, .Fill, .Fixed(16.0), branchline.kit.ink(mut v, 11.0, ui.FACE_REGULAR, k.text_quiet))
+    }
+}
+
+priv fn side(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    let panel = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(6.0, 0.0), clip_children: true })
+    v.col("side", ui.Box { w: .Fixed(s.wide), h: .Fill, style: panel }) { mut v =>
+        v.row("find", ui.Box { h: .Fixed(FIND_H), align: .Center }) { mut v =>
+            if s.finding || s.query.len() > 0 {
+                branchline.kit.field(mut v, k, "query", "Find a branch", s.query, { move t => .Query(move t) })
+            } else {
+                let box = v.style(ui.Style { bg: .Some(k.surface), hover_bg: .Some(k.raised), radius: 5.0, pad: ui.Insets.xy(9.0, 6.0), color: .Some(k.text_quiet), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+                v.button_box("open", "Find a branch   /", .Fill, .Fixed(28.0), box, .Find)
+            }
+        }
+        let at = s.list.shown()
+        v.list("branches", ui.Box { h: .Fill }, at) { mut v =>
+            for r in at.first..at.end { list_row(mut v, s, r) }
+            if at.sticky is .Some(k) { list_row(mut v, s, k.row) }
+        }
+        if s.rows.is_empty() {
+            let none = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(k.text_quiet), pad: ui.Insets.xy(12.0, 6.0) })
+            v.text("none", if s.snap is .None { "Reading branches" } else if s.query.len() > 0 { "No matching branches" } else { "No branches" }, none)
+        }
+        footer(mut v, s)
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Scroll(dy))
+        .Down { button, .. } => {
+            // A right-click, or a click with Control held.
+            let asks = button == .Right || (button == .Left && e.mods.ctrl)
+            let y = e.y - FIND_H
+            if !asks || y < 0.0 || y > list_height(s) || s.rows.is_empty() { .Pass } else {
+                let row = s.list.rows.seek(s.list.offset() + ui.engine.units(y)).row
+                .Send(.MenuAt { row, x: e.rect.x + e.x, y: e.rect.y + e.y })
+            }
+        }
+        _ => .Pass
+    } }
+}
+
+// ---- Drawing the history ----
 
 /// The graph's lane colours, in turn.
 priv fn lane_ink(k: branchline.theme.Look, i: u64) -> ui.Color {
     match i % 6 { 0 => k.link, 1 => k.diff_added, 2 => k.warning_strong, 3 => k.code_keyword, 4 => k.code_type, _ => k.diff_removed }
 }
 
-priv fn counts(incoming: Option<u64>, outgoing: Option<u64>) -> str {
-    let down = if incoming is .Some(n) && n > 0 { "\u{2193}$n" } else { "" }
-    let up = if outgoing is .Some(n) && n > 0 { "\u{2191}$n" } else { "" }
-    if down.len() > 0 && up.len() > 0 { "$down $up" } else { "$down$up" }
-}
-
-priv fn branch_row(mut v: ui.View<Msg>, s: State, row: u64) {
-    let k = s.look
-    let r = s.rows[row]
-    if r.branch == NONE {
-        let st = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(12.0, 0.0) })
-        let small = branchline.kit.ink(mut v, 11.0, ui.FACE_SEMIBOLD, k.text_faint)
-        v.row_ix(row, ui.Box { h: .Fixed(ROW_H), align: .Center, style: st }) { mut v => v.text("name", r.heading, small) }
-        return
-    }
-    let .Some(snap) = s.snap else { return }
-    let b = snap.branches[r.branch]
-    let on = r.branch == s.picked
-    let current = for p in b.places { if p.current { break true } } else { false }
-    let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0), radius: 5.0, clip_children: true, bg: if on { .Some(k.interactive) } else { .None }, hover_bg: .Some(k.raised) })
-    let name = branchline.kit.ink(mut v, 12.5, if current { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { k.text_strong } else { k.text_secondary })
-    let quiet = branchline.kit.ink(mut v, 11.0, ui.FACE_TABULAR_MONO, k.text_quiet)
-    v.row_ix(row, ui.Box { h: .Fixed(ROW_H), gap: 8.0, align: .Center, style: st }) { mut v =>
-        v.text_box("tick", if current { "\u{2022}" } else { "" }, .Fixed(10.0), .Fixed(18.0), branchline.kit.ink(mut v, 14.0, ui.FACE_BOLD, k.warning_strong))
-        v.text_box("name", b.name, .Fill, .Fixed(18.0), name)
-        if snap.repositories.len() > 1 && b.places.len() < snap.repositories.len() { v.text("some", "${b.places.len()}/${snap.repositories.len()}", quiet) }
-        if b.remote.len() == 0 { v.text("counts", counts(b.incoming(), b.outgoing()), quiet) }
-    }
-    v.on_click(.Pick(r.branch))
-}
-
-/// `YYYY-MM-DD` in the author's own time zone.
-pub fn day(unix: i64, zone: i32) -> str {
-    let secs = unix + zone.to_i64() * 60
-    let days = secs / 86400
-    if secs % 86400 < 0 { days -= 1 }
-    let z = days + 719468
-    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
-    let doe = z - era * 146097
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-    let mp = (5 * doy + 2) / 153
-    let d = doy - (153 * mp + 2) / 5 + 1
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }
-    let y = yoe + era * 400 + (if m <= 2 { 1i64 } else { 0i64 })
-    let mm = if m < 10 { "0$m" } else { "$m" }
-    let dd = if d < 10 { "0$d" } else { "$d" }
-    "$y-$mm-$dd"
-}
+priv fn lane_x(i: u8) -> f32 { 12.0 + LANE_W * i.to_f32() }
 
 priv fn graph(k: branchline.theme.Look, l: Lanes, mut c: ui.canvas.Ctx) {
     let mid = COMMIT_H / 2.0
@@ -372,58 +1321,155 @@ priv fn graph(k: branchline.theme.Look, l: Lanes, mut c: ui.canvas.Ctx) {
         let b = ui.canvas.Pt.new(lane_x(e.to), y1)
         if e.from == e.to { c.line(a, b, st) } else { c.cubic_bezier(a, ui.canvas.Pt.new(a.x, (y0 + y1) / 2.0), ui.canvas.Pt.new(b.x, (y0 + y1) / 2.0), b, st) }
     }
-    let dot = ui.canvas.StrokeStyle { width: 4.0, ink: lane_ink(k, l.at.to_u64()) }
-    c.arc(ui.canvas.Pt.new(lane_x(l.at), mid), 2.2, 0.0, 6.2832, dot)
+    let x = lane_x(l.at)
+    let ink = lane_ink(k, l.at.to_u64())
+    // A short tail where history goes on without a lane.
+    let tail = ui.canvas.StrokeStyle { width: 1.4, ink }
+    if l.more { c.line(ui.canvas.Pt.new(x, mid), ui.canvas.Pt.new(x + 7.0, mid + 8.0), tail) }
+    if l.cut { c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, 5.0), tail) }
+    if l.merge {
+        c.arc(ui.canvas.Pt.new(x, mid), 3.4, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 2.0, ink })
+    } else { c.arc(ui.canvas.Pt.new(x, mid), 2.2, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 4.0, ink }) }
 }
 
-priv fn lane_x(i: u8) -> f32 { 12.0 + LANE_W * std.num.min(i.to_u64(), MAX_LANES).to_f32() }
+priv fn label(mut v: ui.View<Msg>, k: branchline.theme.Look, key: str, l: branchline.gitops.Label, active: bool) {
+    let hue = match l.kind { .Head => k.warning_strong, .Local => k.diff_added, .Remote => k.link, .Tag => k.code_keyword }
+    let font = ui.Font.sized(10.5, ui.FACE_MEDIUM)
+    let st = v.style(ui.Style { bg: .Some(k.raised), radius: 4.0, pad: ui.Insets.xy(6.0, 0.0), border_w: 1.0, border: .Some(if active { hue } else { ui.Color.clear() }), clip_children: true })
+    let w = std.num.min(v.measure_text(l.name, font) + 14.0, 160.0)
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(18.0), align: .Center, style: st }) { mut v => v.text_box("name", l.name, .Fill, .Fixed(14.0), v.style(ui.Style { font, color: .Some(hue) })) }
+}
 
-priv fn commit_row(mut v: ui.View<Msg>, s: State, row: u64, wide: f32) {
-    let k = s.look
-    let c = s.commits[row]
-    let st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 0.0 }, hover_bg: .Some(k.inset), clip_children: true })
-    let words = branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_default)
-    let quiet = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet)
-    let code = branchline.kit.ink(mut v, 11.0, ui.FACE_MONO, k.text_faint)
-    v.row_ix(row, ui.Box { h: .Fixed(COMMIT_H), gap: 8.0, align: .Center, style: st }) { mut v =>
-        v.canvas_static("graph", ui.Size { w: wide, h: COMMIT_H }) { mut c => graph(k, s.lanes[row], mut c) }
-        for i in 0..std.num.min(c.labels.len(), 3) {
-            let l = c.labels[i]
-            let hue = match l.kind { .Head => k.warning_strong, .Local => k.diff_added, .Remote => k.link, .Tag => k.code_keyword }
-            let tag = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(hue), bg: .Some(k.raised), radius: 4.0, pad: ui.Insets.xy(6.0, 2.0) })
-            v.text("l$i", l.name, tag)
+/// A line's labels, the checked-out commit and the chosen branch first.
+priv fn labels_of(s: State, l: Line, active: str) -> Vec<branchline.gitops.Label> {
+    let first: Vec<branchline.gitops.Label> = []
+    let rest: Vec<branchline.gitops.Label> = []
+    for i in l.first..l.first + l.count {
+        for x in s.commits[i].labels {
+            if first.contains(x) || rest.contains(x) { continue }
+            if x.kind == .Head || x.name == active { first.push(x.clone()) } else { rest.push(x.clone()) }
         }
-        v.text_box("subject", c.subject, .Fill, .Fixed(18.0), words)
-        v.text_box("author", c.author, .Fixed(130.0), .Fixed(16.0), quiet)
-        v.text("day", day(c.date, c.zone), quiet)
-        v.text("id", c.id.short_hex(7), code)
+    }
+    first.append_move(move rest)
+    first
+}
+
+priv fn where_from(s: State, l: Line) -> str {
+    let paths: Vec<str> = []
+    for i in l.first..l.first + l.count {
+        let r = s.commits[i].repository.to_u64()
+        if r < s.sources.len() && !paths.contains(s.sources[r]) { paths.push(s.sources[r].clone()) }
+    }
+    if paths.len() == 1 { called(s, paths[0]) } else { "${paths.len()} repositories" }
+}
+
+priv fn log_row(mut v: ui.View<Msg>, s: State, row: u64, wide: f32, active: str) {
+    let k = s.look
+    let l = s.lines[row]
+    let c = s.commits[l.first]
+    let on = row == s.chosen
+    let dim = !s.hunt.trim().is_empty() && !s.line_has(row, s.hunt.trim())
+    let st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 0.0 }, bg: if on { .Some(k.interactive) } else { .None }, hover_bg: .Some(if on { k.interactive } else { k.inset }), clip_children: true, opacity: if dim { 0.35 } else { 1.0 } })
+    let quiet = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet)
+    v.row_ix(row, ui.Box { h: .Fixed(COMMIT_H), gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.Choose { line: row, open: true })
+        v.describe(if on { ui.SELECTED } else { ui.SELECTABLE }, c.subject)
+        v.canvas_static("graph", ui.Size { w: wide, h: COMMIT_H }) { mut c => graph(k, l.lanes, mut c) }
+        let tags = labels_of(s, l, active)
+        for i in 0..std.num.min(tags.len(), 2) { label(mut v, k, "l$i", tags[i], tags[i].name == active) }
+        if tags.len() > 2 { v.text("others", "+${tags.len() - 2}", branchline.kit.ink(mut v, 10.5, ui.FACE_REGULAR, k.text_faint)) }
+        let ink = if on { k.text_strong } else if l.lanes.merge { k.text_muted } else { k.text_default }
+        v.text_box("subject", if l.count > 1 { "${c.subject}, ${l.count} merges" } else { c.subject }, .Fill, .Fixed(18.0), branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, ink))
+        if s.sources.len() > 1 { v.text_box("from", where_from(s, l), .Fixed(100.0), .Fixed(16.0), quiet) }
+        let same = for i in l.first..l.first + l.count { if s.commits[i].author != c.author { break false } } else { true }
+        v.text_box("author", if same { c.author } else { "Several people" }, .Fixed(116.0), .Fixed(16.0), quiet)
+        v.text_box("day", when(c.committed, c.zone, s.now, s.zone), .Fixed(96.0), .Fixed(16.0), quiet)
+        v.text_box("id", if l.count > 1 { "" } else { c.id.short_hex(7) }, .Fixed(52.0), .Fixed(16.0), branchline.kit.ink(mut v, 11.0, ui.FACE_MONO, k.text_faint))
+    }
+}
+
+/// Everything about the chosen line: the whole message, and each commit when several are joined.
+priv fn commit_card(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    if s.chosen >= s.lines.len() { return }
+    let l = s.lines[s.chosen]
+    let st = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(16.0, 12.0), border_w: 1.0, border: .Some(k.raised), clip_children: true })
+    let quiet = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet)
+    let code = branchline.kit.ink(mut v, 11.5, ui.FACE_MONO, k.text_muted)
+    v.col("commit", ui.Box { h: .Fixed(DETAIL_H), gap: 8.0, style: st }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("subject", s.commits[l.first].subject, .Fill, .Fixed(20.0), branchline.kit.ink(mut v, 13.5, ui.FACE_SEMIBOLD, k.text_strong))
+            branchline.kit.pill(mut v, k, "close", "Close", false, .Choose { line: s.chosen, open: false })
+        }
+        v.scroll("words", ui.Box { h: .Fill }) { mut v =>
+            v.col("all", ui.Box { gap: 12.0 }) { mut v =>
+                for n in 0..l.count {
+                    let c = s.commits[l.first + n]
+                    v.col_ix(n, ui.Box { gap: 7.0 }) { mut v =>
+                        v.row("who", ui.Box { h: .Fixed(18.0), gap: 12.0, align: .Center }) { mut v =>
+                            v.text("author", "${c.author} <${c.email}>", quiet)
+                            v.text("day", when(c.date, c.zone, s.now, s.zone), quiet)
+                            if c.repository.to_u64() < s.sources.len() && s.sources.len() > 1 { v.text("from", called(s, s.sources[c.repository.to_u64()]), quiet) }
+                        }
+                        v.row("ids", ui.Box { h: .Fixed(22.0), gap: 10.0, align: .Center }) { mut v =>
+                            v.text("id", c.id.to_hex(), code)
+                            branchline.kit.pill(mut v, k, "copy", "Copy id", false, .Copy(c.id.to_hex()))
+                            if c.parents.len() > 0 { v.text("parents", "${if c.parents.len() == 1 { "Parent" } else { "Parents" }} ${std.text.join([p.short_hex(7) for p in c.parents], ", ")}", quiet) } else { v.text("parents", "First commit", quiet) }
+                        }
+                        if c.labels.len() > 0 { v.row("labels", ui.Box { h: .Fixed(20.0), gap: 6.0, align: .Center }) { mut v => for i in 0..std.num.min(c.labels.len(), 8) { label(mut v, k, "l$i", c.labels[i], false) } } }
+                        if c.body.len() > 0 { v.text_box("body", c.body, .Fill, .Hug, branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_default)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn log_bar(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    let st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0), border_w: 1.0, border: .Some(k.raised) })
+    let quiet = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet)
+    v.row("bar", ui.Box { h: .Fixed(BAR_H), gap: 6.0, align: .Center, style: st }) { mut v =>
+        branchline.kit.pill(mut v, k, "all", "All commits", !s.alone, .Alone(false))
+        branchline.kit.pill(mut v, k, "one", "This branch", s.alone, .Alone(true))
+        if s.snap is .Some(snap) && snap.repositories.len() > 1 { branchline.kit.pill(mut v, k, "places", "${if s.place.is_empty() { "All repositories" } else { called(s, s.place) }}  \u{25BE}", false, .Places) }
+        if s.missing.len() > 0 && !s.alone { v.text("missing", "${plural(s.missing.len(), "repository", "repositories")} can't be shown", branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.warning_strong)) }
+        v.space()
+        if s.hunting || s.hunt.len() > 0 {
+            v.text("hits", if s.hunt.trim().is_empty() { "" } else { "${plural(s.hits.len(), "match", "matches")}${if s.more { " so far" } else { "" }}" }, quiet)
+            v.row("box", ui.Box { w: .Fixed(210.0), h: .Hug }) { mut v => branchline.kit.field(mut v, k, "hunt", "Search commits", s.hunt, { move t => .HuntText(move t) }) }
+            branchline.kit.pill(mut v, k, "next", "Next", false, .HuntNext)
+            branchline.kit.pill(mut v, k, "clear", "Clear", false, .HuntDone)
+        } else {
+            if s.reading { v.text("reading", "Reading history", quiet) }
+            let box = v.style(ui.Style { bg: .Some(k.surface), hover_bg: .Some(k.raised), radius: 5.0, pad: ui.Insets.xy(9.0, 5.0), color: .Some(k.text_quiet), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+            v.button_box("find", "Search commits   \u{2318}F", .Fixed(168.0), .Fixed(26.0), box, .Hunt)
+        }
     }
 }
 
 priv fn details(mut v: ui.View<Msg>, s: State) {
     let k = s.look
-    let st = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(16.0, 12.0), border_w: 1.0, border: .Some(k.raised), clip_children: true })
-    let title = branchline.kit.ink(mut v, 15.0, ui.FACE_SEMIBOLD, k.text_strong)
-    let words = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.text_secondary)
+    let st = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(16.0, 12.0), clip_children: true })
+    let line = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.text_secondary)
     let quiet = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.text_quiet)
     let warn = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text)
+    let b = s.branch()
     v.col("details", ui.Box { h: .Fixed(detail_height(s)), gap: 10.0, style: st }) { mut v =>
-        let b = s.branch()
         v.row("top", ui.Box { h: .Fixed(24.0), gap: 10.0, align: .Center }) { mut v =>
-            if b is .Some(x) { v.text_box("name", if x.remote.len() > 0 { "${x.remote}/${x.name}" } else { x.name }, .Fill, .Fixed(22.0), title) }
-            else { v.text_box("name", if s.loading { "Reading branches" } else { "Choose a branch" }, .Fill, .Fixed(22.0), title) }
+            let title = branchline.kit.ink(mut v, 15.0, ui.FACE_SEMIBOLD, k.text_strong)
+            v.text_box("name", if b is .Some(x) { full_name(x) } else if s.snap is .None { "Reading branches" } else { "No branches" }, .Fill, .Fixed(22.0), title)
             if s.problem.len() > 0 { v.text("problem", s.problem, warn) }
         }
         v.row("actions", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
             if b is .Some(x) {
-                branchline.kit.pill(mut v, k, "review", "Review", true, .Review)
-                branchline.kit.pill(mut v, k, "checkout", "Check out", false, .Act(.Checkout))
-                if x.remote.len() == 0 {
-                    branchline.kit.pill(mut v, k, "pull", "Pull", false, .Act(.Pull))
-                    branchline.kit.pill(mut v, k, "push", "Push", false, .Act(.Push))
-                    branchline.kit.pill(mut v, k, "rename", "Rename", false, .Act(.Rename))
-                }
+                if x.places[0].repository == 0 { branchline.kit.pill(mut v, k, "review", "Review", true, .Review) }
+                if !(is_current(x) && allowed(s, x, .Pull) is .None) { branchline.kit.pill(mut v, k, "checkout", "Check out", false, .Act(.Checkout)) }
+                if allowed(s, x, .Pull) is .None { branchline.kit.pill(mut v, k, "pull", "Pull", false, .Act(.Pull)) }
+                if x.remote.is_empty() { branchline.kit.pill(mut v, k, "push", "Push", false, .Act(.Push)) }
                 branchline.kit.pill(mut v, k, "create", "New branch", false, .Act(.Create))
+                if x.remote.is_empty() { branchline.kit.pill(mut v, k, "rename", "Rename", false, .Act(.Rename)) }
+                if allowed(s, x, .Delete) is .None { branchline.kit.pill(mut v, k, "delete", "Delete", false, .Act(.Delete)) }
             }
             v.space()
             branchline.kit.pill(mut v, k, "fetch", "Fetch", false, .Act(.Fetch))
@@ -434,13 +1480,12 @@ priv fn details(mut v: ui.View<Msg>, s: State) {
                     let p = x.places[i]
                     let r = snap.repositories[p.repository]
                     v.row_ix(i, ui.Box { h: .Fixed(PLACE_H), gap: 10.0, align: .Center }) { mut v =>
-                        v.text("repo", if r.path == "." { "Main repository" } else { r.path }, words)
-                        let where = if x.remote.len() > 0 { "" } else { match p.upstream { .Some(u) => "tracks ${u.remote}/${u.branch}", .None => "not published" } }
-                        v.text("up", where, quiet)
-                        let moved = counts(p.incoming, p.outgoing)
-                        if moved.len() > 0 && x.remote.len() == 0 { v.text("moved", moved, words) }
+                        v.text("repo", called(s, r.path), line)
+                        if p.current { v.text("current", "checked out", branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.warning_strong)) }
+                        if x.remote.is_empty() { v.text("up", match p.upstream { .Some(u) => if u.commit is .None { "${u.remote}/${u.branch} is gone" } else { "tracks ${u.remote}/${u.branch}" }, .None => "not published" }, quiet) }
+                        arrows(mut v, k, if (p.incoming ?? 0) > 0 { "${p.incoming ?? 0}" } else { "" }, if (p.outgoing ?? 0) > 0 { "${p.outgoing ?? 0}" } else { "" })
                         if p.diverged { v.text("split", "has diverged", warn) }
-                        if p.current && r.changes > 0 { v.text("dirty", if r.changes == 1 { "1 changed file" } else { "${r.changes} changed files" }, quiet) }
+                        if p.current && r.changes > 0 { v.text("dirty", plural(r.changes, "changed file", "changed files"), quiet) }
                         if r.hold.len() > 0 { v.text("hold", r.hold, warn) }
                     }
                 }
@@ -449,185 +1494,222 @@ priv fn details(mut v: ui.View<Msg>, s: State) {
     }
 }
 
-priv fn verb(a: branchline.gitops.Action) -> str {
-    match a { .Fetch => "Fetch", .Pull => "Pull", .Push => "Push", .Checkout => "Check out", .Create => "New branch", .Rename => "Rename" }
-}
-
-priv fn state_word(p: branchline.gitops.State) -> str {
-    match p { .Pending => "Waiting", .Fetching => "Fetching", .Running => "Working", .Done => "Done", .Skipped => "Left out", .Failed => "Failed", .Unknown => "Needs a look" }
-}
-
-priv fn dialog(mut v: ui.View<Msg>, s: State) {
+/// Results Git couldn't confirm. They stay until the user has looked, also after a restart.
+priv fn unsure_card(mut v: ui.View<Msg>, s: State) {
     let k = s.look
-    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
-    let card = v.style(ui.Style { bg: .Some(k.inset), radius: 10.0, border_w: 1.0, border: .Some(k.highlight), pad: ui.Insets.all(18.0), shadow_blur: 30.0, shadow_dy: 12.0, shadow_alpha: 0.5, clip_children: true })
-    let title = branchline.kit.ink(mut v, 15.0, ui.FACE_SEMIBOLD, k.text_strong)
-    let words = branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_secondary)
+    let .Some(r) = s.unsure else { return }
+    let st = v.style(ui.Style { bg: .Some(k.warning_surface), pad: ui.Insets.xy(16.0, 10.0), border_w: 1.0, border: .Some(k.warning_border), clip_children: true })
+    let words12 = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.text_default)
+    v.col("unsure", ui.Box { h: .Fixed(unsure_height(s)), gap: 6.0, style: st }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            v.text("title", "${words(r.action).0}: result uncertain", branchline.kit.ink(mut v, 12.5, ui.FACE_SEMIBOLD, k.warning_text))
+            v.space()
+            branchline.kit.button(mut v, k, "ok", "I checked the uncertain results manually", .Plain, s.stage == .Closed, .Acknowledge)
+        }
+        v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..r.rows.len() { if r.rows[i].state == .Unknown { v.text_box("r$i", "${called(s, r.rows[i].row.path)}: ${r.rows[i].message}", .Fill, .Hug, words12) } }
+        }
+    }
+}
+
+// ---- The dialogs ----
+
+priv fn row_state(a: branchline.gitops.Action, r: branchline.gitops.Row) -> str {
+    if r.skipped { return "Left out" }
+    if (r.incoming ?? 0) > 0 { return if (r.outgoing ?? 0) > 0 { "Diverged, ${r.outgoing ?? 0} local and ${r.incoming ?? 0} remote" } else { "${r.incoming ?? 0} incoming" } }
+    if r.noop { return if a == .Delete || (a == .Push && r.source is .None) { "Doesn't have it" } else { "Already up to date" } }
+    if wants_remote(r) { return "Choose a remote" }
+    if !r.blockers.is_empty() { return "Blocked" }
+    match a {
+        .Push => if creates(r) { "New remote branch" } else { plural(r.outgoing ?? 0, "commit", "commits") }
+        .Create => "New local branch"
+        .Rename => "Rename"
+        .Delete => if r.also is .Some(t) && t.commit is .Some(_) { "Delete here and on ${t.remote}" } else if r.source is .Some(t) && !t.remote.is_empty() { "Delete on ${t.remote}" } else { "Delete here" }
+        _ => if r.track { "Start tracking" } else { "Update" }
+    }
+}
+
+/// What the plan does in each repository, with the choices that are still open.
+priv fn plan_rows(mut v: ui.View<Msg>, s: State, p: branchline.gitops.Preview, choosing: bool) {
+    let k = s.look
+    let action = s.request.action
     let strong = branchline.kit.ink(mut v, 12.5, ui.FACE_MEDIUM, k.text_primary)
     let quiet = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet)
     let warn = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.warning_strong)
     let bad = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text)
-    v.stack("dialog", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
-        if s.stage == .Naming { v.key(.Enter, ui.Mods {}, .NameDone) }
-        v.key(.Escape, ui.Mods {}, if s.stage == .Running || s.stage == .Preparing { .Stop } else { .Close })
-        v.rect("shade", ui.Box { w: .Fill, h: .Fill })
-        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.col("panel", ui.Box { w: .Fixed(560.0), gap: 12.0, style: card }) { mut v =>
-                v.text("title", if s.request.branch.len() > 0 && s.request.action != .Fetch { "${verb(s.request.action)}: ${s.request.branch}" } else { verb(s.request.action) }, title)
-                if s.stage == .Naming {
-                    let box = v.style(ui.Style { bg: .Some(k.canvas), border_w: 1.0, border: .Some(k.border_selected), radius: 5.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(k.text_primary) })
-                    v.text("hint", if s.request.action == .Create { "Name for the new branch. Your files stay as they are." } else { "New name for this branch" }, words)
-                    v.field("name", "Branch name", s.request.name, ui.FieldSpec { h: .Fixed(30.0), style: box, font: .Some(ui.Font.sized(12.5, ui.FACE_MONO)) }, { move t => .Name(move t) })
+    let present: u64 = 0
+    for r in p.rows { if !(action == .Push && r.source is .None && !r.skipped) { present += 1 } }
+    for i in 0..p.rows.len() {
+        let r = p.rows[i]
+        v.col_at("r", i, ui.Box { gap: 5.0 }) { mut v =>
+            v.row("line", ui.Box { h: .Fixed(24.0), gap: 10.0, align: .Center }) { mut v =>
+                let absent = action == .Push && r.source is .None && !r.skipped
+                if choosing && action == .Push && present > 1 && !absent { branchline.kit.check(mut v, k, "in", called(s, r.path), !r.skipped, .Leave(r.path.clone())) } else { v.text("repo", called(s, r.path), strong) }
+                if !r.skipped && action != .Delete && r.destination is .Some(d) { v.text("to", "to ${if d.remote.is_empty() || d.remote == "." { d.branch.clone() } else { "${d.remote}/${d.branch}" }}", quiet) }
+                v.space()
+                v.text("state", row_state(action, r), quiet)
+            }
+            if !r.url.is_empty() && !r.skipped && !r.noop && choosing { v.text_box("url", r.url, .Fill, .Fixed(15.0), branchline.kit.ink(mut v, 11.0, ui.FACE_MONO, k.text_faint)) }
+            let picks = if !choosing || r.skipped { [] } else if action == .Push { if r.choices.len() > 1 { r.choices.clone() } else { [] } } else if s.request.also_remote && s.snap is .Some(snap) && i < snap.repositories.len() && snap.repositories[i].path == r.path && snap.repositories[i].remotes.len() > 1 { snap.repositories[i].remotes.clone() } else { [] }
+            if picks.len() > 0 {
+                let now = for c in s.request.publish { if c.path == r.path { break c.remote.clone() } } else { if r.also is .Some(t) { t.remote.clone() } else { "" } }
+                v.row("remotes", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    v.text("ask", if action == .Push { "Publish to" } else { "Delete from" }, quiet)
+                    for c in 0..picks.len() { branchline.kit.pill(mut v, k, "c$c", picks[c], picks[c] == now, .Publish { path: r.path.clone(), remote: picks[c].clone() }) }
                 }
-                if s.stage == .Preparing { v.text("busy", if s.stopping { "Stopping" } else { "Checking every repository" }, words) }
-                if s.stage == .Asking && s.plan is .Some(p) {
-                    for i in 0..p.rows.len() {
-                        let r = p.rows[i]
-                        v.col_at("r", i, ui.Box { gap: 4.0 }) { mut v =>
-                            v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                                v.text("repo", if r.path == "." { "Main repository" } else { r.path }, strong)
-                                let to = if r.skipped { "left out" } else if r.noop { "nothing to do" } else if r.destination is .Some(d) { if d.remote.len() > 0 && d.remote != "." { "to ${d.remote}/${d.branch}" } else { "to ${d.branch}" } } else { "" }
-                                v.text("to", to, quiet)
-                                v.text("moves", counts(r.incoming, r.outgoing), quiet)
-                                v.space()
-                                if s.request.action == .Push && p.rows.len() > 1 { branchline.kit.pill(mut v, k, "skip", if r.skipped { "Include" } else { "Leave out" }, false, .Leave(r.path.clone())) }
-                            }
-                            if r.publishes && !r.skipped { v.text_box("new", "Creates a new branch on the remote", .Fill, .Hug, warn) }
-                            for n in 0..r.warnings.len() { v.text_box("w$n", r.warnings[n], .Fill, .Hug, warn) }
-                            for n in 0..r.blockers.len() { v.text_box("b$n", r.blockers[n], .Fill, .Hug, bad) }
-                            if r.choices.len() > 0 && r.destination is .None {
-                                v.row("remotes", ui.Box { gap: 8.0 }) { mut v =>
-                                    for c in 0..r.choices.len() { branchline.kit.pill(mut v, k, "c$c", "Publish to ${r.choices[c]}", false, .Publish { path: r.path.clone(), remote: r.choices[c].clone() }) }
-                                }
-                            }
-                        }
-                    }
-                    if !p.ready { v.text_box("stuck", "Nothing has changed. Sort out the notes above, then try again.", .Fill, .Hug, quiet) }
+            }
+            if !(choosing && wants_remote(r)) { for n in 0..r.blockers.len() { v.text_box("b$n", r.blockers[n], .Fill, .Hug, bad) } }
+            if !r.skipped { for n in 0..r.warnings.len() { v.text_box("w$n", r.warnings[n], .Fill, .Hug, warn) } }
+        }
+    }
+}
+
+/// About how tall the plan is, to decide whether it has to scroll.
+priv fn plan_height(p: branchline.gitops.Preview) -> f32 {
+    let h: f32 = 0.0
+    for r in p.rows { h += 60.0 + 34.0 * (r.blockers.len() + r.warnings.len()).to_f32() }
+    h
+}
+
+priv fn sheet(mut v: ui.View<Msg>, s: State) {
+    let r = s.request
+    let from = subject(branchline.gitops.Request { action: .Delete, ..r.clone() })
+    let title = match s.sheet {
+        .Name => if r.action == .Create { "New branch from $from" } else { "Rename $from" }
+        .Incoming => "Pull before you push"
+        .Details => "${words(r.action).0} blocked"
+        _ => if r.action == .Delete { "Delete $from" } else { "Push ${r.branch}" }
+    }
+    branchline.kit.dialog(mut v, s.look, "dialog", title, 560.0, .Close) { mut v => sheet_body(mut v, s) }
+}
+
+priv fn sheet_body(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    let r = s.request.clone()
+    let checking = s.stage == .Preparing
+    let words13 = branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_secondary)
+    let quiet = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet)
+    let bad = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text)
+    let many = s.snap is .Some(snap) && snap.repositories.len() > 1
+    match s.sheet {
+        .Name => {
+            v.key(.Enter, ui.Mods {}, .NameDone)
+            let place = if many { " in every repository" } else { "" }
+            v.text_box("hint", if r.action == .Create { "Makes a local branch$place. What you have checked out stays the same." } else { "Renames the local branch$place. Its name on the remote stays, and it keeps tracking it." }, .Fill, .Hug, words13)
+            branchline.kit.field(mut v, k, "name", "Branch name", r.name, { move t => .Name(move t) })
+            if s.said.len() > 0 { v.text_box("said", s.said, .Fill, .Hug, bad) }
+        }
+        .Incoming => {
+            let split = s.plan is .Some(p) && (for x in p.rows { if (x.incoming ?? 0) > 0 && (x.outgoing ?? 0) > 0 { break true } } else { false })
+            v.text_box("hint", if split { "Your branch and the remote's have both moved on. Merge or rebase yourself, then push again." } else { "The remote has commits you don't have yet. Pull them first, then push again." }, .Fill, .Hug, words13)
+        }
+        _ => ()
+    }
+    if s.sheet == .Confirm && r.action == .Delete {
+        let offered = s.plan is .Some(p) && (for f in p.found { if !f.is_empty() { break true } } else { false })
+        if r.remote.is_empty() && (offered || r.also_remote) { branchline.kit.check(mut v, k, "also", "Also delete the remote branch", r.also_remote, .AlsoRemote(!r.also_remote)) }
+        if s.plan is .Some(p) && (for x in p.rows { if x.unmerged > 0 { break true } } else { false }) { branchline.kit.check(mut v, k, "force", "Delete even if unmerged", r.force, .Force(!r.force)) }
+    }
+    if s.sheet != .Name && s.plan is .Some(p) {
+        let high = plan_height(p)
+        if high > 360.0 { v.scroll("plan", ui.Box { h: .Fixed(360.0) }) { mut v => v.col("rows", ui.Box { gap: 8.0 }) { mut v => plan_rows(mut v, s, p, s.sheet == .Confirm) } } } else { v.col("plan", ui.Box { gap: 8.0 }) { mut v => plan_rows(mut v, s, p, s.sheet == .Confirm) } }
+    }
+    if s.sheet == .Confirm && r.action == .Delete {
+        v.text_box("note", if !r.remote.is_empty() { "Deletes the branch on ${r.remote}. Local branches stay." } else if r.also_remote { "Deletes the local branch and the remote one behind it. If one repository goes wrong, those already done stay done." } else { "Deletes only the local branch. Remote branches stay." }, .Fill, .Hug, quiet)
+    } else if s.sheet == .Confirm { v.text_box("note", "New remote branches are created now, and your local branches will track them.", .Fill, .Hug, quiet) }
+    v.row("foot", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+        if checking { v.text("busy", if s.steps.len() > 0 { "Fetching remotes" } else { "Checking repositories" }, quiet) }
+        v.space()
+        if s.sheet == .Incoming || s.sheet == .Details { branchline.kit.button(mut v, k, "close", "Close", .Primary, true, .Close); return }
+        branchline.kit.button(mut v, k, "close", "Cancel", .Quiet, true, .Close)
+        if s.sheet == .Name {
+            let ok = !checking && !r.name.trim().is_empty() && !(r.action == .Rename && r.name.trim() == r.branch)
+            branchline.kit.button(mut v, k, "go", words(r.action).0, .Primary, ok, .NameDone)
+        } else {
+            let ok = !checking && s.plan is .Some(p) && p.ready && (for x in p.rows { if !x.noop || x.track { break true } } else { false })
+            branchline.kit.button(mut v, k, "go", if r.action == .Delete { "Delete branch" } else { "Push" }, if r.action == .Delete { .Danger } else { .Primary }, ok, .Confirm)
+        }
+    }
+}
+
+/// The card in the corner that follows an action. It leaves the rest of the window usable.
+priv fn toast_card(mut v: ui.View<Msg>, s: State, t: Toast) {
+    let k = s.look
+    let over = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets.all(18.0) })
+    let card = v.style(ui.Style { overlay: true, bg: .Some(k.inset), radius: 9.0, border_w: 1.0, border: .Some(k.highlight), pad: ui.Insets.xy(14.0, 12.0), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: if k.dark { 0.5 } else { 0.18 }, clip_children: true })
+    let small = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_muted)
+    v.col("toast", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: over }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(350.0), gap: 7.0, style: card }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+                match t.mood {
+                    .Good => branchline.kit.symbol(mut v, "mood", "checkmark.circle.fill", 13.0, k.success_strong)
+                    .Bad => branchline.kit.symbol(mut v, "mood", "exclamationmark.triangle.fill", 12.0, k.danger_text)
+                    .Busy => branchline.kit.symbol(mut v, "mood", "arrow.triangle.2.circlepath", 12.0, k.text_muted)
                 }
-                if s.stage == .Running || (s.stage == .Preparing && s.steps.len() > 0) {
-                    for i in 0..s.steps.len() {
-                        v.row_at("s", i, ui.Box { gap: 8.0 }) { mut v =>
-                            v.text("repo", if s.steps[i].path == "." { "Main repository" } else { s.steps[i].path }, strong)
-                            v.space()
-                            v.text("state", state_word(s.steps[i].state), quiet)
-                        }
-                    }
+                v.text_box("title", t.title, .Fill, .Fixed(18.0), branchline.kit.ink(mut v, 12.5, ui.FACE_SEMIBOLD, k.text_strong))
+                if t.mood == .Busy { if s.stage != .Closed { branchline.kit.pill(mut v, k, "stop", if s.stopping { "Stopping" } else { "Stop" }, false, .Stop) } } else {
+                    if t.details { branchline.kit.pill(mut v, k, "more", "Details", false, .Details) }
+                    branchline.kit.pill(mut v, k, "shut", "\u{2715}", false, .ToastClose)
                 }
-                if s.stage == .Done && s.outcome is .Some(o) {
-                    let head = match o.end { .Completed => "Finished", .Failed => "Stopped at a problem. Finished repositories keep their result.", .Cancelled => "Cancelled", .Refused => "Nothing was changed" }
-                    v.text_box("end", head, .Fill, .Hug, words)
-                    if o.message.len() > 0 { v.text_box("why", o.message, .Fill, .Hug, bad) }
-                    for i in 0..o.rows.len() {
-                        v.col_at("o", i, ui.Box { gap: 2.0 }) { mut v =>
-                            v.row("line", ui.Box { gap: 8.0 }) { mut v =>
-                                v.text("repo", if o.rows[i].path == "." { "Main repository" } else { o.rows[i].path }, strong)
-                                v.space()
-                                v.text("state", state_word(o.rows[i].state), quiet)
-                            }
-                            if o.rows[i].message.len() > 0 { v.text_box("note", o.rows[i].message, .Fill, .Hug, quiet) }
-                        }
-                    }
-                }
-                v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    v.space()
-                    match s.stage {
-                        .Naming => {
-                            branchline.kit.pill(mut v, k, "close", "Cancel", false, .Close)
-                            branchline.kit.pill(mut v, k, "go", "Continue", true, .NameDone)
-                        }
-                        .Preparing | .Running => branchline.kit.pill(mut v, k, "stop", if s.stopping { "Stopping" } else { "Stop" }, false, .Stop)
-                        .Asking => {
-                            branchline.kit.pill(mut v, k, "close", "Cancel", false, .Close)
-                            if s.plan is .Some(p) && p.ready { branchline.kit.pill(mut v, k, "go", verb(s.request.action), true, .Confirm) }
-                        }
-                        _ => branchline.kit.pill(mut v, k, "close", "Close", false, .Close)
-                    }
+            }
+            for i in 0..t.lines.len() { v.text_box("l$i", t.lines[i], .Fill, .Hug, small) }
+            if t.mood == .Busy {
+                v.row("track", ui.Box { w: .Fill, h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(k.hover), radius: 2.0, clip_children: true }) }) { mut v =>
+                    v.rect("fill", ui.Box { w: .Fixed(320.0 * std.num.clamp(t.part, 0.03, 1.0)), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(k.accent), radius: 2.0, animate: true }) })
                 }
             }
         }
     }
 }
 
-/// Draws the tab. The caller places the dialog above everything with [[overlay]].
+/// Draws the tab. The caller places dialogs and menus above everything with [[overlay]].
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let k = s.look
-    let panel = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(6.0, 0.0), clip_children: true })
-    let pane = v.style(ui.Style { clip_children: true })
     if !s.typing() {
         v.key(.Char { ch: '/' }, ui.Mods {}, .Find)
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Hunt)
         v.key(.Char { ch: 'f' }, ui.Mods {}, .Act(.Fetch))
+        v.key(.Down, ui.Mods {}, .Move(1))
+        v.key(.Up, ui.Mods {}, .Move(-1))
+        v.key(.PageDown, ui.Mods {}, .Move(18))
+        v.key(.PageUp, ui.Mods {}, .Move(-18))
+        v.key(.Home, ui.Mods {}, .Move(std.i64.MIN))
+        v.key(.End, ui.Mods {}, .Move(std.i64.MAX))
+        v.key(.Right, ui.Mods {}, .Fold { open: true })
+        v.key(.Left, ui.Mods {}, .Fold { open: false })
+        v.key(.Enter, ui.Mods {}, .Enter)
+        v.key(.F { n: 10 }, ui.Mods { shift: true }, .MenuHere)
+        if s.toast is .Some(_) { v.key(.Escape, ui.Mods {}, .ToastClose) }
     }
     if s.finding {
         v.key(.Escape, ui.Mods {}, .FindDone { clear: true })
         v.key(.Enter, ui.Mods {}, .FindDone { clear: false })
+        v.key(.Down, ui.Mods {}, .Move(1))
+        v.key(.Up, ui.Mods {}, .Move(-1))
+    } else if s.hunting {
+        v.key(.Escape, ui.Mods {}, .HuntDone)
+        v.key(.Enter, ui.Mods {}, .HuntNext)
     }
-    v.col("side", ui.Box { w: .Fixed(LIST_W), h: .Fill, style: panel }) { mut v =>
-        v.row("find", ui.Box { h: .Fixed(FIND_H), align: .Center }) { mut v =>
-            if s.finding || s.query.len() > 0 {
-                let box = v.style(ui.Style { bg: .Some(k.canvas), border_w: 1.0, border: .Some(k.border_selected), radius: 5.0, pad: ui.Insets.xy(8.0, 6.0), color: .Some(k.text_primary) })
-                v.field("query", "Find a branch", s.query, ui.FieldSpec { h: .Fixed(28.0), style: box, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }, { move t => .Query(move t) })
-            } else {
-                let box = v.style(ui.Style { bg: .Some(k.surface), hover_bg: .Some(k.raised), radius: 5.0, pad: ui.Insets.xy(9.0, 6.0), color: .Some(k.text_quiet), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
-                v.button_box("open", "Find a branch   /", .Fill, .Fixed(28.0), box, .Find)
-            }
-        }
-        let at = s.list.shown()
-        v.list("branches", ui.Box { h: .Fill }, at) { mut v =>
-            for r in at.first..at.end { branch_row(mut v, s, r) }
-            if at.sticky is .Some(k) { branch_row(mut v, s, k.row) }
-        }
-    }
-    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll(dy)), _ => .Pass } }
+    side(mut v, s)
+    v.rect("grip", ui.Box { w: .Fixed(5.0), h: .Fill, style: v.style(ui.Style { bg: .Some(k.panel), hover_bg: .Some(k.interactive) }) })
+    v.on_drag { e => .Some(.Widen { dx: e.dx, start: e.kind == .Start, done: e.kind == .End }) }
+    let pane = v.style(ui.Style { clip_children: true })
     v.col("pane", ui.Box { h: .Fill, style: pane }) { mut v =>
         details(mut v, s)
+        log_bar(mut v, s)
         let at = s.history.shown()
-        // As wide as the busiest row on screen, so the subjects stay lined up.
-        let most: u8 = 0
-        for r in at.first..at.end { for e in s.lanes[r].edges { most = std.num.max(most, std.num.max(e.from, e.to)) } }
-        let wide = lane_x(most) + 10.0
-        v.list("history", ui.Box { h: .Fill }, at) { mut v =>
-            for r in at.first..at.end { commit_row(mut v, s, r, wide) }
-        }
+        let wide = lane_x(s.widest) + 10.0
+        let active = if s.branch() is .Some(b) { full_name(b) } else { "" }
+        v.list("history", ui.Box { h: .Fill }, at) { mut v => for r in at.first..at.end { log_row(mut v, s, r, wide, active) } }
+        if s.lines.is_empty() && !s.reading && s.live { v.text("empty", "No commits here", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(k.text_quiet), pad: ui.Insets.all(16.0) })) }
+        if s.opened { commit_card(mut v, s) }
+        if unsure_height(s) > 0.0 { unsure_card(mut v, s) }
     }
     v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.HistoryScroll(dy)), _ => .Pass } }
 }
 
-pub fn overlay(s: State, mut v: ui.View<Msg>) { if s.stage != .Closed { dialog(mut v, s) } }
-
-priv fn fake(n: u8, parents: Vec<u8>) -> branchline.gitops.Commit {
-    let ps: Vec<git.Oid> = []
-    for p in parents { ps.push(fake_id(p)) }
-    branchline.gitops.Commit { id: fake_id(n), parents: move ps, author: "", email: "", date: 0, zone: 0, committed: 0, subject: "", body: "", labels: [] }
-}
-
-priv fn fake_id(n: u8) -> git.Oid {
-    let raw: [u8; 20] = [n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    git.Oid.from_sha1(raw)
-}
-
-test "a merge opens a second lane and closes it at the shared parent" {
-    let open: Vec<Option<git.Oid>> = []
-    let merge = trace(mut open, fake(4, [3, 2]))
-    assert merge.at == 0 && open.len() == 2
-    assert trace(mut open, fake(3, [1])).at == 0
-    let side = trace(mut open, fake(2, [1]))
-    assert side.at == 1 && side.edges.contains(Edge { from: 1, to: 0, top: false })
-    assert open.len() == 1
-    let last = trace(mut open, fake(1, []))
-    assert last.at == 0 && open.len() == 0
-}
-
-test "days are worked out in the author's time zone" {
-    assert day(0, 0) == "1970-01-01" && day(0, -60) == "1969-12-31"
-    assert day(951782400, 0) == "2000-02-29" && day(1798070340, 0) == "2026-12-23"
-}
-
-test "nothing runs without a ready preview and a confirmation" {
-    let s = State.new(600.0)
-    on(mut s, .Act(.Push), ui.key("x"))
-    assert s.stage == .Preparing && s.asks.len() == 1
-    on(mut s, .Confirm, ui.key("x"))
-    assert s.asks.len() == 1
-    on(mut s, .Close, ui.key("x"))
-    assert s.stage == .Preparing
+/// What floats above the tab. Draw it over the other tabs too, so an action's result isn't missed.
+pub fn overlay(s: State, mut v: ui.View<Msg>) {
+    if s.toast is .Some(t) { toast_card(mut v, s, t) }
+    if s.sheet != .None { sheet(mut v, s) } else if s.menu is .Some(m) { menu(mut v, s, m) }
 }

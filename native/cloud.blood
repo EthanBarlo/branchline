@@ -1,0 +1,791 @@
+/// Everything the window does with Bitbucket: finding pull requests, loading a branch review,
+/// publishing feedback, approving, merging and clearing away finished reviews. Work waits in `asks`
+/// for `errands`, which runs it on other threads and answers with an [[Answer]].
+namespace branchline.cloud
+
+@derive(Copy, Eq, Show)
+pub enum Sheet { None, Requests, Project, Load, Publish, Approve, Merge, Done, Cleanup }
+
+/// A review with all a worker needs, copied so it can't change underneath it.
+pub struct Work {
+    pub review: branchline.store.Review
+    pub settings: branchline.remote.ProjectSettings
+    pub snap: branchline.remote.RemoteSnapshot
+    pub who: branchline.remote.Connection
+}
+
+pub enum Ask {
+    Discover { project: str, path: str }
+    SaveProject { project: str, settings: branchline.remote.ProjectSettings }
+    List { project: str, settings: branchline.remote.ProjectSettings, me: str }
+    /// Turns requests into a review. `reviews` are the project's Bitbucket reviews.
+    Open { project: str, settings: branchline.remote.ProjectSettings, refs: Vec<branchline.inbox.Ref>, reviews: Vec<branchline.store.Review> }
+    Refresh(Work)
+    /// Saves the state of a review that has just been added.
+    Put { review: str, state: branchline.remote.ReviewState }
+    /// Notes where new comments sit. `snap` holds the files they are on.
+    Place { review: branchline.store.Review, snap: branchline.remote.RemoteSnapshot }
+    /// Keeps a copy of a comment that is being deleted here.
+    KeepDeleted { review: str, comment: branchline.store.Comment }
+    Compare(Work)
+    Publish { work: Work, request: bool }
+    /// Records that these edits reached the saved comments.
+    Settle { work: Work, edits: Vec<branchline.publish.Edit> }
+    Choose { work: Work, comment: str, keep: branchline.publish.Keep }
+    Delivered { work: Work, comment: str, id: Option<u64> }
+    Check { work: Work, act: branchline.remote.Act }
+    Run { work: Work, act: branchline.remote.Act }
+    Closed { reviews: Vec<branchline.store.Review>, automatic: bool }
+    Forget(str)
+    ForgetProject { project: str, reviews: Vec<str> }
+    OpenUrl(str)
+}
+
+pub enum Answer {
+    Mappings { project: str, found: Vec<branchline.remote.Mapping> }
+    Settings { project: str, settings: branchline.remote.ProjectSettings }
+    Listed { project: str, inbox: branchline.inbox.Inbox }
+    Opened { project: str, opened: branchline.inbox.Opened }
+    Progress { review: str, news: branchline.branches.Progress }
+    Refreshed { review: str }
+    /// The review's saved state moved on.
+    State { review: str, state: branchline.remote.ReviewState }
+    Compared { review: str, preview: branchline.publish.Preview }
+    Published { review: str, outcome: branchline.publish.Outcome }
+    Edits { review: str, edits: Vec<branchline.publish.Edit> }
+    Checked { review: str, act: branchline.remote.Act, plan: branchline.merge.Preview }
+    Ran { review: str }
+    Verdicts { checks: Vec<branchline.closed.Check>, automatic: bool }
+    /// `about` is the project or review it was for.
+    Failed { about: str, text: str }
+}
+
+pub struct State {
+    pub look: branchline.theme.Look = branchline.theme.Look.night()
+    pub sheet: Sheet = .None
+    pub accounts: Vec<branchline.remote.Connection> = []
+    /// The open project's accounts and repositories, and a copy being edited.
+    pub project: str = ""
+    pub settings: branchline.remote.ProjectSettings = branchline.remote.ProjectSettings {}
+    pub edit: branchline.remote.ProjectSettings = branchline.remote.ProjectSettings {}
+    pub inboxes: Map<str, branchline.inbox.Inbox> = Map.new()
+    pub filter: branchline.remote.Filter = .All
+    /// The open Bitbucket review: its saved state, files and how far loading has come.
+    pub review: str = ""
+    pub state: Option<branchline.remote.ReviewState> = .None
+    pub snap: branchline.remote.RemoteSnapshot = branchline.remote.RemoteSnapshot {}
+    pub steps: Vec<branchline.branches.Step> = []
+    pub loaded: bool = false
+    pub failed: str = ""
+    /// What is running for this window: `list`, `open`, `load`, `compare`, `publish`, `check`, `run`…
+    pub doing: str = ""
+    /// Comments whose places have been sent for saving.
+    pub placed: Map<str, bool> = Map.new()
+    pub preview: Option<branchline.publish.Preview> = .None
+    pub request: bool = false
+    pub ids: Map<str, str> = Map.new()
+    pub sure: Map<str, bool> = Map.new()
+    pub plan: Option<branchline.merge.Preview> = .None
+    pub checks: Vec<branchline.closed.Check> = []
+    pub kept: Map<str, bool> = Map.new()
+    pub result: str = ""
+    pub problem: str = ""
+    /// Finished with: the main loop removes these reviews. Set by [[on]] and [[take]].
+    pub gone: Vec<str> = []
+    /// A review to add or open, for the desk.
+    pub opened: Option<branchline.inbox.Opened> = .None
+    pub settings_wanted: bool = false
+    pub stopping: bool = false
+    /// The open review still has to load, once what is running ends.
+    pub queued: bool = false
+    pub asks: Vec<Ask> = []
+}
+
+pub enum Msg {
+    Show(Sheet)
+    Close
+    Filter(branchline.remote.Filter)
+    List
+    Open(branchline.inbox.Ref)
+    Url(str)
+    Accounts
+    Account { kind: branchline.remote.Provider, id: Option<str> }
+    Discover
+    Folder { at: u64, text: str }
+    Workspace { at: u64, text: str }
+    Slug { at: u64, text: str }
+    Remove(u64)
+    AddMapping
+    Pointers
+    SaveProject
+    Refresh
+    Request
+    Compare
+    Publish
+    Keep { comment: str, keep: branchline.publish.Keep }
+    Id { comment: str, text: str }
+    Sure(str)
+    Link(str)
+    Retry(str)
+    Lines(str)
+    Run
+    Stop
+    Finish
+    Check
+    Spare(str)
+    ClearAway
+}
+
+/// The account a project uses for `kind`, if it is still there.
+pub fn State.account(s: State, kind: branchline.remote.Provider) -> Option<branchline.remote.Connection> {
+    let id = (if kind == .Jira { s.settings.jira_connection_id.clone() } else { s.settings.bitbucket_connection_id.clone() }) ?? ""
+    for a in s.accounts { if a.id == id && a.kind == kind { return .Some(a.clone()) } }
+    .None
+}
+
+/// Points at another project. `settings` is what is saved for it.
+pub fn State.turn_project(mut s: State, project: str, settings: branchline.remote.ProjectSettings) {
+    s.project = project.clone()
+    s.settings = settings.clone()
+    s.problem = ""
+    s.checks = []
+}
+
+/// Points at another review: a Bitbucket one with its saved state, or `.None` for any other.
+pub fn State.turn_review(mut s: State, review: str, state: Option<branchline.remote.ReviewState>) {
+    s.review = if state is .Some(_) { review.clone() } else { "" }
+    s.state = state.clone()
+    s.snap = branchline.remote.RemoteSnapshot {}
+    s.steps = []
+    s.loaded = false
+    s.failed = ""
+    s.placed = Map.new()
+    s.preview = .None
+    s.plan = .None
+    s.result = ""
+    s.queued = false
+    // Reading for the review that was left is no longer wanted. Writing goes on.
+    if s.doing == "load" || s.doing == "compare" || s.doing == "check" { s.stopping = true }
+}
+
+/// Everything about the open review a worker needs, or why it can't start.
+priv fn State.work(mut s: State, view: branchline.app.State) -> Option<Work> {
+    let .Some(r) = branchline.store.review(view.data, s.review) else { return .None }
+    let .Some(state) = s.state else { s.problem = "This review has lost its Bitbucket details. Open it again from Pull requests."; return .None }
+    let id = state.connection_id.clone()
+    for a in s.accounts { if a.id == id { return .Some(Work { review: r.to_owned(), settings: s.settings.clone(), snap: s.snap.clone(), who: a.clone() }) } }
+    s.problem = "Reconnect this review's Bitbucket account in Settings first."
+    .None
+}
+
+priv fn State.begin(mut s: State, doing: str, move ask: Ask) {
+    s.doing = doing.clone()
+    s.problem = ""
+    s.result = ""
+    s.stopping = false
+    s.asks.push(move ask)
+}
+
+/// Loads the open review again.
+pub fn State.refresh(mut s: State, view: branchline.app.State) {
+    if s.review == "" { return }
+    if s.doing.len() > 0 { s.queued = true; return }
+    if s.work(view) is .Some(w) { s.loaded = false; s.failed = ""; s.steps = []; s.begin("load", .Refresh(w.clone())) }
+}
+
+/// Notes where new comments sit, for publishing them later.
+pub fn State.place(mut s: State, view: branchline.app.State) {
+    if s.review == "" { return }
+    let .Some(r) = branchline.store.review(view.data, s.review) else { return }
+    let .Some(state) = s.state else { return }
+    let files: Set<str> = Set.new()
+    for c in r.comments { if !state.publications.contains(c.id) && !s.placed.contains(c.id) { let _ = files.insert(c.file_id.clone()); s.placed.insert(c.id.clone(), true) } }
+    if files.len() == 0 { return }
+    let snap = branchline.remote.RemoteSnapshot { repos: s.snap.repos.clone(), fingerprint: s.snap.fingerprint.clone() }
+    for f in s.snap.files { if files.contains(f.id) { snap.files.push(f.clone()) } }
+    s.asks.push(.Place { review: r.to_owned(), snap })
+}
+
+/// Call before a comment is deleted here, so Bitbucket's copy can be deleted or brought back.
+pub fn State.deleting(mut s: State, id: str, view: branchline.app.State) {
+    if s.review == "" { return }
+    let .Some(r) = branchline.store.review(view.data, s.review) else { return }
+    for c in r.comments { if c.id == id { s.asks.push(.KeepDeleted { review: s.review.clone(), comment: c.clone() }) } }
+}
+
+/// What the review can't show as files: problems, and submodules that point somewhere new.
+pub fn State.notices(s: State) -> Vec<str> {
+    let out = s.snap.warnings.clone()
+    for r in s.snap.repos {
+        for p in r.pointers {
+            let path = if r.folder == "." { p.path.clone() } else { "${r.folder}/${p.path}" }
+            out.push(if p.from is .None { "Submodule added: $path" } else if p.to is .None { "Submodule removed: $path" } else { "Submodule moved: $path, ${(p.from ?? "")[0..7]} to ${(p.to ?? "")[0..7]}" })
+        }
+    }
+    out
+}
+
+/// Whether publishing, approving and merging make sense yet, or why not.
+pub fn State.why_not(s: State) -> str {
+    if s.doing == "load" || !s.loaded { return if s.failed.len() > 0 { "Refresh this review first. ${s.failed}" } else { "Wait until every repository has loaded." } }
+    ""
+}
+
+priv fn act_of(sheet: Sheet) -> branchline.remote.Act { if sheet == .Approve { .Approve } else { .Merge } }
+
+priv fn State.show(mut s: State, sheet: Sheet, view: branchline.app.State) {
+    s.sheet = sheet
+    s.problem = ""
+    s.result = ""
+    match sheet {
+        .Requests => if s.settings.bitbucket_connection_id is .Some(_) { s.list() }
+        .Project => s.edit = s.settings.clone()
+        .Publish => {
+            s.place(view)
+            s.ids = Map.new()
+            s.sure = Map.new()
+            if s.work(view) is .Some(w) {
+                if s.state is .Some(state) {
+                    // Include comments written a moment ago, whose places are still being saved.
+                    let now = state.clone()
+                    let _ = branchline.publish.capture(mut now, w.review, w.snap)
+                    s.preview = .Some(branchline.publish.preview_local(now, w.review, w.snap, w.who))
+                }
+                if s.doing.len() == 0 { s.begin("compare", .Compare(w.clone())) }
+            }
+        }
+        .Approve | .Merge => {
+            s.place(view)
+            s.plan = .None
+            if s.doing.len() == 0 && s.work(view) is .Some(w) { s.begin("check", .Check { work: w.clone(), act: act_of(sheet) }) }
+        }
+        .Cleanup => s.look_closed(view)
+        _ => ()
+    }
+}
+
+priv fn State.list(mut s: State) {
+    if s.doing.len() > 0 { return }
+    let .Some(a) = s.account(.Bitbucket) else { s.problem = "Connect a Bitbucket account for this project first."; return }
+    s.begin("list", .List { project: s.project.clone(), settings: s.settings.clone(), me: a.account_id.clone() })
+}
+
+/// The project's Bitbucket reviews.
+priv fn State.reviews(s: State, view: branchline.app.State) -> Vec<branchline.store.Review> {
+    let out: Vec<branchline.store.Review> = []
+    for r in view.data.reviews { if r.project_id == s.project && r.remote == .Some(true) { out.push(r.clone()) } }
+    out
+}
+
+priv fn State.look_closed(mut s: State, view: branchline.app.State) {
+    if s.doing.len() > 0 { return }
+    s.checks = []
+    s.kept = Map.new()
+    let all = s.reviews(view)
+    if all.len() > 0 { s.begin("closed", .Closed { reviews: all, automatic: false }) }
+}
+
+priv fn State.map(mut s: State, at: u64, edit: |mut branchline.remote.Mapping| -> ()) {
+    if at < s.edit.repositories.len() { edit(mut s.edit.repositories[at]) }
+}
+
+/// `view` is the review screen, whose comments are read and, after a decision, changed.
+pub fn on(mut s: State, move msg: Msg, mut view: branchline.app.State) {
+    match move msg {
+        .Show(to) => s.show(to, view)
+        .Close => if s.doing != "run" && s.doing != "publish" { s.sheet = .None; s.problem = "" }
+        .Filter(f) => s.filter = f
+        .List => s.list()
+        .Open(ref) => if s.doing.len() == 0 { s.begin("open", .Open { project: s.project.clone(), settings: s.settings.clone(), refs: [ref.clone()], reviews: s.reviews(view) }) }
+        .Url(url) => s.asks.push(.OpenUrl(move url))
+        .Accounts => { s.sheet = .None; s.settings_wanted = true }
+
+        .Account { kind, id } => if kind == .Jira { s.edit.jira_connection_id = id.clone() } else { s.edit.bitbucket_connection_id = id.clone() }
+        .Discover => if s.doing.len() == 0 {
+            let path = match branchline.store.project(view.data, s.project) { .Some(p) => p.repo_path.clone(), .None => "" }
+            s.begin("discover", .Discover { project: s.project.clone(), path })
+        }
+        .Folder { at, text } => s.map(at, { mut m => m.relative_path = text.clone() })
+        .Workspace { at, text } => s.map(at, { mut m => { m.workspace = text.clone(); m.uuid = .None } })
+        .Slug { at, text } => s.map(at, { mut m => { m.repo_slug = text.clone(); m.uuid = .None } })
+        .Remove(at) => { let _ = try { s.edit.repositories.remove(at)?; true } catch { _ => false } }
+        .AddMapping => s.edit.repositories.push(branchline.remote.Mapping { relative_path: if s.edit.repositories.len() == 0 { "." } else { "" }, workspace: "", repo_slug: "" })
+        .Pointers => s.edit.update_submodule_pointers = !s.edit.update_submodule_pointers
+        .SaveProject => if s.doing.len() == 0 {
+            try {
+                branchline.mapping.validate(s.edit.repositories)?
+                s.begin("save", .SaveProject { project: s.project.clone(), settings: s.edit.clone() })
+            } catch { e => s.problem = e.message }
+        }
+
+        .Refresh => s.refresh(view)
+        .Request => s.request = !s.request
+        .Compare => if s.doing.len() == 0 && s.work(view) is .Some(w) { s.begin("compare", .Compare(w.clone())) }
+        .Publish => if s.doing.len() == 0 && s.work(view) is .Some(w) { s.begin("publish", .Publish { work: w.clone(), request: s.request }) }
+        .Keep { comment, keep } => if s.doing.len() == 0 && s.work(view) is .Some(w) { s.begin("decide", .Choose { work: w.clone(), comment: comment.clone(), keep }) }
+        .Id { comment, text } => s.ids.insert(comment.clone(), text.clone())
+        .Sure(id) => if s.sure.contains(id) { let _ = s.sure.remove(id) } else { s.sure.insert(move id, true) }
+        .Link(id) => {
+            let n = std.num.parse_u64((s.ids.get_cloned(id) ?? "").trim()) ?? 0
+            if n > 0 && s.doing.len() == 0 && s.work(view) is .Some(w) { s.begin("decide", .Delivered { work: w.clone(), comment: id.clone(), id: .Some(n) }) }
+        }
+        .Retry(id) => if s.sure.contains(id) && s.doing.len() == 0 && s.work(view) is .Some(w) { s.begin("decide", .Delivered { work: w.clone(), comment: id.clone(), id: .None }) }
+        .Lines(id) => { s.sheet = .None; branchline.app.on(mut view, .Move(id.clone()), ui.Id.none()); branchline.app.on(mut view, .Reveal(id), ui.Id.none()) }
+
+        .Run => if s.doing.len() == 0 && s.work(view) is .Some(w) { s.begin("run", .Run { work: w.clone(), act: act_of(s.sheet) }) }
+        .Stop => s.stopping = true
+        .Finish => { let id = s.review.clone(); if s.state is .Some(state) && branchline.closed.is_merge_complete(state) { s.gone.push(move id); s.sheet = .Done } }
+        .Check => s.look_closed(view)
+        .Spare(id) => if s.kept.contains(id) { let _ = s.kept.remove(id) } else { s.kept.insert(move id, true) }
+        .ClearAway => {
+            for c in s.checks { if c.verdict == .Finished && !s.kept.contains(c.review) { s.gone.push(c.review.clone()) } }
+            s.checks.retain({ c => c.verdict != .Finished || s.kept.contains(c.review) })
+        }
+    }
+}
+
+/// Applies decisions about comments to the saved ones, then has the review's state follow.
+priv fn State.apply(mut s: State, edits: Vec<branchline.publish.Edit>, mut view: branchline.app.State) {
+    if edits.len() == 0 { return }
+    view.finish()
+    for r in mut view.data.reviews {
+        if r.id != s.review { continue }
+        if branchline.publish.apply(mut r, edits) { view.dirty = true }
+    }
+    view.rebuild()
+    if s.work(view) is .Some(w) { s.asks.push(.Settle { work: w.clone(), edits: edits.clone() }) }
+}
+
+/// Moves a draft comment to lines the user has just chosen in the diff.
+pub fn State.move_lines(mut s: State, comment: str, g: branchline.app.Grip, mut view: branchline.app.State) {
+    let .Some(state) = s.state else { return }
+    if g.file >= view.files.len() { return }
+    let f = view.files[g.file]
+    let to = branchline.publish.Lines { file_id: f.path.clone(), fingerprint: f.fingerprint.clone(), side: if g.removed { .Deletions } else { .Additions }, line_start: g.from, line_end: g.to }
+    let .Some(w) = s.work(view) else { return }
+    try { let edit = branchline.publish.choose_lines(state, w.review, w.snap, comment, to)?; s.apply([move edit], mut view) } catch { e => view.problem = e.message }
+}
+
+/// What the review screen shows of a remote file.
+priv fn shown(f: branchline.remote.RemoteFile, state: Option<branchline.remote.ReviewState>) -> branchline.code.File {
+    let out = branchline.code.File.new(f.id.clone(), f.status, f.diff.clone())
+    out.inner = f.path.clone()
+    out.folder = f.folder.clone()
+    out.was = if f.old_path is .Some(p) && p != f.path { p.clone() } else { "" }
+    out.fingerprint = f.fingerprint.clone()
+    if f.unavailable.len() > 0 { out.diff.problem = f.unavailable.clone() }
+    if state is .Some(s) {
+        for p in s.pull_requests {
+            if p.repository.relative_path == f.folder { out.history = match p.state { "MERGED" => "Merged", "DECLINED" => "Declined", "SUPERSEDED" => "Closed", _ => "" } }
+        }
+    }
+    out
+}
+
+priv fn State.show_files(mut s: State, mut view: branchline.app.State) {
+    let (_, reads) = branchline.remote_files.marks(s.snap)
+    let files: Vec<branchline.code.File> = []
+    for f in s.snap.files { files.push(shown(f, s.state)) }
+    // A repository that is still loading keeps showing what it had.
+    for r in s.snap.repos {
+        if r.error != branchline.remote_files.LOADING { continue }
+        for f in view.files { if f.folder == r.folder { files.push(f.clone()) } }
+    }
+    view.show(move files, reads, branchline.remote_files.is_loading(s.snap))
+}
+
+/// Takes in an answer. Ones for a review or project no longer open only end the wait.
+pub fn take(mut s: State, move got: Answer, mut view: branchline.app.State) {
+    take_one(mut s, move got, mut view)
+    if s.doing.len() == 0 && s.queued { s.queued = false; s.refresh(view) }
+}
+
+priv fn take_one(mut s: State, move got: Answer, mut view: branchline.app.State) {
+    match move got {
+        .Mappings { project, found } => {
+            s.doing = ""
+            if project != s.project { return }
+            let news: u64 = 0
+            for m in found { if !s.edit.repositories.any({ r => r.relative_path == m.relative_path }) { s.edit.repositories.push(m.clone()); news += 1 } }
+            s.result = if found.len() == 0 { "No Bitbucket repositories were found in this checkout. Add them below." } else if news == 0 { "Everything found is already listed." } else { "Added $news." }
+        }
+        .Settings { project, settings } => { s.doing = ""; if project == s.project { s.settings = settings.clone(); if s.sheet == .Project { s.sheet = .None } } }
+        .Listed { project, inbox } => { s.doing = ""; s.inboxes.insert(move project, move inbox) }
+        .Opened { project, opened } => { s.doing = ""; if project == s.project { s.sheet = .None; s.opened = .Some(move opened) } }
+        .Progress { review, news } => {
+            if review != s.review { return }
+            let branchline.branches.Progress { steps, part } = move news
+            if s.steps.len() == 0 { branchline.remote_files.begin(mut s.snap, [p.repository.relative_path.clone() for p in steps]) }
+            s.steps = move steps
+            if move part is .Some(p) { branchline.remote_files.put(mut s.snap, move p); s.show_files(mut view) }
+        }
+        .Refreshed { review } => {
+            s.doing = ""
+            if review != s.review { return }
+            s.loaded = true
+            s.show_files(mut view)
+            s.place(view)
+            // Everything may have been merged or declined outside Branchline.
+            if s.state is .Some(state) && branchline.closed.all_closed(state) && branchline.store.review(view.data, review) is .Some(r) { s.asks.push(.Closed { reviews: [r.to_owned()], automatic: true }) }
+        }
+        .State { review, state } => if review == s.review { view.sent = state.publications.clone(); s.state = .Some(state.clone()) }
+        .Compared { review, preview } => {
+            s.doing = ""
+            if review != s.review { return }
+            s.apply(preview.edits, mut view)
+            s.preview = .Some(move preview)
+        }
+        .Published { review, outcome } => {
+            s.doing = ""
+            if review != s.review { return }
+            s.apply(outcome.preview.edits, mut view)
+            let left = outcome.preview.items.len()
+            s.result = if outcome.stopped { "Stopped. What was sent is saved." } else if left == 0 { if outcome.requested.len() > 0 { "Published, and changes requested." } else { "Published." } } else if left == 1 { "1 comment still needs attention." } else { "$left comments still need attention." }
+            if outcome.warnings.len() > 0 { s.problem = std.text.join(outcome.warnings, "\n") }
+            s.preview = .Some(outcome.preview.clone())
+        }
+        .Edits { review, edits } => {
+            // During a load these are changes made in Bitbucket; otherwise a decision made here.
+            let loading = s.doing == "load"
+            if !loading { s.doing = "" }
+            if review != s.review { return }
+            s.apply(edits, mut view)
+            if !loading { on(mut s, .Compare, mut view) }
+        }
+        .Checked { review, act, plan } => { s.doing = ""; if review == s.review && act == act_of(s.sheet) { s.plan = .Some(move plan) } }
+        .Ran { review } => {
+            s.doing = ""
+            if review != s.review { return }
+            if s.state is .Some(state) && branchline.closed.is_merge_complete(state) { s.gone.push(move review); s.sheet = .Done; return }
+            // Ask again what is left, so the dialog's button is right.
+            if s.sheet is .Approve | .Merge && s.work(view) is .Some(w) { s.doing = "check"; s.asks.push(.Check { work: w.clone(), act: act_of(s.sheet) }) }
+        }
+        .Verdicts { checks, automatic } => {
+            if !automatic { s.doing = ""; s.checks = move checks; return }
+            for c in checks { if c.verdict == .Finished { s.gone.push(c.review.clone()) } }
+        }
+        .Failed { about, text } => {
+            let was = std.mem.replace(mut s.doing, "")
+            if about != s.review && about != s.project { return }
+            s.problem = text.clone()
+            if was == "load" {
+                s.failed = text.clone()
+                branchline.remote_files.give_up(mut s.snap, text)
+                s.show_files(mut view)
+                view.problem = text.clone()
+            }
+        }
+    }
+}
+
+// ---- Drawing ----
+
+priv fn words(mut v: ui.View<Msg>, s: State, key: str, text: str) { v.text_box(key, text, .Fill, .Hug, branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, s.look.text_muted)) }
+priv fn bad(mut v: ui.View<Msg>, s: State, key: str, text: str) { v.text_box(key, text, .Fill, .Hug, branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, s.look.danger_text)) }
+priv fn name_of(folder: str) -> str { if folder == "." { "Main repository" } else { folder.clone() } }
+priv fn row_style(mut v: ui.View<Msg>, s: State) -> ui.StyleId { v.style(ui.Style { bg: .Some(s.look.surface), radius: 7.0, pad: ui.Insets.xy(12.0, 9.0), clip_children: true }) }
+priv fn link(mut v: ui.View<Msg>, s: State) -> ui.StyleId { v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(s.look.link), hover_color: .Some(s.look.text_strong), bg: .Some(ui.Color.clear()) }) }
+
+/// The Bitbucket buttons of the review toolbar.
+pub fn bar(s: State, mut v: ui.View<Msg>) {
+    if s.review == "" { return }
+    let k = s.look
+    let done: u64 = 0
+    for p in s.steps { if p.stage is .Ready | .Failed { done += 1 } }
+    let count = if s.state is .Some(state) { match state.repositories { .Some(r) => r.len(), .None => state.pull_requests.len() } } else { 0 }
+    let label = if s.doing == "load" { "Loading $done of ${std.num.max(s.steps.len(), count)}" } else if s.failed.len() > 0 { "Couldn't load" } else if count == 1 { "1 repository" } else { "$count repositories" }
+    branchline.kit.pill(mut v, k, "repos", label, false, .Show(.Load))
+    let ready = s.why_not() == ""
+    let paused = s.state is .Some(state) && state.operation is .Some(op) && op.state == .Paused
+    if ready { branchline.kit.pill(mut v, k, "publish", "Publish", false, .Show(.Publish)) }
+    if ready { branchline.kit.pill(mut v, k, "approve", "Approve", false, .Show(.Approve)) }
+    if ready { branchline.kit.pill(mut v, k, "merge", if s.doing == "run" { "Merging" } else if paused { "Resume" } else { "Merge" }, true, .Show(if paused && s.state is .Some(state) && state.operation is .Some(op) && op.action == .Approve { .Approve } else { .Merge })) }
+}
+
+priv fn foot(mut v: ui.View<Msg>, s: State, body: |mut ui.View<Msg>| -> ()) {
+    v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.space()
+        body(mut v)
+    }
+}
+
+priv fn request_row(mut v: ui.View<Msg>, s: State, p: branchline.remote.PullRequest, ix: u64) {
+    let quiet = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, s.look.text_quiet)
+    v.col_ix(ix, ui.Box { gap: 2.0 }) { mut v =>
+        v.button_styled("title", p.title, link(mut v, s), .Url(p.url.clone()))
+        let draft = if p.draft { ", draft" } else { "" }
+        v.text("about", "${if p.repository.relative_path == "." { p.repository.repo_slug } else { p.repository.relative_path }}  #${p.id}  ${p.author.name}$draft", quiet)
+        if p.unsupported_reason is .Some(why) { bad(mut v, s, "why", why) }
+    }
+}
+
+priv fn requests(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    if s.settings.bitbucket_connection_id is .None || s.settings.repositories.len() == 0 {
+        words(mut v, s, "none", "Choose a Bitbucket account and this project's repositories to see its pull requests.")
+        foot(mut v, s) { mut v => branchline.kit.button(mut v, k, "set", "Set up Bitbucket", .Primary, true, .Show(.Project)) }
+        return
+    }
+    v.row("filters", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        branchline.kit.pill(mut v, k, "all", "All open", s.filter == .All, .Filter(.All))
+        branchline.kit.pill(mut v, k, "mine", "Needs my review", s.filter == .Reviewer, .Filter(.Reviewer))
+        branchline.kit.pill(mut v, k, "me", "Created by me", s.filter == .Author, .Filter(.Author))
+        v.space()
+        v.text("busy", if s.doing == "list" { "Checking Bitbucket" } else if s.doing == "open" { "Opening" } else { "" }, branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet))
+        branchline.kit.icon_button(mut v, k, "again", "arrow.clockwise", "Check again", false, .List)
+    }
+    let shown: Vec<branchline.inbox.Group> = if s.inboxes.get_view(s.project) is .Some(i) && i.is_current(s.settings) { branchline.inbox.groups(i.shown(s.filter)) } else { [] }
+    v.scroll("groups", ui.Box { h: .Fixed(440.0), gap: 8.0 }) { mut v =>
+        for i in 0..shown.len() { group(mut v, s, shown[i], i) }
+        if shown.len() == 0 { words(mut v, s, "empty", if s.doing == "list" { "Looking for pull requests" } else { "No open pull requests here" }) }
+    }
+    if s.problem.len() > 0 { bad(mut v, s, "problem", s.problem) }
+    foot(mut v, s) { mut v =>
+        branchline.kit.button(mut v, k, "set", "Accounts and repositories", .Quiet, true, .Show(.Project))
+        branchline.kit.button(mut v, k, "close", "Close", .Plain, true, .Close)
+    }
+}
+
+priv fn group(mut v: ui.View<Msg>, s: State, g: branchline.inbox.Group, ix: u64) {
+    let st = row_style(mut v, s)
+    let start = g.starter()
+    v.col_ix(ix, ui.Box { w: .Fill, gap: 8.0, style: st }) { mut v =>
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("pair", "${g.source}  \u{2192}  ${g.target}", .Fill, .Fixed(18.0), branchline.kit.ink(mut v, 12.0, ui.FACE_MONO, s.look.text_default))
+            branchline.kit.button(mut v, s.look, "open", "Review branch", .Primary, start is .Some(_) && s.doing.len() == 0, .Open(start ?? branchline.inbox.Ref { folder: "", id: 0 }))
+        }
+        for i in 0..g.requests.len() { request_row(mut v, s, g.requests[i], i) }
+    }
+}
+
+priv fn mapping_row(mut v: ui.View<Msg>, s: State, i: u64) {
+    let m = s.edit.repositories[i]
+    v.row_at("m", i, ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+        branchline.kit.field(mut v, s.look, "folder", "Folder, or . for the main one", m.relative_path, { move t => .Folder { at: i, text: move t } })
+        branchline.kit.field(mut v, s.look, "space", "Workspace", m.workspace, { move t => .Workspace { at: i, text: move t } })
+        branchline.kit.field(mut v, s.look, "slug", "Repository", m.repo_slug, { move t => .Slug { at: i, text: move t } })
+        branchline.kit.icon_button(mut v, s.look, "drop", "minus.circle", "Remove", false, .Remove(i))
+    }
+}
+
+priv fn account_choice(mut v: ui.View<Msg>, s: State, kind: branchline.remote.Provider) {
+    let k = s.look
+    let now = if kind == .Jira { s.edit.jira_connection_id.clone() } else { s.edit.bitbucket_connection_id.clone() }
+    v.row(if kind == .Jira { "jira" } else { "bitbucket" }, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("name", if kind == .Jira { "Jira" } else { "Bitbucket" }, .Fixed(80.0), .Fixed(17.0), branchline.kit.ink(mut v, 12.5, ui.FACE_MEDIUM, k.text_default))
+        branchline.kit.pill(mut v, k, "none", "None", now is .None, .Account { kind, id: .None })
+        for i in 0..s.accounts.len() {
+            let a = s.accounts[i]
+            if a.kind != kind { continue }
+            branchline.kit.pill(mut v, k, "a$i", "${if a.label.len() > 0 { a.label } else { a.display_name }}${if a.connected { "" } else { " (disconnected)" }}", now == .Some(a.id.clone()), .Account { kind, id: .Some(a.id.clone()) })
+        }
+    }
+}
+
+priv fn project(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    words(mut v, s, "about", "Choose the accounts this project uses, and which Bitbucket repository each folder is.")
+    account_choice(mut v, s, .Bitbucket)
+    account_choice(mut v, s, .Jira)
+    v.row("acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        branchline.kit.button(mut v, k, "find", if s.doing == "discover" { "Looking" } else { "Find repositories" }, .Plain, s.doing.len() == 0, .Discover)
+        branchline.kit.button(mut v, k, "add", "Add one", .Quiet, true, .AddMapping)
+        v.space()
+        branchline.kit.button(mut v, k, "accounts", "Manage accounts", .Quiet, true, .Accounts)
+    }
+    v.scroll("maps", ui.Box { h: .Fixed(std.num.clamp(s.edit.repositories.len().to_f32() * 38.0, 10.0, 300.0)), gap: 6.0 }) { mut v => for i in 0..s.edit.repositories.len() { mapping_row(mut v, s, i) } }
+    if s.edit.repositories.len() > 1 { branchline.kit.check(mut v, k, "pointers", "Update submodule pointers when merging. You review the pointer change before the parent merges.", s.edit.update_submodule_pointers, .Pointers) }
+    if s.result.len() > 0 { words(mut v, s, "result", s.result) }
+    if s.problem.len() > 0 { bad(mut v, s, "problem", s.problem) }
+    foot(mut v, s) { mut v =>
+        branchline.kit.button(mut v, k, "cancel", "Cancel", .Quiet, true, .Close)
+        branchline.kit.button(mut v, k, "save", "Save", .Primary, s.doing.len() == 0 && s.edit != s.settings, .SaveProject)
+    }
+}
+
+priv fn repositories(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    let rows: Vec<branchline.remote.BranchRow> = if s.state is .Some(state) { state.repositories.clone() ?? [] } else { [] }
+    v.scroll("rows", ui.Box { h: .Fixed(std.num.clamp(rows.len().to_f32() * 48.0, 48.0, 430.0)), gap: 6.0 }) { mut v => for i in 0..rows.len() { load_row(mut v, s, rows[i], i) } }
+    if s.failed.len() > 0 { bad(mut v, s, "failed", s.failed) }
+    foot(mut v, s) { mut v =>
+        branchline.kit.button(mut v, k, "again", if s.doing == "load" { "Loading" } else { "Refresh" }, .Plain, s.doing.len() == 0, .Refresh)
+        branchline.kit.button(mut v, k, "close", "Close", .Primary, true, .Close)
+    }
+}
+
+priv fn load_row(mut v: ui.View<Msg>, s: State, r: branchline.remote.BranchRow, i: u64) {
+    let k = s.look
+    let folder = r.repository.relative_path
+    let stage: Option<branchline.branches.Stage> = for p in s.steps { if p.repository.relative_path == folder { break .Some(p.stage) } } else { .None }
+    let live = if s.doing == "load" { match stage { .Some(.Queued) => "Waiting", .Some(.Checking) => "Checking", .Some(.Files) => "Loading files", _ => "" } } else { "" }
+    let word = if live.len() > 0 { live } else { match r.status { .PullRequest => "Pull request #${r.pr_id ?? 0}", .Changes => "Changes, no pull request yet", .NoChanges => "No changes", .MissingBranch => "The branch isn't here", .Unavailable => "Couldn't be read" } }
+    v.col_ix(i, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("name", name_of(folder), .Fill, .Fixed(18.0), branchline.kit.ink(mut v, 12.5, ui.FACE_MEDIUM, k.text_primary))
+            let url = if s.state is .Some(state) { for p in state.pull_requests { if p.repository.relative_path == folder { break p.url.clone() } } else { "" } } else { "" }
+            if url.len() > 0 { v.button_styled("pr", word, link(mut v, s), .Url(url)) } else { v.text("word", word, branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.text_muted)) }
+        }
+        if r.error is .Some(e) { bad(mut v, s, "error", e) }
+    }
+}
+
+priv fn delivery(mut v: ui.View<Msg>, s: State, i: branchline.publish.Item, ix: u64) {
+    let k = s.look
+    let st = row_style(mut v, s)
+    let quiet = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet)
+    let free = s.doing.len() == 0
+    v.col_ix(ix, ui.Box { w: .Fill, gap: 5.0, style: st }) { mut v =>
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("where", "${i.path}, ${branchline.app.line_label(i.line_start, i.line_end)}${if i.side == .Deletions { " of the original" } else { "" }}", .Fill, .Fixed(17.0), branchline.kit.ink(mut v, 12.0, ui.FACE_MEDIUM, k.text_default))
+            v.text("to", if i.creates_pr { "Opens a pull request" } else { "${i.folder} #${i.pr_id ?? 0}" }, quiet)
+        }
+        v.text_box("body", i.body, .Fill, .Hug, branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_primary))
+        let what = match i.action { .Create => "New comment", .Update => "Edited", .Delete => "Will be deleted", .Resolve => "Will be resolved", .Reopen => "Will be reopened" }
+        let (word, warn) = match i.state { .Unknown => ("Nobody knows whether this arrived. Check Bitbucket before trying again.", true), .Conflict => ("Changed both here and in Bitbucket", true), .Failed => ("Publishing failed", true), .Sending => ("Sending", false), _ => (what, false) }
+        v.text("state", word, branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, if warn { k.warning_text } else { k.text_quiet }))
+        if i.error is .Some(e) { bad(mut v, s, "error", e) }
+        if i.state == .Conflict {
+            if i.remote is .Some(r) { v.text_box("theirs", if r.deleted { "Deleted in Bitbucket" } else { "In Bitbucket: ${r.body}" }, .Fill, .Hug, quiet) }
+            v.row("choose", ui.Box { gap: 8.0 }) { mut v =>
+                branchline.kit.button(mut v, k, "mine", "Keep mine", .Plain, free, .Keep { comment: i.comment_id.clone(), keep: .Local })
+                branchline.kit.button(mut v, k, "theirs", "Use Bitbucket's", .Plain, free, .Keep { comment: i.comment_id.clone(), keep: .Remote })
+            }
+        }
+        if i.state == .Unknown { unknown(mut v, s, i.comment_id) }
+    }
+}
+
+priv fn unknown(mut v: ui.View<Msg>, s: State, id: str) {
+    let k = s.look
+    let free = s.doing.len() == 0
+    let typed = s.ids.get_cloned(id) ?? ""
+    v.row("link", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        branchline.kit.field(mut v, k, "id", "Its comment number in Bitbucket", typed, { move t => .Id { comment: id.clone(), text: move t } })
+        branchline.kit.button(mut v, k, "go", "It arrived: link it", .Plain, free && (std.num.parse_u64(typed.trim()) ?? 0) > 0, .Link(id.clone()))
+    }
+    v.row("retry", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        branchline.kit.check(mut v, k, "sure", "I looked in Bitbucket and it isn't there", s.sure.contains(id), .Sure(id.clone()))
+        branchline.kit.button(mut v, k, "go", "Allow another try", .Plain, free && s.sure.contains(id), .Retry(id.clone()))
+    }
+}
+
+priv fn publish(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    words(mut v, s, "about", "Each comment goes to its own file and lines in Bitbucket. Repositories without a pull request get one.")
+    let empty: Vec<branchline.publish.Item> = []
+    let items = if s.preview is .Some(p) { p.items.clone() } else { empty }
+    if items.len() > 0 { v.scroll("items", ui.Box { h: .Fixed(std.num.clamp(items.len().to_f32() * 96.0, 110.0, 400.0)), gap: 8.0 }) { mut v => for i in 0..items.len() { delivery(mut v, s, items[i], i) } } }
+    else if s.doing.len() == 0 && s.result.len() == 0 { words(mut v, s, "none", "Everything is already in Bitbucket.") }
+    if s.preview is .Some(p) { for i in 0..p.blockers.len() { bad(mut v, s, "b$i", p.blockers[i]) } }
+    if s.result.len() > 0 { v.text_box("result", s.result, .Fill, .Hug, branchline.kit.ink(mut v, 12.5, ui.FACE_MEDIUM, k.success_strong)) }
+    if s.problem.len() > 0 { bad(mut v, s, "problem", s.problem) }
+    branchline.kit.check(mut v, k, "request", "Also request changes. This replaces your approval.", s.request, .Request)
+    let sendable = s.preview is .Some(p) && branchline.closed.can_publish(p.blockers, [i.state for i in p.items])
+    foot(mut v, s) { mut v =>
+        if s.doing == "publish" { branchline.kit.button(mut v, k, "stop", if s.stopping { "Stopping" } else { "Stop" }, .Quiet, !s.stopping, .Stop) }
+        branchline.kit.button(mut v, k, "again", if s.doing == "compare" { "Checking Bitbucket" } else { "Check again" }, .Quiet, s.doing.len() == 0, .Compare)
+        branchline.kit.button(mut v, k, "close", "Close", .Plain, s.doing != "publish", .Close)
+        branchline.kit.button(mut v, k, "go", if s.doing == "publish" { "Publishing" } else if s.request { "Publish and request changes" } else { "Publish" }, .Primary, sendable && s.doing.len() == 0, .Publish)
+    }
+}
+
+/// The rows of the approve and merge dialogs, from the fresh check when there is one.
+priv fn State.rows(s: State) -> Vec<branchline.remote.BranchRow> { if s.state is .Some(state) { state.repositories.clone() ?? [] } else { [] } }
+
+priv fn merge_row(mut v: ui.View<Msg>, s: State, r: branchline.remote.BranchRow, act: branchline.remote.Act, i: u64) {
+    let k = s.look
+    let .Some(state) = s.state else { return }
+    let pr: Option<branchline.remote.PullRequest> = for p in state.pull_requests { if p.repository.relative_path == r.repository.relative_path { break .Some(p.clone()) } } else { .None }
+    let op: Option<branchline.remote.Operation> = if state.operation is .Some(o) && o.action == act { .Some(o.clone()) } else { .None }
+    let item: Option<branchline.remote.MergeItem> = if op is .Some(o) && pr is .Some(p) { for x in o.items { if x.pr_key == p.key() { break .Some(x.clone()) } } else { .None } } else { .None }
+    let stage = branchline.merge.describe(r, pr, item, op, act, s.doing == "check", s.doing == "run")
+    let ink = match stage.tone { .Active => k.link, .Complete => k.success_strong, .Warning => k.warning_text, .Waiting => k.text_quiet }
+    let symbol = match stage.icon { .Spinner => "circle.dotted", .Check => "checkmark.circle.fill", .Skip => "forward.end", .Warning => "exclamationmark.triangle", .Pause => "pause.circle", .Circle => "circle", .Pr => "arrow.triangle.pull" }
+    v.col_ix(i, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+            branchline.kit.symbol(mut v, "icon", symbol, 13.0, ink)
+            v.text_box("name", name_of(r.repository.relative_path), .Fill, .Fixed(18.0), branchline.kit.ink(mut v, 12.5, ui.FACE_MEDIUM, k.text_primary))
+            if pr is .Some(p) { v.button_styled("pr", "#${p.id}", link(mut v, s), .Url(p.url.clone())) }
+            v.text("stage", stage.label, branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, ink))
+            if stage.cleanup is .Some(c) { v.text("branch", match c { .Deleted => "branch deleted", .Retained => "branch kept", .Unknown => "branch unconfirmed", .Sending | .Checking => "deleting branch", _ => "" }, branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet)) }
+        }
+        if stage.detail.len() > 0 { words(mut v, s, "detail", stage.detail) }
+        if stage.error is .Some(e) { bad(mut v, s, "error", e) }
+        if item is .Some(x) && x.pointer_state == .Some(.Review) { words(mut v, s, "pointer", "The pointer change is ready. Look at it in the diff, then resume.") }
+    }
+}
+
+priv fn operate(mut v: ui.View<Msg>, s: State, act: branchline.remote.Act) {
+    let k = s.look
+    words(mut v, s, "about", if act == .Approve { "Approves every pull request on this branch as you. Repositories with changes but no pull request get one." } else { "Every pull request must merge before any branch is deleted. Progress is saved, so you can resume if something stops it." })
+    let rows = s.rows()
+    v.scroll("rows", ui.Box { h: .Fixed(std.num.clamp(rows.len().to_f32() * 34.0, 40.0, 400.0)), gap: 8.0 }) { mut v => for i in 0..rows.len() { merge_row(mut v, s, rows[i], act, i) } }
+    if s.plan is .Some(p) {
+        for i in 0..p.warnings.len() { words(mut v, s, "w$i", p.warnings[i]) }
+        for i in 0..p.blockers.len() { bad(mut v, s, "b$i", p.blockers[i]) }
+    }
+    if act == .Merge { words(mut v, s, "pointers", if s.settings.update_submodule_pointers { "Submodule pointers are updated once the submodules have merged." } else { "Submodule pointers are left alone." }) }
+    if s.state is .Some(state) && state.operation is .Some(o) && o.action == act && o.error is .Some(e) { bad(mut v, s, "stopped", e) }
+    if s.problem.len() > 0 { bad(mut v, s, "problem", s.problem) }
+    let fresh: Option<branchline.closed.Preview> = if s.plan is .Some(p) { .Some(branchline.closed.Preview { requests: p.pull_requests.clone(), rows: rows.clone(), blockers: p.blockers.clone() }) } else { .None }
+    let offer = if s.state is .Some(state) { Option<branchline.closed.Offer>.Some(branchline.closed.offer(state, act, fresh)) } else { Option<branchline.closed.Offer>.None }
+    foot(mut v, s) { mut v => operate_foot(mut v, s, act, offer) }
+}
+
+priv fn operate_foot(mut v: ui.View<Msg>, s: State, act: branchline.remote.Act, offer: Option<branchline.closed.Offer>) {
+    let k = s.look
+    let free = s.doing.len() == 0
+    if s.doing == "run" { branchline.kit.button(mut v, k, "stop", if s.stopping { "Stopping" } else { "Stop" }, .Quiet, !s.stopping, .Stop) }
+    branchline.kit.button(mut v, k, "close", "Close", .Plain, s.doing != "run", .Close)
+    let .Some(o) = offer else { return }
+    if act == .Merge && o.ready_to_finish { branchline.kit.button(mut v, k, "end", "Finish review", .Primary, free, .Finish); return }
+    if act == .Approve && o.approved { branchline.kit.button(mut v, k, "end", "Approved", .Primary, false, .Close); return }
+    let label = if s.doing == "check" { "Checking" } else if s.doing == "run" { "Working" } else if o.resume { "Resume" } else if act == .Approve { "Approve" } else { "Approve, merge and delete branches" }
+    branchline.kit.button(mut v, k, "go", label, .Primary, free && (if act == .Approve { o.can_approve } else { o.can_merge }), .Run)
+}
+
+priv fn cleanup(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    words(mut v, s, "about", "Bitbucket reviews whose pull requests are all closed can go. This removes them and their comments from Branchline only.")
+    let finished: u64 = 0
+    for c in s.checks { if c.verdict == .Finished && !s.kept.contains(c.review) { finished += 1 } }
+    v.scroll("rows", ui.Box { h: .Fixed(std.num.clamp(s.checks.len().to_f32() * 46.0, 40.0, 400.0)), gap: 6.0 }) { mut v =>
+        for i in 0..s.checks.len() { verdict(mut v, s, s.checks[i], i) }
+        if s.checks.len() == 0 { words(mut v, s, "none", if s.doing == "closed" { "Checking Bitbucket" } else { "This project has no Bitbucket reviews." }) }
+    }
+    if s.problem.len() > 0 { bad(mut v, s, "problem", s.problem) }
+    foot(mut v, s) { mut v =>
+        branchline.kit.button(mut v, k, "again", "Check again", .Quiet, s.doing.len() == 0, .Check)
+        branchline.kit.button(mut v, k, "close", "Close", .Plain, true, .Close)
+        branchline.kit.button(mut v, k, "go", if finished == 1 { "Remove 1 review" } else { "Remove $finished reviews" }, .Danger, finished > 0, .ClearAway)
+    }
+}
+
+priv fn verdict(mut v: ui.View<Msg>, s: State, c: branchline.closed.Check, i: u64) {
+    v.col_ix(i, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        if c.verdict == .Finished { branchline.kit.check(mut v, s.look, "take", c.name, !s.kept.contains(c.review), .Spare(c.review.clone())) }
+        else { v.text("name", c.name, branchline.kit.ink(mut v, 12.5, ui.FACE_MEDIUM, s.look.text_secondary)) }
+        let lost = if c.unpublished == 1 { "1 comment here was never published and will be deleted." } else if c.unpublished > 1 { "${c.unpublished} comments here were never published and will be deleted." } else { "" }
+        if c.verdict == .Finished { if lost.len() > 0 { bad(mut v, s, "lost", lost) } } else { words(mut v, s, "why", if c.reason.len() > 0 { c.reason } else { "Still open" }) }
+    }
+}
+
+/// Draws the open dialog.
+pub fn overlay(s: State, mut v: ui.View<Msg>) {
+    let k = s.look
+    match s.sheet {
+        .None => ()
+        .Requests => branchline.kit.dialog(mut v, k, "requests", "Pull requests", 720.0, .Close) { mut v => requests(mut v, s) }
+        .Project => branchline.kit.dialog(mut v, k, "links", "Accounts and repositories", 720.0, .Close) { mut v => project(mut v, s) }
+        .Load => branchline.kit.dialog(mut v, k, "load", "Repositories in this review", 640.0, .Close) { mut v => repositories(mut v, s) }
+        .Publish => branchline.kit.dialog(mut v, k, "publish", "Publish feedback", 680.0, .Close) { mut v => publish(mut v, s) }
+        .Approve => branchline.kit.dialog(mut v, k, "approve", "Approve", 640.0, .Close) { mut v => operate(mut v, s, .Approve) }
+        .Merge => branchline.kit.dialog(mut v, k, "merge", "Approve and merge", 640.0, .Close) { mut v => operate(mut v, s, .Merge) }
+        .Cleanup => branchline.kit.dialog(mut v, k, "cleanup", "Clean up finished reviews", 600.0, .Close) { mut v => cleanup(mut v, s) }
+        .Done => branchline.kit.dialog(mut v, k, "done", "Merged", 460.0, .Close) { mut v =>
+            words(mut v, s, "words", "Every pull request is merged and its branches are deleted. The review has been put away.")
+            foot(mut v, s) { mut v => branchline.kit.button(mut v, k, "close", "Done", .Primary, true, .Close) }
+        }
+    }
+}

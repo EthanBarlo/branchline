@@ -1,0 +1,128 @@
+/// Runs what the window asks of Bitbucket and Atlassian accounts, on worker threads. Each errand
+/// ends in one answer; long ones also `tell` how they are getting on. Everything that touches a
+/// review's saved state must run on one thread, in order: each errand starts from what the last left.
+namespace branchline.errands
+
+/// Everything an errand on Bitbucket reaches for.
+pub bundle Reach = { branchline.remote.Bitbucket, branchline.remote.Keeper, branchline.pointers.Pointers, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random }
+
+priv fn known(details: branchline.integrations.Integrations, reviews: Vec<branchline.store.Review>) -> Vec<branchline.inbox.Known> {
+    let out: Vec<branchline.inbox.Known> = []
+    for r in reviews { if details.review(r.id) is .Some(state) { out.push(branchline.inbox.Known { review: r.clone(), state: state.clone() }) } }
+    out
+}
+
+/// Checks reviews one after another in groups of four. One without saved details can't be judged.
+priv fn verdicts(details: branchline.integrations.Integrations, reviews: Vec<branchline.store.Review>, automatic: bool, stop: std.sync.Atomic<bool>) -> Vec<branchline.closed.Check> needs { branchline.remote.Bitbucket, std.tasks.Tasks } {
+    let out = branchline.closed.check_all(known(details, reviews), automatic, stop)
+    for r in reviews { if details.review(r.id) is .None { out.push(branchline.closed.summary(r, .None)) } }
+    out
+}
+
+/// The review as saved now, for work that must not start from an older copy.
+priv fn state_of(details: branchline.integrations.Integrations, id: str) -> branchline.remote.ReviewState fails { branchline.remote.Failure } {
+    match details.review(id) { .Some(s) => s.clone(), .None => fail branchline.remote.Failure.new("This review has lost its Bitbucket details. Open it again from Pull requests.") }
+}
+
+/// Runs a Bitbucket errand. Blocks. `.None` means there is nothing to tell the window.
+pub fn run(ask: branchline.cloud.Ask, details: branchline.integrations.Integrations, stop: std.sync.Atomic<bool>, tell: (move branchline.cloud.Answer) -> ()) -> Option<branchline.cloud.Answer> needs { Reach } {
+    let about = match ask {
+        .Discover { project, .. } | .SaveProject { project, .. } | .List { project, .. } | .Open { project, .. } => project.clone()
+        .Refresh(w) | .Compare(w) => w.review.id.clone()
+        .Publish { work, .. } | .Settle { work, .. } | .Choose { work, .. } | .Delivered { work, .. } | .Check { work, .. } | .Run { work, .. } => work.review.id.clone()
+        .Put { review, .. } | .KeepDeleted { review, .. } => review.clone()
+        .Place { review, .. } => review.id.clone()
+        .Forget(id) => id.clone()
+        .ForgetProject { project, .. } => project.clone()
+        .Closed { .. } | .OpenUrl(_) => ""
+    }
+    try { attempt(ask, details, stop, tell)? } catch { e => .Some(.Failed { about, text: e.message.clone() }) }
+}
+
+priv fn attempt(ask: branchline.cloud.Ask, details: branchline.integrations.Integrations, stop: std.sync.Atomic<bool>, tell: (move branchline.cloud.Answer) -> ()) -> Option<branchline.cloud.Answer> needs { Reach } fails { branchline.remote.Failure } {
+    match ask {
+        .Discover { project, path } => .Some(.Mappings { project: project.clone(), found: branchline.mapping.discover(path)? })
+        .SaveProject { project, settings } => { details.set_project(project, settings)?; .Some(.Settings { project: project.clone(), settings: details.project(project) }) }
+        .List { project, settings, me } => .Some(.Listed { project: project.clone(), inbox: branchline.inbox.read(settings, me, stop)? })
+        .Open { project, settings, refs, reviews } => .Some(.Opened { project: project.clone(), opened: branchline.inbox.open(settings, refs, known(details, reviews))? })
+        .Refresh(w) => .Some(refresh(w, details, stop, tell)?)
+        .Put { review, state } => { details.set_review(review, state)?; .None }
+        .Place { review, snap } => {
+            let b = branchline.remote.Book.new(review.id, state_of(details, review.id)?)
+            defer branchline.remote.Book.drop(move b)
+            b.change({ mut s => { let _ = branchline.publish.capture(mut s, review, snap) } })?
+            .None
+        }
+        .KeepDeleted { review, comment } => {
+            let b = branchline.remote.Book.new(review, state_of(details, review)?)
+            defer branchline.remote.Book.drop(move b)
+            b.change({ mut s => branchline.publish.keep_deleted(mut s, comment) })?
+            .None
+        }
+        .Compare(w) => {
+            let b = branchline.remote.Book.new(w.review.id, state_of(details, w.review.id)?)
+            defer branchline.remote.Book.drop(move b)
+            .Some(.Compared { review: w.review.id.clone(), preview: branchline.publish.preview(b, w.review, w.snap, w.who, { => stop.load(.Acquire) })? })
+        }
+        .Publish { work: w, request } => {
+            let b = branchline.remote.Book.new(w.review.id, state_of(details, w.review.id)?)
+            defer branchline.remote.Book.drop(move b)
+            .Some(.Published { review: w.review.id.clone(), outcome: branchline.publish.publish(b, w.review, w.settings, w.snap, w.who, request, { => stop.load(.Acquire) })? })
+        }
+        .Settle { work: w, edits } => {
+            let b = branchline.remote.Book.new(w.review.id, state_of(details, w.review.id)?)
+            defer branchline.remote.Book.drop(move b)
+            branchline.publish.settle(b, w.review, edits)?
+            .None
+        }
+        .Choose { work: w, comment, keep } => {
+            let b = branchline.remote.Book.new(w.review.id, state_of(details, w.review.id)?)
+            defer branchline.remote.Book.drop(move b)
+            .Some(.Edits { review: w.review.id.clone(), edits: branchline.publish.resolve_conflict(b, w.review, comment, keep)? })
+        }
+        .Delivered { work: w, comment, id } => {
+            let b = branchline.remote.Book.new(w.review.id, state_of(details, w.review.id)?)
+            defer branchline.remote.Book.drop(move b)
+            .Some(.Edits { review: w.review.id.clone(), edits: branchline.publish.settle_unknown(b, w.review, w.who, comment, id, { => stop.load(.Acquire) })? })
+        }
+        .Check { work: w, act } => {
+            let b = branchline.remote.Book.new(w.review.id, state_of(details, w.review.id)?)
+            defer branchline.remote.Book.drop(move b)
+            .Some(.Checked { review: w.review.id.clone(), act, plan: branchline.merge.preview(b, act, w.review, w.settings, w.snap, w.who, { => stop.load(.Acquire) }, { _s => () })? })
+        }
+        .Run { work: w, act } => {
+            let b = branchline.remote.Book.new(w.review.id, state_of(details, w.review.id)?)
+            defer branchline.remote.Book.drop(move b)
+            let _ = branchline.merge.run(b, act, w.review, w.settings, w.snap, w.who, { => stop.load(.Acquire) }, { _s => () })?
+            .Some(.Ran { review: w.review.id.clone() })
+        }
+        .Closed { reviews, automatic } => .Some(.Verdicts { checks: verdicts(details, reviews, automatic, stop), automatic })
+        .Forget(id) => { details.remove_review(id)?; .None }
+        .ForgetProject { project, reviews } => { details.remove_project(project, reviews)?; .None }
+        .OpenUrl(_) => .None
+    }
+}
+
+priv fn refresh(w: branchline.cloud.Work, details: branchline.integrations.Integrations, stop: std.sync.Atomic<bool>, tell: (move branchline.cloud.Answer) -> ()) -> branchline.cloud.Answer needs { Reach } fails { branchline.remote.Failure } {
+    let id = w.review.id.clone()
+    let b = branchline.remote.Book.new(id, state_of(details, id)?)
+    defer branchline.remote.Book.drop(move b)
+    branchline.branches.refresh(b, w.review, w.settings, { => stop.load(.Acquire) }, { move p => tell(.Progress { review: id.clone(), news: move p }) })?
+    // Comments edited in Bitbucket meanwhile. A review still opens when this part fails.
+    let edits = try { branchline.publish.reconcile(b, w.review, w.who, { => stop.load(.Acquire) })? } catch { _ => Vec<branchline.publish.Edit>.new() }
+    if edits.len() > 0 { tell(.Edits { review: id.clone(), edits: move edits }) }
+    .Refreshed { review: id }
+}
+
+/// Runs a Settings errand on an account, and answers why it failed, or nothing.
+pub fn account(ask: branchline.settings.Ask) -> str needs { branchline.accounts.Accounts } {
+    try {
+        match ask {
+            .Save(input) => { let _ = branchline.accounts.Accounts.save(input)? }
+            .Test(id) => { let _ = branchline.accounts.Accounts.verify(id)? }
+            .Disconnect(id) => branchline.accounts.Accounts.disconnect(id)?
+            _ => ()
+        }
+        ""
+    } catch { e => e.message.clone() }
+}

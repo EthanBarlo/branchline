@@ -111,6 +111,6 @@ test "the theme follows macOS until one is chosen" {
     s.dark = false
     s.dress()
     assert !s.look.dark && !s.git.look.dark
-    send(mut s, .Theme(.Dark))
+    send(mut s, .Settings(.Theme(.Dark)))
     assert s.look.dark && s.view.look.dark
 }
