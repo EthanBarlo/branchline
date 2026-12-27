@@ -1,0 +1,692 @@
+namespace branchline.store
+
+priv const T0: str = "2026-01-01T00:00:00.000Z"
+priv const UUID: str = "147f6095-a9df-4f65-8133-c2f22206c4e5"
+
+priv fn uuid(n: u64) -> str {
+    let tail = "${1_000_000_000_000 + n}"
+    "147f6095-a9df-4f65-8133-${tail[1..13]}"
+}
+
+priv fn mark(file_id: str, version: str) -> FileMark { FileMark { file_id: file_id.clone(), fingerprint: version.clone() } }
+
+/// One project `p` with the saved review `r`.
+priv fn sample() -> State {
+    let s = State {}
+    let _ = try add_project(mut s, "p", "/example/mono", .None, .None, T0)
+    let _ = try add_review(mut s, "r", "p", "checkout", .Some("main"), .Some("Checkout review"), true, T0)
+    s
+}
+
+priv fn note(id: str, repo: str, path: str, start: u64, end: u64, body: str) -> Comment {
+    Comment {
+        id: id.clone(), file_id: if repo == "." { path.clone() } else { "$repo/$path" }, repo_relative_path: repo.clone(), path: path.clone(), side: .Additions
+        line_start: start, line_end: end, body: body.clone(), fingerprint: "version-a", context: "selected code", created_at: T0
+    }
+}
+
+priv fn basic(n: u64, body: str) -> Comment { note(uuid(n), "packages/api", "src/cart.ts", 1, 1, body) }
+
+priv fn key(s: State, id: str) -> str {
+    match review(s, id) {
+        .Some(r) => context_key(r)
+        .None => ""
+    }
+}
+
+priv fn get(s: State, id: str) -> Review {
+    match review(s, id) {
+        .Some(r) => r.to_owned()
+        .None => new_current(Project { id: "", name: "", repo_path: "", default_base_branch: .None, created_at: "" })
+    }
+}
+
+priv fn why(r: Result<bool, Refused>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+// ---- Projects and reviews ----
+
+test "adding a folder twice keeps the first project and its preferences" {
+    let s = State {}
+    assert add_project(mut s, "a", "/offline/alpha", .None, .Some("main"), T0)?
+    assert !add_project(mut s, "b", "/offline/alpha", .Some("Duplicate name"), .Some("other"), T0)?
+    assert add_project(mut s, "b", "/offline/beta", .Some(" Beta project "), .Some("develop"), T0)?
+    assert s.projects.len() == 2 && s.projects[0].name == "alpha" && s.projects[0].default_base_branch == .Some("main")
+    assert s.projects[1].name == "Beta project"
+}
+
+test "every project has one permanent Current review with no branches yet" {
+    let s = State {}
+    let _ = add_project(mut s, "p", "/offline/one", .None, .Some("remembered-main"), T0)?
+    let c = get(s, current_id("p"))
+    assert c.id == "current:p" && c.kind == .Current && c.name == "Current" && c.include_working_tree
+    assert c.feature_branch == "" && c.base_branch == ""
+    assert why(try remove_review(mut s, "current:p")).starts_with("Current is permanent")
+    assert add_review(mut s, "r", "p", "feature", .None, .None, true, T0)?
+    assert get(s, "r").base_branch == "remembered-main" && get(s, "r").name == "feature"
+    assert remove_project(mut s, "p")?
+    assert s == State {}
+}
+
+test "a saved review remembers its target for the next one and goes first" {
+    let s = sample()
+    assert add_review(mut s, "next", "p", "feature/next", .Some("release"), .None, false, T0)?
+    assert s.reviews[0].id == "next" && s.reviews[1].id == "r" && s.reviews[2].kind == .Current
+    assert s.projects[0].default_base_branch == .Some("release")
+    assert get(s, "r").base_branch == "main"
+    assert remove_review(mut s, "next")? && !remove_review(mut s, "next")?
+    assert s.projects.len() == 1 && s.reviews.len() == 2
+}
+
+test "refused project and review changes leave the state as it was" {
+    let s = sample()
+    let before = s.clone()
+    assert why(try add_project(mut s, "x", "", .None, .None, T0)).starts_with("Repository path")
+    assert why(try add_project(mut s, "x", "/a\0b", .None, .None, T0)).starts_with("Repository path")
+    assert why(try rename_project(mut s, "p", " ")).starts_with("Project name")
+    assert why(try set_default_target(mut s, "p", .Some(""))).starts_with("Target branch")
+    assert why(try add_review(mut s, "x", "missing", "f", .None, .None, true, T0)).contains("no longer exists")
+    assert why(try add_review(mut s, "x", "p", "", .None, .None, true, T0)).starts_with("Feature branch")
+    assert why(try add_review(mut s, "r", "p", "f", .None, .None, true, T0)).contains("already in use")
+    assert why(try remove_project(mut s, "missing")).contains("no longer exists")
+    assert s == before
+}
+
+test "renaming, targets and order change only what they name" {
+    let s = State {}
+    for id in ["a", "b", "c"] { let _ = add_project(mut s, id, "/offline/$id", .None, .None, T0)? }
+    assert rename_project(mut s, "a", " Renamed ")? && !rename_project(mut s, "a", "Renamed")?
+    assert set_default_target(mut s, "a", .Some("stable"))? && s.projects[0].default_base_branch == .Some("stable")
+    assert set_default_target(mut s, "a", .None)? && s.projects[0].default_base_branch is .None
+    assert reorder_projects(mut s, ["c", "a", "b"])? && !reorder_projects(mut s, ["c", "a", "b"])?
+    assert s.projects[0].id == "c" && s.projects[1].id == "a" && s.projects[2].id == "b"
+    let before = s.clone()
+    assert why(try reorder_projects(mut s, ["c", "a"])).contains("list changed")
+    assert why(try reorder_projects(mut s, ["c", "a", "a"])).contains("list changed")
+    assert why(try reorder_projects(mut s, ["c", "a", "missing"])).contains("list changed")
+    assert s == before
+}
+
+// ---- Current's branch pairs ----
+
+test "Current keeps feedback separately for each feature and target pair" {
+    let s = State {}
+    let _ = add_project(mut s, "p", "/offline/contexts", .None, .None, T0)?
+    let id = current_id("p")
+    assert switch_context(mut s, "p", "feature-a", .Some("main"))?
+    let a = key(s, id)
+    let _ = add_comment(mut s, id, a, basic(1, "For A."))?
+    let _ = set_reviewed(mut s, id, a, [mark("f.ts", "v1")], true)?
+    let kept = get(s, id)
+    assert switch_context(mut s, "p", "feature-b", .None)?
+    assert get(s, id).base_branch == "main" && get(s, id).comments.len() == 0 && get(s, id).approvals.len() == 0
+    let _ = add_comment(mut s, id, key(s, id), basic(1, "For B."))?
+    assert set_target(mut s, "p", "release")?
+    assert get(s, id).feature_branch == "feature-b" && get(s, id).comments.len() == 0
+    assert s.projects[0].default_base_branch == .Some("release")
+    assert switch_context(mut s, "p", "feature-a", .Some("main"))?
+    assert get(s, id).comments == kept.comments && get(s, id).approvals == kept.approvals
+    assert !get(s, id).current_contexts.contains(a) && get(s, id).current_contexts.len() == 3
+    assert !switch_context(mut s, "p", "feature-a", .None)?
+    assert parse(std.json.encode(s))? == s
+    assert set_target(mut s, "p", "")? && get(s, id).base_branch == "" && s.projects[0].default_base_branch == .Some("main")
+    assert switch_context(mut s, "p", "", .None)? && get(s, id).feature_branch == ""
+    assert switch_context(mut s, "p", "feature-a", .Some("main"))? && get(s, id).comments == kept.comments
+}
+
+test "feedback made for another branch pair is refused" {
+    let s = State {}
+    let _ = add_project(mut s, "p", "/offline/race", .None, .None, T0)?
+    let id = current_id("p")
+    let _ = switch_context(mut s, "p", "feature-a", .Some("main"))?
+    let a = key(s, id)
+    let _ = add_comment(mut s, id, a, basic(1, "First."))?
+    let _ = switch_context(mut s, "p", "feature-b", .None)?
+    let before = s.clone()
+    assert why(try add_comment(mut s, id, a, basic(2, "Late."))).contains("context changed")
+    assert why(try edit_comment(mut s, id, a, uuid(1), "Late.")).contains("context changed")
+    assert why(try set_resolved(mut s, id, a, uuid(1), true)).contains("context changed")
+    assert why(try delete_comment(mut s, id, a, uuid(1))).contains("context changed")
+    assert why(try set_reviewed(mut s, id, a, [mark("f", "v")], true)).contains("context changed")
+    assert why(try reconcile(mut s, id, a, [], [])).contains("context changed")
+    assert s == before
+}
+
+// ---- Comments ----
+
+test "adding a comment twice keeps later edits" {
+    let s = sample()
+    let k = key(s, "r")
+    let c = note(UUID, "packages/api", "src/cart.ts", 2, 4, " First. ")
+    assert add_comment(mut s, "r", k, c)? && !add_comment(mut s, "r", k, c)?
+    assert get(s, "r").comments[0].body == "First."
+    assert edit_comment(mut s, "r", k, UUID, "Latest text.")? && !edit_comment(mut s, "r", k, UUID, " Latest text. ")?
+    assert set_resolved(mut s, "r", k, UUID, true)? && !set_resolved(mut s, "r", k, UUID, true)?
+    let again = c.clone()
+    again.id = std.text.ascii_upper_str(UUID)
+    assert !add_comment(mut s, "r", k, again)?
+    assert get(s, "r").comments.len() == 1 && get(s, "r").comments[0].body == "Latest text." && get(s, "r").comments[0].resolved
+    assert set_resolved(mut s, "r", k, UUID, false)? && !get(s, "r").comments[0].resolved
+    assert delete_comment(mut s, "r", k, UUID)? && !delete_comment(mut s, "r", k, UUID)?
+    assert get(s, "r").comments.len() == 0
+}
+
+test "a comment id can't move to different code" {
+    let s = sample()
+    let k = key(s, "r")
+    let c = note(UUID, "packages/api", "src/cart.ts", 2, 4, "Text.")
+    let _ = add_comment(mut s, "r", k, c)?
+    let before = s.clone()
+    for i in 0..10 {
+        let d = c.clone()
+        match i {
+            0 => { d.file_id = "other" }
+            1 => { d.repo_relative_path = "another/module" }
+            2 => { d.path = "renamed.ts" }
+            3 => { d.fingerprint = "another-version" }
+            4 => { d.side = .Deletions }
+            5 => { d.line_start = 3 }
+            6 => { d.line_end = 5 }
+            7 => { d.context = "different" }
+            8 => { d.context_before = .Some("different") }
+            _ => { d.context_after = .Some("different") }
+        }
+        assert why(try add_comment(mut s, "r", k, d)).contains("different code")
+    }
+    assert s == before
+}
+
+test "invalid comments are refused" {
+    let s = sample()
+    let k = key(s, "r")
+    let before = s.clone()
+    for id in ["", "not-a-uuid", "147f6095-a9df-4f65-0133-c2f22206c4e5", "147f6095-a9df-0f65-8133-c2f22206c4e5", "147f6095-a9df-4f65-8133-c2f22206c4e5\0"] {
+        assert why(try add_comment(mut s, "r", k, note(id, ".", "a", 1, 1, "x"))).contains("valid UUID")
+    }
+    assert why(try add_comment(mut s, "r", k, note(UUID, ".", "a", 0, 5, "x"))).contains("valid line")
+    assert why(try add_comment(mut s, "r", k, note(UUID, ".", "a", 5, 4, "x"))).contains("valid line")
+    assert why(try add_comment(mut s, "r", k, note(UUID, ".", "a", 1, 1, " \n\u{a0}"))).starts_with("Comment is required")
+    assert why(try add_comment(mut s, "r", k, note(UUID, ".", "", 1, 1, "x"))).starts_with("File")
+    assert why(try edit_comment(mut s, "r", k, UUID, "x")).contains("comment no longer exists")
+    assert why(try add_comment(mut s, "gone", k, note(UUID, ".", "a", 1, 1, "x"))).contains("review no longer exists")
+    assert s == before
+}
+
+test "limits count UTF-16 units and never cut a character in half" {
+    let s = sample()
+    let k = key(s, "r")
+    let c = note(UUID, ".", "a", 1, 1, std.text.repeat("😀", 25000))
+    c.context = "x${std.text.repeat("😀", 10000)}"
+    assert add_comment(mut s, "r", k, c)?
+    assert get(s, "r").comments[0].context.len() == 1 + 9999 * 4
+    assert why(try edit_comment(mut s, "r", k, UUID, std.text.repeat("😀", 25001))).starts_with("Comment is required")
+}
+
+// ---- Reviewed markers ----
+
+test "a changed file loses its marker for good, even if it changes back" {
+    let s = sample()
+    let k = key(s, "r")
+    assert set_reviewed(mut s, "r", k, [mark("a.ts", "v1"), mark("b.ts", "v1")], true)?
+    assert !reconcile(mut s, "r", k, [mark("a.ts", "v1"), mark("b.ts", "v1")], [])?
+    assert reconcile(mut s, "r", k, [mark("a.ts", "v2"), mark("b.ts", "v1")], [])?
+    assert !is_reviewed(get(s, "r"), "a.ts", "v1") && is_reviewed(get(s, "r"), "b.ts", "v1") && !is_reviewed(get(s, "r"), "b.ts", "v2")
+    assert !reconcile(mut s, "r", k, [mark("a.ts", "v1"), mark("b.ts", "v1")], [])?
+    assert !is_reviewed(get(s, "r"), "a.ts", "v1")
+    assert reconcile(mut s, "r", k, [], [])? && get(s, "r").approvals.len() == 0
+}
+
+test "an unread repository keeps only its own markers" {
+    let s = sample()
+    let k = key(s, "r")
+    let _ = set_reviewed(mut s, "r", k, [mark("root.ts", "v1"), mark("packages/api/cart.ts", "v1"), mark("packages/api-two/x.ts", "v1")], true)?
+    let root_failed: Vec<RepoRead> = [RepoRead { path: ".", unread: true }, RepoRead { path: "packages/api", unread: false }]
+    let t = s.clone()
+    assert reconcile(mut t, "r", k, [], root_failed)?
+    assert get(t, "r").approvals.len() == 2 && is_reviewed(get(t, "r"), "root.ts", "v1") && is_reviewed(get(t, "r"), "packages/api-two/x.ts", "v1")
+    let module_failed: Vec<RepoRead> = [RepoRead { path: ".", unread: false }, RepoRead { path: "packages/api", unread: true }]
+    assert reconcile(mut s, "r", k, [], module_failed)?
+    assert get(s, "r").approvals.len() == 1 && is_reviewed(get(s, "r"), "packages/api/cart.ts", "v1")
+}
+
+test "a batch is checked whole before any of it applies" {
+    let s = sample()
+    let k = key(s, "r")
+    let before = s.clone()
+    assert why(try set_reviewed(mut s, "r", k, [mark("a", "v"), mark("b", "")], true)).starts_with("File version")
+    assert why(try set_reviewed(mut s, "r", k, [mark("a", "v"), mark("a", "w")], true)).contains("conflicting versions")
+    assert why(try set_reviewed(mut s, "r", k, [], true)).contains("at least one")
+    assert s == before
+    assert set_reviewed(mut s, "r", k, [mark("a", "v"), mark("b", "w"), mark("a", "v")], true)?
+    assert get(s, "r").approvals.len() == 2
+    assert !set_reviewed(mut s, "r", k, [mark("a", "v"), mark("b", "w")], true)?
+    assert set_reviewed(mut s, "r", k, [mark("a", "v"), mark("b", "w"), mark("gone", "x")], false)?
+    assert get(s, "r").approvals.len() == 0
+}
+
+test "fingerprints equal the Electron app's" {
+    // Expected values come from Node: sha256(JSON.stringify([...])).
+    assert fingerprint(".", "src/a.ts", "src/a.ts", "100644", "1111", "100755", "2222") == "6a2bba37d7d460be0424c5f25c376cd1c2311a4ff0b90536c98767e5a63b1048"
+    assert fingerprint("packages/é", "a \"q\".ts", "b\t😀.ts", "000000", "", "100644", "2222") == "cc3130398413c162ea7662a875b2c2c664f4c72f9f201b86928febef8726ca13"
+}
+
+// ---- Copy feedback ----
+
+test "feedback groups files, orders lines, keeps ties in order and leaves out resolved comments" {
+    let s = sample()
+    let k = key(s, "r")
+    assert feedback_text(get(s, "r")) == ""
+    let _ = add_comment(mut s, "r", k, note(uuid(1), "packages/api", "src/old-cart.ts", 10, 12, "Keep this validation."))?
+    let _ = add_comment(mut s, "r", k, note(uuid(2), ".", "README.md", 7, 7, "Check this example."))?
+    let _ = add_comment(mut s, "r", k, note(uuid(3), "packages/api", "src/old-cart.ts", 2, 4, "Validate before updating.\nKeep the original behavior."))?
+    let _ = add_comment(mut s, "r", k, note(uuid(4), "packages/api", "src/old-cart.ts", 2, 2, "Handle the missing cart."))?
+    let _ = add_comment(mut s, "r", k, note(uuid(5), "packages/api", "src/old-cart.ts", 2, 4, "Keep the output stable."))?
+    let _ = add_comment(mut s, "r", k, note(uuid(6), "packages/api", "src/old-cart.ts", 10, 12, "Already fixed"))?
+    let _ = set_resolved(mut s, "r", k, uuid(6), true)?
+    assert feedback_text(get(s, "r")) == "packages/api/src/old-cart.ts:2\nHandle the missing cart.\n\npackages/api/src/old-cart.ts:2-4\nValidate before updating.\nKeep the original behavior.\n\npackages/api/src/old-cart.ts:2-4\nKeep the output stable.\n\npackages/api/src/old-cart.ts:10-12\nKeep this validation.\n\nREADME.md:7\nCheck this example."
+}
+
+test "a whole-file comment is copied without a line, and paths keep their spaces" {
+    let s = sample()
+    let k = key(s, "r")
+    let _ = add_comment(mut s, "r", k, note(uuid(1), ".", "logo.png", 0, 0, "Please keep the original logo."))?
+    assert feedback_text(get(s, "r")) == "logo.png\nPlease keep the original logo."
+    let _ = set_resolved(mut s, "r", k, uuid(1), true)?
+    let _ = add_comment(mut s, "r", k, note(uuid(2), " module ", " fílé 😀.ts ", 1, 1, " Comment “body” "))?
+    assert feedback_text(get(s, "r")) == " module / fílé 😀.ts :1\nComment “body”"
+}
+
+// ---- Settings ----
+
+test "Jira addresses are normalised or refused" {
+    for pair in [
+        (" https://jira.example.invalid/team/jira/// ", "https://jira.example.invalid/team/jira"), ("   ", ""), ("HTTP://Jira.Example.invalid:80/A", "http://jira.example.invalid/A")
+        ("https://intranet", "https://intranet"), ("https://[::1]:8080/x", "https://[::1]:8080/x"), ("https://a.b./x/", "https://a.b./x")
+    ] {
+        assert jira_base_url(pair.0)? == pair.1
+    }
+    for bad in ["javascript:alert(1)", "https://user:secret@example.invalid", "https://", "https://a?b", "https://a#b", "https://a\\b", "jira.example", "https://a_b.example", "https://-a.example", "https://a\n.example", "https://@a.example"] {
+        assert (try jira_base_url(bad)) is .Err(_)
+    }
+    let s = State {}
+    assert set_jira_url(mut s, "https://jira.example.invalid/")? && !set_jira_url(mut s, " https://jira.example.invalid ")?
+    assert set_theme(mut s, .Dark) && !set_theme(mut s, .Dark) && set_ticket_view(mut s, .Summary) && !set_ticket_view(mut s, .Summary)
+    assert parse(std.json.encode(s))? == s
+}
+
+// ---- Placement ----
+
+priv fn sides(version: str, old: str, new: str) -> Sides { Sides { fingerprint: version, old_text: old, new_text: new, no_lines: false } }
+
+priv fn on(id: str, text: str, start: u64, end: u64, side: Side) -> Comment {
+    let x = capture_context(text, start, end)
+    Comment {
+        id: id.clone(), file_id: "f", path: "f", side, line_start: start, line_end: end, body: "b", fingerprint: "first"
+        context: x.context, context_before: .Some(x.before), context_after: .Some(x.after), created_at: T0
+    }
+}
+
+priv fn bare(id: str, start: u64, end: u64, context: str) -> Comment {
+    Comment { id: id.clone(), file_id: "f", path: "f", side: .Additions, line_start: start, line_end: end, body: "b", fingerprint: "old", context: context.clone(), created_at: T0 }
+}
+
+priv fn at(m: Map<str, Option<Placement>>, id: str) -> (u64, u64) {
+    match m.get_cloned(id) ?? .None {
+        .Some(p) => (p.line_start, p.line_end)
+        .None => (0, 0)
+    }
+}
+
+test "lines added above move comments without touching what is saved" {
+    let text: str = "function example() {\n  first();\n  second();\n}\n"
+    let cs: Vec<Comment> = [on("a", text, 2, 2, .Additions), on("b", text, 3, 4, .Additions)]
+    let first = sides("first", "original\n", text)
+    let start = place(cs, first)
+    let next: str = "// inserted\n\n$text"
+    let after = follow(cs, sides("second", "original\n", next), first, start)
+    assert at(after, "a") == (4, 4) && at(after, "b") == (5, 6) && cs[0].line_start == 2
+    assert follow(cs, sides("second", "original\n", next), sides("second", "original\n", next), after) == after
+}
+
+test "replaced and deleted lines stay beside surviving code over several edits" {
+    let one: str = "start\nremove this\nchange this\nend\n"
+    let two: str = "start\nremove this\nreplacement\nend\n"
+    let three: str = "start\nreplacement\nend\n"
+    let cs: Vec<Comment> = [on("deleted", one, 2, 2, .Additions), on("edited", one, 3, 3, .Additions)]
+    let p1 = place(cs, sides("first", "o\n", one))
+    let p2 = follow(cs, sides("second", "o\n", two), sides("first", "o\n", one), p1)
+    assert at(p2, "edited") == (3, 3)
+    let p3 = follow(cs, sides("third", "o\n", three), sides("second", "o\n", two), p2)
+    assert at(p3, "deleted") == (2, 2) && at(p3, "edited") == (2, 2) && p3.len() == 2
+}
+
+test "an edited line is followed past lines added above it, and blank lines go above their run" {
+    // Both answers come from the Electron app's own code.
+    for pair in [("start\nfoo(alpha);\nend\n", "start\nbrand new\nfoo(alphas);\nend\n"), ("a\n\nb\n", "a\n\n\nb\n")] {
+        let cs: Vec<Comment> = [on("c", pair.0, 2, 2, .Additions)]
+        let first = sides("first", "o\n", pair.0)
+        assert at(follow(cs, sides("second", "o\n", pair.1), first, place(cs, first)), "c") == (3, 3)
+    }
+}
+
+test "a comment on the old side follows the old side" {
+    let old: str = "before\nremoved code\nafter\n"
+    let moved_old: str = "new base line\n$old"
+    let cs: Vec<Comment> = [on("left", old, 2, 2, .Deletions)]
+    let first = sides("first", old, "different feature\n")
+    let after = follow(cs, sides("second", moved_old, "unrelated feature changes\n"), first, place(cs, first))
+    assert after.get_cloned("left") == .Some(.Some(Placement { side: .Deletions, line_start: 3, line_end: 3 }))
+}
+
+test "after a restart the lines around a repeated snippet pick the right one" {
+    let text: str = "first function\nrepeat();\nfirst end\nsecond function\nrepeat();\nsecond end\n"
+    let now_text: str = "inserted\ninserted again\n$text"
+    let cs: Vec<Comment> = [on("r", text, 5, 5, .Additions)]
+    assert at(place(cs, sides("reopened", "o\n", now_text)), "r") == (7, 7)
+}
+
+test "after a restart an edited or deleted selection is found between its surroundings" {
+    let text: str = "before one\nbefore two\nbefore three\nold value\nafter one\nafter two\nafter three\n"
+    let cs: Vec<Comment> = [on("e", text, 4, 4, .Additions)]
+    let grown: str = "inserted\nbefore one\nbefore two\nbefore three\nnew value\nextra validation\nafter one\nafter two\nafter three\n"
+    assert at(place(cs, sides("reopened", "o\n", grown)), "e") == (5, 6)
+    let gone: str = "inserted\nbefore one\nbefore two\nbefore three\nafter one\nafter two\nafter three\n"
+    let (_, end) = at(place(cs, sides("reopened", "o\n", gone)), "e")
+    assert end == 4 || end == 5
+}
+
+test "old comments without surroundings recover by their code or stay inside the file" {
+    let cs: Vec<Comment> = [bare("legacy", 2, 2, "selected();"), bare("missing", 99, 100, "gone"), bare("brace", 1, 1, "}")]
+    let m = place(cs, sides("reopened", "original\n", "new\nnew again\nold\nselected();\n}\n"))
+    assert at(m, "legacy") == (4, 4) && at(m, "missing") == (5, 5) && at(m, "brace") == (5, 5)
+}
+
+test "a removed side falls back, and files without lines put comments at the top" {
+    let text: str = "before\nselected\nafter\n"
+    let cs: Vec<Comment> = [on("c", text, 2, 2, .Additions)]
+    assert place(cs, sides("removed", text, "")).get_cloned("c") == .Some(.Some(Placement { side: .Deletions, line_start: 2, line_end: 2 }))
+    assert place(cs, sides("empty", "", "")).get_cloned("c") == .Some(.None)
+    assert place(cs, Sides { fingerprint: "binary", old_text: text, new_text: text, no_lines: true }).get_cloned("c") == .Some(.None)
+    assert place([bare("file", 0, 0, "")], sides("other", "", "code\n")).get_cloned("file") == .Some(.None)
+}
+
+test "CRLF and a lost last line never place a comment past the end" {
+    let text: str = "first\r\nselected\r\n"
+    let cs: Vec<Comment> = [on("last", text, 2, 2, .Additions)]
+    assert cs[0].context == "selected" && cs[0].context_before == .Some("first")
+    let first = sides("first", "o\n", text)
+    assert at(follow(cs, sides("second", "o\n", "first\n"), first, place(cs, first)), "last") == (1, 1)
+}
+
+test "huge neighbouring lines are left out of the saved surroundings" {
+    let x = capture_context("${std.text.repeat("x", 25000)}\nselected\nnearby\n${std.text.repeat("y", 25000)}\n", 2, 2)
+    assert x.context == "selected" && x.before == "" && x.after == "nearby"
+}
+
+// ---- Files ----
+
+/// Everything a file can hold, with text that needs escaping.
+priv fn rich() -> State {
+    let s = sample()
+    let k = key(s, "r")
+    let c = note(uuid(1), " módulo ", "src/日本語 \"q\".ts", 2, 4, "Line one\n\ttabbed \\ “quotes” 😀 \u{2028} \u{1} done")
+    c.context_before = .Some("")
+    c.context_after = .Some("after\r\nlines")
+    let _ = try add_comment(mut s, "r", k, c)
+    let _ = try add_comment(mut s, "r", k, basic(2, "Second."))
+    let _ = try set_resolved(mut s, "r", k, uuid(2), true)
+    let _ = try set_reviewed(mut s, "r", k, [mark("日本語.ts", "v1"), mark("__proto__", "v2")], true)
+    let _ = try switch_context(mut s, "p", "feature/ü \"x\"", .Some("main"))
+    let id = current_id("p")
+    let _ = try add_comment(mut s, id, key(s, id), basic(3, "On Current."))
+    let _ = try switch_context(mut s, "p", "other", .None)
+    let _ = set_theme(mut s, .Light)
+    s
+}
+
+test "a state survives saving and opening byte for byte" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("branchline-store")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.join("a/new folder")?
+        let store = open(dir)?
+        assert store.is_new && store.damaged is .None && store.state == State {}
+        store.state = rich()
+        save(store)?
+        save(store)?
+        let again = open(dir)?
+        assert again.state == store.state && !again.is_new && again.damaged is .None
+        assert std.sys.Fs.list(dir)?.len() == 1
+        assert std.sys.Fs.stat(std.path.join(dir, FILE))?.mode & 0o777 == 0o600
+    }
+}
+
+test "damaged files are moved aside whole, reported, and never saved over" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("branchline-store")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.join("x")?
+        std.sys.Fs.make_dir_all(dir)?
+        let good = std.json.encode(rich())
+        let texts: Vec<Vec<u8>> = [std.bytes.of_str("{broken"), [], [0xFF, 0xFE, 0x00], std.bytes.of_str(good[0..good.len() / 2]), std.bytes.of_str("{\"projects\":[]}"), std.bytes.of_str("[]")]
+        let kept: Vec<str> = []
+        for text in texts {
+            std.sys.Fs.write(std.path.join(dir, FILE), text)?
+            let store = open(dir)?
+            let .Some(bad) = store.damaged else { fail Refused { message: "damage was not reported" } }
+            assert store.state == State {} && !store.is_new && bad.reason.len() > 0
+            assert std.sys.Fs.read(bad.kept_at)? == text
+            kept.push(bad.kept_at.clone())
+            save(store)?
+            assert open(dir)?.damaged is .None
+        }
+        for i in 0..texts.len() { assert std.sys.Fs.read(kept[i])? == texts[i] }
+    }
+}
+
+/// A disk on which the process dies between writing the new file and renaming it.
+priv layer DiesBeforeRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {}
+    fn remove(path: str) fails { std.sys.IoError } {}
+    ..
+}
+
+test "a crash between writing and renaming leaves the old file, and the next save works" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("branchline-store")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.join("x")?
+        let store = open(dir)?
+        store.state = sample()
+        save(store)?
+        let old = store.state.clone()
+        let _ = add_comment(mut store.state, "r", key(store.state, "r"), basic(1, "Typed just before the crash."))?
+        let crashed = provide { DiesBeforeRename } { try save(store) }
+        assert crashed is .Err(_)
+        assert std.sys.Fs.list(dir)?.len() == 2
+        let reopened = open(dir)?
+        assert reopened.state == old && reopened.damaged is .None
+        save(store)?
+        assert open(dir)?.state == store.state
+    }
+}
+
+test "a damaged file that can't be moved aside fails the opening and stays" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("branchline-store")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.join("x")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(std.path.join(dir, FILE), std.bytes.of_str("{broken"))?
+        let opened = provide { DiesBeforeRename } { (try open(dir)) is .Ok(_) }
+        assert !opened
+        assert std.sys.Fs.read_text(std.path.join(dir, FILE))? == "{broken"
+    }
+}
+
+test "a save that fails leaves the old file and no litter" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("branchline-store")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.join("x")?
+        let store = open(dir)?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "reviews.json/in the way"))?
+        assert (try save(store)) is .Err(_)
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+// ---- The Electron app's file ----
+
+priv const ELECTRON: str = r#"{
+  "projects": [
+    { "id": "one", "name": "mono", "repoPath": "/example/mono", "defaultBaseBranch": "main", "createdAt": "2026-01-01T00:00:00.000Z" },
+    { "id": "two", "name": "empty", "repoPath": "/example/empty", "defaultBaseBranch": null, "createdAt": "2026-01-02T00:00:00.000Z" }
+  ],
+  "reviews": [
+    { "id": "saved", "projectId": "one", "kind": "saved", "name": "Remote", "repoPath": "/example/mono", "baseBranch": "main", "featureBranch": "f",
+      "includeWorkingTree": false, "remote": true, "createdAt": "2026-01-03T00:00:00.000Z", "comments": [], "approvals": {} },
+    { "id": "current:one", "projectId": "one", "kind": "current", "name": "Current", "repoPath": "/example/mono", "baseBranch": "main", "featureBranch": "a",
+      "includeWorkingTree": true, "createdAt": "2026-01-01T00:00:00.000Z",
+      "comments": [ { "id": "c1", "fileId": "x.ts", "repoRelativePath": ".", "path": "x.ts", "side": "deletions", "lineStart": 3, "lineEnd": 5,
+        "body": "Caf\u00e9 \ud83d\ude00 \ud800 end", "fingerprint": "v", "context": "code", "contextBefore": "b", "createdAt": "2026-01-02T00:00:00.000Z", "resolved": true, "later": [1] } ],
+      "approvals": { "x.ts": "v" },
+      "currentContexts": { "[\"b\",\"main\"]": { "comments": [], "approvals": { "y.ts": "w" } } } },
+    { "id": "current:two", "projectId": "two", "kind": "current", "name": "Current", "repoPath": "/example/empty", "baseBranch": "", "featureBranch": "",
+      "includeWorkingTree": true, "createdAt": "2026-01-02T00:00:00.000Z", "comments": [], "approvals": {}, "currentContexts": {} }
+  ],
+  "settings": { "jiraBaseUrl": "https://jira.example.invalid", "jiraTicketView": "summary", "theme": "dark", "future": true }
+}"#
+
+test "the import reads everything and changes nothing in the Electron folder" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("branchline-store")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path = d.join("reviews.json")?
+        assert read_electron(path)? is .None
+        std.sys.Fs.write(path, std.bytes.of_str(ELECTRON))?
+        let before = std.sys.Fs.stat(path)?
+        let .Some(s) = read_electron(path)? else { fail Refused { message: "nothing imported" } }
+        let after = std.sys.Fs.stat(path)?
+        assert before.file_id() == after.file_id() && before.modified == after.modified && std.sys.Fs.read_text(path)? == ELECTRON
+        assert std.sys.Fs.list(d.path())?.len() == 1
+        assert s.projects.len() == 2 && s.reviews.len() == 3 && s.settings.theme == .Dark && s.settings.jira_ticket_view == .Summary
+        assert get(s, "saved").remote == .Some(true)
+        let c = get(s, "current:one")
+        assert c.comments[0].body == "Café 😀 \u{fffd} end" && c.comments[0].side == .Deletions && c.comments[0].resolved && c.comments[0].context_after is .None
+        assert is_reviewed(c, "x.ts", "v") && c.current_contexts.contains(key_of("b", "main"))
+        assert parse(std.json.encode(s))? == s
+        std.sys.Fs.write(path, std.bytes.of_str("{broken"))?
+        let refused = try { read_electron(path)? is .None } catch {
+            Unreadable { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert refused
+        assert std.sys.Fs.read_text(path)? == "{broken" && std.sys.Fs.list(d.path())?.len() == 1
+    }
+}
+
+priv fn swapped(from: str, to: str) -> bool {
+    assert ELECTRON.contains(from)
+    (try parse(ELECTRON.replace(from, to))) is .Err(_)
+}
+
+test "files that break the Electron app's rules are refused" {
+    assert swapped("\"projects\": [", "\"projects\": 4, \"p\": [")
+    assert swapped("\"defaultBaseBranch\": \"main\"", "\"defaultBaseBranch\": 42")
+    assert swapped("\"id\": \"two\"", "\"id\": \"one\"")
+    assert swapped("\"id\": \"current:one\"", "\"id\": \"current:other\"")
+    assert swapped("\"projectId\": \"two\"", "\"projectId\": \"missing\"")
+    assert swapped("\"kind\": \"saved\", ", "")
+    assert swapped("\"kind\": \"saved\"", "\"kind\": \"other\"")
+    assert swapped("\"name\": \"Current\", \"repoPath\": \"/example/empty\"", "\"name\": \"Other\", \"repoPath\": \"/example/empty\"")
+    assert swapped("\"lineStart\": 3", "\"lineStart\": 6")
+    assert swapped("\"lineStart\": 3", "\"lineStart\": 0")
+    assert swapped("\"lineStart\": 3", "\"lineStart\": 1.5")
+    assert swapped("\"side\": \"deletions\"", "\"side\": \"left\"")
+    assert swapped("\"approvals\": { \"x.ts\": \"v\" }", "\"approvals\": { \"x.ts\": \"\" }")
+    assert swapped("\"approvals\": { \"x.ts\": \"v\" }", "\"approvals\": []")
+    assert swapped("[\\\"b\\\",\\\"main\\\"]", "[\\\"a\\\",\\\"main\\\"]")
+    assert swapped("[\\\"b\\\",\\\"main\\\"]", "invalid")
+    assert swapped("\"theme\": \"dark\"", "\"theme\": \"auto\"")
+    assert swapped("https://jira.example.invalid", "javascript:alert(1)")
+    assert swapped("2026-01-03T00:00:00.000Z", "yesterday")
+}
+
+test "files from before projects and Current existed are brought up to date" {
+    let old: str = r#"{"reviews":[
+      {"id":"old","name":"n","repoPath":"/example/mono","baseBranch":"main","featureBranch":"f","includeWorkingTree":true,"createdAt":"2026-01-01T00:00:00.000Z","comments":[],"approvals":{" file.ts ":"v"}},
+      {"id":"other","name":"n","repoPath":"/example/mono ","baseBranch":"develop","featureBranch":"f","includeWorkingTree":true,"createdAt":"2026-01-01T00:00:00.000Z","comments":[],"approvals":{}},
+      {"id":"new","name":"n","repoPath":"/example/mono","baseBranch":"release","featureBranch":"f","includeWorkingTree":true,"createdAt":"2026-05-01T00:00:00.000Z","comments":[],"approvals":{}}]}"#
+    let s = parse(old)?
+    assert s.projects.len() == 2 && s.reviews.len() == 5 && s.settings == Settings {}
+    assert s.projects[0].name == "mono" && s.projects[0].default_base_branch == .Some("release") && s.projects[0].created_at == T0
+    assert s.reviews[0].project_id == s.projects[0].id && s.reviews[1].project_id == s.projects[1].id && s.reviews[0].kind == .Saved
+    assert is_reviewed(s.reviews[0], " file.ts ", "v") && get(s, current_id(s.projects[0].id)).base_branch == ""
+    assert parse(old)? == s && parse(std.json.encode(s))? == s
+    assert (try parse(old.replace("\"id\":\"old\"", "\"id\":\"old\",\"projectId\":\"x\""))) is .Err(_)
+}
+
+test "merging an import never replaces feedback made here" {
+    let s = State {}
+    let _ = add_project(mut s, "mine", "/example/mono", .None, .None, T0)?
+    let empty_here = s.clone()
+    assert merge(mut empty_here, parse(ELECTRON)?) == Merged { added: 2, kept: 0 }
+    assert empty_here.projects.len() == 2 && get(empty_here, "current:one").comments.len() == 1 && empty_here.settings.theme == .Dark
+    assert parse(std.json.encode(empty_here))? == empty_here
+    let once = empty_here.clone()
+    assert merge(mut empty_here, parse(ELECTRON)?).added == 0 && empty_here == once
+    let _ = switch_context(mut s, "mine", "a", .Some("main"))?
+    let _ = add_comment(mut s, "current:mine", key(s, "current:mine"), basic(1, "Mine."))?
+    let _ = set_theme(mut s, .Light)
+    assert merge(mut s, parse(ELECTRON)?) == Merged { added: 1, kept: 1 }
+    assert get(s, "current:mine").comments[0].body == "Mine." && s.projects.len() == 2 && s.settings.theme == .Light
+}
+
+test "ids and times have the Electron app's shape" {
+    provide { std.sys.Host } {
+        assert is_uuid(new_id()?) && new_id()? != new_id()?
+        assert now().len() == 24 && is_date(now())
+    }
+    provide { std.sys.Clock.Fixed } { assert now() == "1970-01-01T00:00:00.000Z" }
+}
+
+// ---- 2,000 comments and 5,000 markers ----
+
+priv fn big_state() -> State {
+    let s = sample()
+    let k = key(s, "r")
+    let marks: Vec<FileMark> = []
+    for i in 0..5000 { marks.push(mark("packages/module-${i % 40}/src/components/file-$i.ts", std.enc.hex_32(std.crypto.sha256("$i")))) }
+    let _ = try set_reviewed(mut s, "r", k, marks, true)
+    let r = review_index(s, "r") ?? 0
+    for i in 0..2000 {
+        let c = note(uuid(i), "packages/module-${i % 40}", "src/components/file-${i % 300}.ts", 1 + (i * 7919) % 900, 1 + (i * 7919) % 900, "Comment $i: handle the empty case before calling \"save\", or the last edit is lost.\nSee the note above. 😀")
+        c.context = "    const result = await save(items.filter((item) => item.ready));"
+        c.context_before = .Some("  async function submit() {\n    if (busy) return;\n    setBusy(true);")
+        c.context_after = .Some("    setBusy(false);\n    return result;\n  }")
+        s.reviews[r].comments.push(move c)
+    }
+    s
+}
+
+test "2,000 comments and 5,000 markers survive saving, opening and copying" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("branchline-store")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let store = open(d.path())?
+        store.state = big_state()
+        save(store)?
+        let again = open(d.path())?
+        assert again.state == store.state
+        let r = get(again.state, "r")
+        assert r.comments.len() == 2000 && r.approvals.len() == 5000
+        assert feedback_text(r).split("\n\n").len() == 2000
+    }
+}

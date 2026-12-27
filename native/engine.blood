@@ -1,0 +1,201 @@
+/// Reads a comparison straight from the Git object store: no `git` subprocesses, no JSON, no IPC.
+/// A comparison runs from `merge-base(base, feature)` to `feature`, as `git diff base...feature`.
+namespace branchline.engine
+
+/// Files above this size show a notice instead of a diff, as in the Electron app.
+pub const TEXT_LIMIT: u64 = 1_048_576
+/// Unchanged lines kept around each change.
+pub const CONTEXT: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Status { Added, Modified, Deleted, Renamed, TypeChanged }
+
+@derive(Copy, Eq, Show)
+pub enum RowKind { Context, Added, Removed, Gap }
+
+/// One line of a unified diff. `start..end` is a byte range in the new text, or in the old text
+/// for a removed line. A `Gap` stands for hidden unchanged lines and carries their count in `end`.
+@derive(Copy)
+pub struct Row {
+    pub kind: RowKind
+    pub old_no: u32
+    pub new_no: u32
+    pub start: u64
+    pub end: u64
+}
+
+/// One changed path, before its contents are read.
+pub struct Change {
+    pub path: str
+    pub status: Status
+    pub old_oid: Option<git.Oid>
+    pub new_oid: Option<git.Oid>
+}
+
+/// One file's diff, ready to draw.
+pub struct FileDiff {
+    pub old_text: str = ""
+    pub new_text: str = ""
+    pub rows: Vec<Row> = []
+    pub added: u64 = 0
+    pub removed: u64 = 0
+    pub binary: bool = false
+    pub too_large: bool = false
+    /// Why the file could not be read, for the user.
+    pub problem: str = ""
+}
+
+pub struct Comparison {
+    pub base: git.Oid
+    pub head: git.Oid
+    pub changes: Vec<Change>
+}
+
+priv fn status_of(k: git.diff.DeltaKind) -> Status {
+    match k {
+        .Added => .Added
+        .Deleted => .Deleted
+        .Modified => .Modified
+        .TypeChanged => .TypeChanged
+    }
+}
+
+/// Lists what `feature` changed since it left `base`. Submodule pointers are not files.
+pub fn compare(repo: git.Repo, mut store: git.object.Store, base: str, feature: str) -> Comparison needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let target = git.rev.rev_parse(repo, mut store, base)?
+    let head = git.rev.rev_parse(repo, mut store, feature)?
+    let from = git.rev.merge_base(mut store, target, head)? ?? target
+    let old_tree = store.peel_to_tree(from)?
+    let new_tree = store.peel_to_tree(head)?
+    let changes: Vec<Change> = []
+    for d in git.diff.diff_trees(mut store, .Some(old_tree), .Some(new_tree), git.diff.TreeDiffOptions.default())? {
+        if d.old_mode == 0xE000 || d.new_mode == 0xE000 { continue }
+        changes.push(Change { path: d.path.clone(), status: status_of(d.kind), old_oid: d.old_oid, new_oid: d.new_oid })
+    }
+    Comparison { base: from, head, changes }
+}
+
+/// Byte offset of each line start, with the text's length last.
+pub fn line_starts(text: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..text.len() {
+        if text[i] == '\n' && i + 1 < text.len() { out.push(i + 1) }
+    }
+    if text.len() > 0 { out.push(text.len()) }
+    out
+}
+
+/// The end of line `i` without its line break.
+priv fn line_end(text: [u8], starts: [u64], i: u64) -> u64 {
+    let e = starts[i + 1]
+    if e > starts[i] && text[e - 1] == '\n' { e -= 1 }
+    if e > starts[i] && text[e - 1] == '\r' { e -= 1 }
+    e
+}
+
+/// Diffs two texts into rows, hiding unchanged runs further than `CONTEXT` lines from a change.
+pub fn build(move old_text: Vec<u8>, move new_text: Vec<u8>) -> FileDiff {
+    if old_text.len() > TEXT_LIMIT || new_text.len() > TEXT_LIMIT { return FileDiff { too_large: true } }
+    if diff.is_binary(old_text) || diff.is_binary(new_text) { return FileDiff { binary: true } }
+    // Text that isn't UTF-8 has no lines to show, as in the Electron app.
+    let old_str = try { std.text.from_utf8(old_text)? } catch { _ => return FileDiff { binary: true } }
+    let new_str = try { std.text.from_utf8(new_text)? } catch { _ => return FileDiff { binary: true } }
+    let a = line_starts(old_str)
+    let b = line_starts(new_str)
+    let edits = diff.diff_lines(old_str, new_str)
+    let rows: Vec<Row> = Vec.with_capacity(256)
+    let added: u64 = 0
+    let removed: u64 = 0
+    for n in 0..edits.len() {
+        let e = edits[n]
+        match e.op {
+            .Equal => {
+                let head: u64 = if n == 0 { 0 } else { std.num.min(CONTEXT, e.b_len) }
+                let tail: u64 = if n + 1 == edits.len() { 0 } else { std.num.min(CONTEXT, e.b_len - head) }
+                let hidden = e.b_len - head - tail
+                for i in 0..e.b_len {
+                    if i == head && hidden > 0 {
+                        rows.push(Row { kind: .Gap, old_no: (e.a_start + i + 1).to_u32(), new_no: (e.b_start + i + 1).to_u32(), start: 0, end: hidden })
+                    }
+                    if i >= head && i < head + hidden { continue }
+                    let l = e.b_start + i
+                    rows.push(Row { kind: .Context, old_no: (e.a_start + i + 1).to_u32(), new_no: (l + 1).to_u32(), start: b[l], end: line_end(new_str, b, l) })
+                }
+            }
+            .Delete => {
+                removed += e.a_len
+                for i in e.a_start..e.a_start + e.a_len {
+                    rows.push(Row { kind: .Removed, old_no: (i + 1).to_u32(), new_no: 0, start: a[i], end: line_end(old_str, a, i) })
+                }
+            }
+            .Insert => {
+                added += e.b_len
+                for i in e.b_start..e.b_start + e.b_len {
+                    rows.push(Row { kind: .Added, old_no: 0, new_no: (i + 1).to_u32(), start: b[i], end: line_end(new_str, b, i) })
+                }
+            }
+        }
+    }
+    FileDiff { old_text: move old_str, new_text: move new_str, rows: move rows, added, removed }
+}
+
+/// Replaces the `Gap` at row `at` with the unchanged lines it hides.
+pub fn FileDiff.expand(mut d: FileDiff, at: u64) {
+    if at >= d.rows.len() || d.rows[at].kind != .Gap { return }
+    let gap = d.rows[at]
+    let starts = line_starts(d.new_text)
+    let rows: Vec<Row> = Vec.with_capacity(d.rows.len() + gap.end)
+    for i in 0..at { rows.push(d.rows[i]) }
+    for i in 0..gap.end {
+        let l = (gap.new_no - 1).to_u64() + i
+        rows.push(Row { kind: .Context, old_no: gap.old_no + i.to_u32(), new_no: (l + 1).to_u32(), start: starts[l], end: line_end(d.new_text, starts, l) })
+    }
+    for i in at + 1..d.rows.len() { rows.push(d.rows[i]) }
+    d.rows = move rows
+}
+
+priv fn blob(mut store: git.object.Store, oid: Option<git.Oid>) -> Vec<u8> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    match oid {
+        .Some(id) => store.read_blob(id)?
+        .None => []
+    }
+}
+
+pub fn load(mut store: git.object.Store, c: Change) -> FileDiff needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let before = blob(mut store, c.old_oid)?
+    let after = blob(mut store, c.new_oid)?
+    build(move before, move after)
+}
+
+test "a one-line change keeps three lines around it and hides the rest" {
+    let old: str = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"
+    let new: str = "a\nb\nc\nd\nE\nf\ng\nh\ni\nj\n"
+    let d = build(std.bytes.of_str(old), std.bytes.of_str(new))
+    assert d.added == 1 && d.removed == 1
+    assert d.rows[0].kind == .Gap && d.rows[0].end == 1
+    assert d.rows[1].new_no == 2
+    assert d.rows[d.rows.len() - 1].kind == .Gap && d.rows[d.rows.len() - 1].end == 2
+}
+
+test "a new file is all additions" {
+    let d = build([], std.bytes.of_str("one\ntwo"))
+    assert d.added == 2 && d.removed == 0 && d.rows.len() == 2
+    assert d.rows[1].start == 4 && d.rows[1].end == 7
+}
+
+test "binary and oversized files have no rows" {
+    assert build([], b"\x00\x01\x02").binary
+    let big: Vec<u8> = Vec.with_capacity(TEXT_LIMIT + 1)
+    for _i in 0..TEXT_LIMIT + 1 { big.push('x') }
+    assert build([], move big).too_large
+}
+
+test "expanding a gap shows exactly the hidden lines with both line numbers" {
+    let d = build(std.bytes.of_str("a\nb\nc\nd\ne\nf\n"), std.bytes.of_str("X\na\nb\nc\nd\ne\nf\n"))
+    let last = d.rows.len() - 1
+    assert d.rows[last].kind == .Gap && d.rows[last].end == 3
+    d.expand(last)
+    assert d.rows.len() == last + 3
+    let r = d.rows[last]
+    assert r.kind == .Context && r.old_no == 4 && r.new_no == 5 && d.new_text[r.start..r.end] == "d"
+}

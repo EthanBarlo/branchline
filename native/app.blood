@@ -1,0 +1,1228 @@
+/// The review window: files on the left, every changed file in one continuous diff on the right.
+namespace branchline.app
+
+const ROW_H: f32 = 20.0
+const HEAD_H: f32 = 36.0
+const SIDE_ROW_H: f32 = 26.0
+const SIDE_W: f32 = 280.0
+const BAR_H: f32 = 44.0
+const FIND_H: f32 = 44.0
+const PICK_ROWS: u64 = 12
+const NOTE_COLUMNS: u64 = 92
+const DRAFT_H: f32 = 92.0
+const CODE_PT: f32 = 12.0
+const TAB: u64 = 4
+
+/// Branchline's dark palette, from `src/theme/appThemes.ts`.
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub struct File {
+    pub path: str
+    /// The path inside its own repository, that repository's folder, and the exact version shown.
+    pub inner: str = ""
+    pub folder: str = "."
+    pub was: str = ""
+    pub fingerprint: str = ""
+    pub working: bool = false
+    pub status: branchline.engine.Status
+    pub diff: branchline.engine.FileDiff
+    /// Highlighted spans of every line of the new text, and where each line's spans start.
+    pub new_spans: Vec<syntax.Span> = []
+    pub new_lines: Vec<u64> = []
+    pub old_spans: Vec<syntax.Span> = []
+    pub old_lines: Vec<u64> = []
+    /// The same rows laid out side by side.
+    pub pairs: Vec<Pair> = []
+    pub reviewed: bool = false
+}
+
+/// One side-by-side line: indexes into the file's rows, or `NONE` for an empty half.
+@derive(Copy)
+pub struct Pair { pub left: u32, pub right: u32 }
+
+const NONE: u32 = 0xFFFFFFFF
+
+@derive(Copy, Eq)
+pub enum Side { Base, Feature }
+
+/// Which two branches to compare. A quiet check runs in the background without saying so.
+@derive(Eq)
+pub struct Want { pub base: str, pub feature: str, pub quiet: bool = false }
+
+/// A saved comment, placed on the diff as it is now.
+pub struct Note {
+    pub id: str
+    pub file: u64
+    pub removed: bool
+    /// The last line it covers, or 0 to show it under the file's header.
+    pub line: u64
+    pub label: str
+    pub body: str
+    pub resolved: bool
+}
+
+/// The comment being written. `id` is empty for a new one.
+pub struct Draft {
+    pub id: str = ""
+    pub file: u64
+    pub removed: bool
+    pub line: u64
+    pub text: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Part { Head, Line, Pair, Note, Comment, Draft }
+
+/// What one list row shows.
+@derive(Copy)
+pub struct Ref { pub part: Part, pub file: u32, pub at: u32 }
+
+/// Puts each run of removed lines beside the added lines that follow it.
+priv fn pair_up(rows: Vec<branchline.engine.Row>) -> Vec<Pair> {
+    let out: Vec<Pair> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].kind == .Context || rows[i].kind == .Gap {
+            out.push(Pair { left: i.to_u32(), right: i.to_u32() })
+            i += 1
+            continue
+        }
+        let a = i
+        while i < rows.len() && rows[i].kind == .Removed { i += 1 }
+        let b = i
+        while i < rows.len() && rows[i].kind == .Added { i += 1 }
+        for k in 0..std.num.max(b - a, i - b) {
+            out.push(Pair {
+                left: if k < b - a { (a + k).to_u32() } else { NONE }
+                right: if k < i - b { (b + k).to_u32() } else { NONE }
+            })
+        }
+    }
+    out
+}
+
+pub struct State {
+    pub title: str
+    pub files: Vec<File>
+    /// The first list row of each file, with the row count last.
+    pub starts: Vec<u64> = []
+    pub refs: Vec<Ref> = []
+    /// Files the sidebar lists, after the search and the unreviewed filter.
+    pub shown: Vec<u64> = []
+    pub split: bool = false
+    pub only_open: bool = false
+    pub finding: bool = false
+    pub query: str = ""
+    /// Characters scrolled sideways.
+    pub shift: f32 = 0.0
+    pub body: f32 = 0.0
+    pub base: str = ""
+    pub feature: str = ""
+    pub branches: Vec<str> = []
+    pub picking: Option<Side> = .None
+    pub pick_query: str = ""
+    pub pick_at: u64 = 0
+    /// The comparison the window is waiting for; the main loop hands it to the worker.
+    pub want: Option<Want> = .None
+    pub loading: bool = false
+    pub problem: str = ""
+    pub git: branchline.gittab.State
+    pub in_git: bool = false
+    pub notices: Vec<str> = []
+    pub show_notices: bool = false
+    /// Projects, comments and reviewed markers. The main loop saves it whenever `dirty` is set.
+    pub data: branchline.store.State = branchline.store.State {}
+    pub project: str = ""
+    pub dirty: bool = false
+    pub notes: Vec<Note> = []
+    pub draft: Option<Draft> = .None
+    /// A spare comment ID and the time, topped up by the main loop: `on` has no access to either.
+    pub next_id: str = ""
+    pub now: str = ""
+    /// Text for the main loop to put on the clipboard.
+    pub copy: Option<str> = .None
+    pub copied: bool = false
+    pub list: ui.VList
+    pub side: ui.VList
+    pub selected: u64 = 0
+    pub added: u64 = 0
+    pub removed: u64 = 0
+}
+
+pub enum Msg {
+    Scroll { dx: f32, dy: f32 }
+    SideScroll(f32)
+    Open(u64)
+    Next
+    Prev
+    Split
+    OnlyOpen
+    Review(u64)
+    Find
+    Query(str)
+    FindDone { open: bool }
+    Pick(Side)
+    PickQuery(str)
+    PickMove { down: bool }
+    PickDone { ix: Option<u64> }
+    PickClose
+    Refresh
+    Expand { file: u64, at: u64 }
+    Tick
+    Git(branchline.gittab.Msg)
+    ShowGit(bool)
+    Notices
+    Write { file: u64, removed: bool, line: u64 }
+    Edit(str)
+    DraftText(str)
+    DraftSave
+    DraftDrop
+    Resolve { id: str, done: bool }
+    Delete(str)
+    Copy
+    Resize { w: f32, h: f32 }
+}
+
+priv fn extension(path: str) -> str {
+    let dot = path.len()
+    for i in 0..path.len() { if path.byte(i) == '.' { dot = i + 1 } }
+    path[dot..path.len()].clone()
+}
+
+/// Lexes a whole file once, so block comments and template strings colour correctly mid-file.
+priv fn highlight(text: str, lang: str, mut spans: Vec<syntax.Span>, mut lines: Vec<u64>) {
+    let lexer = syntax.start(lang)
+    let one: Vec<syntax.Span> = []
+    let starts = branchline.engine.line_starts(text)
+    for i in 0..starts.len() - 1 {
+        lines.push(spans.len())
+        let e = starts[i + 1]
+        if e > starts[i] && text.byte(e - 1) == '\n' { e -= 1 }
+        let line: view str = text[starts[i]..e]
+        syntax.lex_line(mut lexer, line, mut one)
+        for s in one { spans.push(s) }
+    }
+    lines.push(spans.len())
+}
+
+pub fn File.new(move path: str, status: branchline.engine.Status, move d: branchline.engine.FileDiff) -> File {
+    let lang = extension(path)
+    let ns: Vec<syntax.Span> = []
+    let nl: Vec<u64> = []
+    let os: Vec<syntax.Span> = []
+    let ol: Vec<u64> = []
+    highlight(d.new_text, lang, mut ns, mut nl)
+    if d.removed > 0 { highlight(d.old_text, lang, mut os, mut ol) }
+    let pairs = pair_up(d.rows)
+    File { inner: path.clone(), fingerprint: path.clone(), path: move path, status, diff: move d, pairs, new_spans: move ns, new_lines: move nl, old_spans: move os, old_lines: move ol }
+}
+
+pub fn State.new(move title: str, move base: str, move feature: str, move files: Vec<File>, w: f32, h: f32) -> State {
+    let added: u64 = 0
+    let removed: u64 = 0
+    for f in files {
+        added += f.diff.added
+        removed += f.diff.removed
+    }
+    let s = State {
+        title: move title, base: move base, feature: move feature, files: move files, added, removed
+        list: ui.VList.from(1, 0, [], [], 0.0, 0.0), side: ui.VList.from(1, 0, [], [], 0.0, 0.0)
+        body: std.num.max(h - BAR_H, 0.0), git: branchline.gittab.State.new(std.num.max(h - BAR_H, 0.0))
+    }
+    layout(mut s)
+    layout_side(mut s)
+    s
+}
+
+priv fn review_id(s: State) -> str { branchline.store.current_id(s.project) }
+
+/// The branch pair the shown feedback belongs to.
+priv fn feedback_key(s: State) -> str {
+    match branchline.store.review(s.data, review_id(s)) {
+        .Some(r) => branchline.store.context_key(r)
+        .None => ""
+    }
+}
+
+/// Points the project's Current review at the branches on screen, so feedback stays with them.
+pub fn State.use_context(mut s: State) {
+    let target: Option<str> = if s.base.len() > 0 { .Some(s.base.clone()) } else { .None }
+    try {
+        if branchline.store.switch_context(mut s.data, s.project, s.feature, target)? { s.dirty = true }
+    } catch { e => s.problem = e.message }
+}
+
+/// Swaps in a freshly read comparison. Files that haven't changed keep their expanded lines.
+pub fn State.show(mut s: State, move files: Vec<File>, repos: Vec<branchline.store.RepoRead>) {
+    let was = if s.selected < s.files.len() { s.files[s.selected].path.clone() } else { "" }
+    let off = s.list.offset()
+    let draft_path = if s.draft is .Some(d) && d.file < s.files.len() { s.files[d.file].path.clone() } else { "" }
+    let old: Map<str, File> = Map.new()
+    for f in std.mem.replace(mut s.files, []) { old.insert(f.path.clone(), f.clone()) }
+    let marks: Vec<branchline.store.FileMark> = []
+    for f in files { marks.push(branchline.store.FileMark { file_id: f.path.clone(), fingerprint: f.fingerprint.clone() }) }
+    s.files = move files
+    let id = review_id(s)
+    let key = feedback_key(s)
+    try { if branchline.store.reconcile(mut s.data, id, key, marks, repos)? { s.dirty = true } } catch { _ => () }
+    s.added = 0
+    s.removed = 0
+    s.selected = 0
+    s.loading = false
+    s.problem = ""
+    let found = false
+    let home: Option<u64> = .None
+    for i in 0..s.files.len() {
+        if old.get_view(s.files[i].path) is .Some(f) && f.fingerprint == s.files[i].fingerprint { s.files[i] = f.to_owned() }
+        s.added += s.files[i].diff.added
+        s.removed += s.files[i].diff.removed
+        if s.files[i].path == was { s.selected = i; found = true }
+        if draft_path.len() > 0 && s.files[i].path == draft_path { home = .Some(i) }
+    }
+    if s.draft is .Some(d) {
+        // A draft whose file left the review keeps its text by moving to the first file.
+        s.draft = .Some(Draft { file: home ?? 0, line: if home is .Some(_) { d.line } else { 0 }, id: d.id.clone(), removed: d.removed, text: d.text.clone() })
+        if s.files.len() == 0 { s.draft = .None }
+    }
+    place_notes(mut s)
+    layout(mut s)
+    layout_side(mut s)
+    if found { let _ = s.list.scroll_to(off) } else {
+        let ix = for i in 0..s.files.len() { if !s.files[i].reviewed { break i } } else { 0 }
+        open_file(mut s, ix)
+    }
+}
+
+/// Reads this review's feedback into what the diff draws: ticks, and comments at their lines.
+fn place_notes(mut s: State) {
+    let notes: Vec<Note> = []
+    if branchline.store.review(s.data, review_id(s)) is .Some(r) {
+        for i in 0..s.files.len() {
+            s.files[i].reviewed = branchline.store.is_reviewed(r, s.files[i].path, s.files[i].fingerprint)
+            let mine: Vec<branchline.store.Comment> = []
+            for c in r.comments { if c.file_id == s.files[i].path { mine.push(c.clone()) } }
+            if mine.len() == 0 { continue }
+            let f = s.files[i].diff
+            let where = branchline.store.place(mine, branchline.store.Sides {
+                fingerprint: s.files[i].fingerprint, old_text: f.old_text, new_text: f.new_text
+                no_lines: f.binary || f.too_large || f.problem.len() > 0
+            })
+            for c in mine {
+                let spot: Option<branchline.store.Placement> = (where.get_cloned(c.id) ?? .None)
+                let (removed, line): (bool, u64) = match spot { .Some(p) => (p.side == .Deletions, p.line_end), .None => (false, 0) }
+                let label = if c.line_start == 0 { "File" } else if c.line_start == c.line_end { "Line ${c.line_start}" } else { "Lines ${c.line_start}-${c.line_end}" }
+                let earlier = if c.fingerprint == s.files[i].fingerprint { "" } else { "  earlier version" }
+                notes.push(Note { id: c.id.clone(), file: i, removed, line, label: "$label$earlier", body: c.body.clone(), resolved: c.resolved })
+            }
+        }
+    }
+    s.notes = move notes
+}
+
+priv fn feedback_changed(mut s: State) {
+    s.dirty = true
+    s.copied = false
+    let off = s.list.offset()
+    place_notes(mut s)
+    layout(mut s)
+    let _ = s.list.scroll_to(off)
+}
+
+/// Saves the comment being written, if there is one with any text.
+pub fn State.finish_draft(mut s: State) {
+    let taken = std.mem.replace(mut s.draft, .None)
+    let .Some(d) = taken else { return }
+    let id = review_id(s)
+    let key = feedback_key(s)
+    let changed = false
+    if d.text.trim().len() > 0 && d.file < s.files.len() {
+        try {
+            if d.id.len() > 0 {
+                changed = branchline.store.edit_comment(mut s.data, id, key, d.id, d.text)?
+            } else {
+                let c = {
+                    let f = s.files[d.file]
+                    let text: str = if d.removed { f.diff.old_text.clone() } else { f.diff.new_text.clone() }
+                    let at = branchline.store.capture_context(text, d.line, d.line)
+                    branchline.store.Comment {
+                        id: s.next_id.clone(), file_id: f.path.clone(), repo_relative_path: f.folder.clone(), path: f.inner.clone()
+                        side: if d.removed { .Deletions } else { .Additions }, line_start: d.line, line_end: d.line
+                        body: d.text.clone(), fingerprint: f.fingerprint.clone(), context: at.context.clone()
+                        context_before: .Some(at.before.clone()), context_after: .Some(at.after.clone()), created_at: s.now.clone()
+                    }
+                }
+                changed = branchline.store.add_comment(mut s.data, id, key, c)?
+                s.next_id = ""
+            }
+        } catch {
+            e => {
+                // Never drop text the store refused.
+                s.problem = e.message
+                s.draft = .Some(d.clone())
+            }
+        }
+    }
+    if changed { feedback_changed(mut s) } else {
+        let off = s.list.offset()
+        layout(mut s)
+        let _ = s.list.scroll_to(off)
+    }
+}
+
+pub fn State.unresolved(s: State) -> u64 {
+    let n: u64 = 0
+    if branchline.store.review(s.data, review_id(s)) is .Some(r) { for c in r.comments { if !c.resolved { n += 1 } } }
+    n
+}
+
+/// Whether single letters are text rather than shortcuts.
+priv fn typing(s: State) -> bool { s.finding || s.picking is .Some(_) || s.draft is .Some(_) }
+
+/// The branches that match the picker's search, best few first.
+pub fn State.choices(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.branches.len() {
+        if out.len() == PICK_ROWS { break }
+        if matches(s.branches[i], s.pick_query) { out.push(i) }
+    }
+    out
+}
+
+/// Whether feedback on `line` belongs under row `r`.
+priv fn sits_on(r: branchline.engine.Row, removed: bool, line: u64) -> bool {
+    match r.kind {
+        .Gap => false
+        .Context => if removed { r.old_no.to_u64() == line } else { r.new_no.to_u64() == line }
+        .Removed => removed && r.old_no.to_u64() == line
+        .Added => !removed && r.new_no.to_u64() == line
+    }
+}
+
+/// Whether any row of the file shows `line`; if not, its feedback goes under the header.
+priv fn is_visible(f: File, removed: bool, line: u64) -> bool {
+    if line == 0 { return false }
+    for r in f.diff.rows { if sits_on(r, removed, line) { return true } }
+    false
+}
+
+/// How tall a comment's card is: long lines wrap at about `NOTE_COLUMNS` characters.
+priv fn note_height(n: Note) -> f32 {
+    let lines: u64 = 0
+    for l in n.body.lines() { lines += l.len() / NOTE_COLUMNS + 1 }
+    50.0 + 18.0 * std.num.max(lines, 1).to_f32()
+}
+
+/// Adds the cards that belong under `row`, or under the header when it is `.None`.
+priv fn add_feedback(s: State, mine: Vec<u64>, row: Option<branchline.engine.Row>, ix: u64, mut refs: Vec<Ref>, mut heights: Vec<i64>, mut heads: Vec<bool>) {
+    for n in mine {
+        let note = s.notes[n]
+        if s.draft is .Some(d) && d.id == note.id { continue }
+        let here = match row {
+            .Some(r) => sits_on(r, note.removed, note.line)
+            .None => !is_visible(s.files[ix], note.removed, note.line)
+        }
+        if !here { continue }
+        refs.push(Ref { part: .Comment, file: ix.to_u32(), at: n.to_u32() })
+        heights.push(ui.engine.units(note_height(note)))
+        heads.push(false)
+    }
+    if s.draft is .Some(d) && d.file == ix {
+        let here = match row {
+            .Some(r) => sits_on(r, d.removed, d.line)
+            .None => !is_visible(s.files[ix], d.removed, d.line)
+        }
+        if here {
+            refs.push(Ref { part: .Draft, file: ix.to_u32(), at: 0 })
+            heights.push(ui.engine.units(DRAFT_H))
+            heads.push(false)
+        }
+    }
+}
+
+/// Rebuilds the diff's rows after the view changes. Reviewed files fold to their header.
+fn layout(mut s: State) {
+    let refs: Vec<Ref> = Vec.with_capacity(s.refs.len() + 64)
+    let heights: Vec<i64> = Vec.with_capacity(s.refs.len() + 64)
+    let heads: Vec<bool> = Vec.with_capacity(s.refs.len() + 64)
+    let row = ui.engine.units(ROW_H)
+    s.starts.clear()
+    for ix in 0..s.files.len() {
+        s.starts.push(refs.len())
+        refs.push(Ref { part: .Head, file: ix.to_u32(), at: 0 })
+        heights.push(ui.engine.units(HEAD_H))
+        heads.push(true)
+        if s.files[ix].reviewed { continue }
+        let mine: Vec<u64> = []
+        for n in 0..s.notes.len() { if s.notes[n].file == ix { mine.push(n) } }
+        let writing = s.draft is .Some(d) && d.file == ix
+        let extra = mine.len() > 0 || writing
+        if extra { add_feedback(s, mine, .None, ix, mut refs, mut heights, mut heads) }
+        let part: Part = if s.files[ix].diff.binary || s.files[ix].diff.too_large || s.files[ix].diff.problem.len() > 0 { .Note } else if s.split { .Pair } else { .Line }
+        let n = match part {
+            .Note => 1
+            .Pair => s.files[ix].pairs.len()
+            _ => s.files[ix].diff.rows.len()
+        }
+        for i in 0..n {
+            refs.push(Ref { part, file: ix.to_u32(), at: i.to_u32() })
+            heights.push(row)
+            heads.push(false)
+            if !extra { continue }
+            if part == .Line { add_feedback(s, mine, .Some(s.files[ix].diff.rows[i]), ix, mut refs, mut heights, mut heads) }
+            if part == .Pair {
+                let p = s.files[ix].pairs[i]
+                if p.left != NONE { add_feedback(s, mine, .Some(s.files[ix].diff.rows[p.left.to_u64()]), ix, mut refs, mut heights, mut heads) }
+                if p.right != NONE && p.right != p.left { add_feedback(s, mine, .Some(s.files[ix].diff.rows[p.right.to_u64()]), ix, mut refs, mut heights, mut heads) }
+            }
+        }
+    }
+    s.starts.push(refs.len())
+    s.list = ui.VList.from(refs.len() + 1, 0, heights, heads, s.body, ROW_H * 6.0)
+    s.refs = move refs
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+pub fn matches(path: str, query: str) -> bool {
+    let n = query.len()
+    if n == 0 { return true }
+    if n > path.len() { return false }
+    for i in 0..path.len() - n + 1 {
+        let same = for k in 0..n { if lower(path.byte(i + k)) != lower(query.byte(k)) { break false } } else { true }
+        if same { return true }
+    }
+    false
+}
+
+fn layout_side(mut s: State) {
+    s.shown.clear()
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for ix in 0..s.files.len() {
+        if s.only_open && s.files[ix].reviewed { continue }
+        if !matches(s.files[ix].path, s.query) { continue }
+        s.shown.push(ix)
+        heights.push(ui.engine.units(SIDE_ROW_H))
+        heads.push(false)
+    }
+    s.side = ui.VList.from(heights.len() + 1, 0, heights, heads, std.num.max(s.body - FIND_H, 0.0), SIDE_ROW_H * 4.0)
+    reveal(mut s)
+}
+
+pub fn State.left(s: State) -> u64 {
+    let n: u64 = 0
+    for f in s.files { if !f.reviewed { n += 1 } }
+    n
+}
+
+/// Scrolls the file list just enough to show the selected file.
+priv fn reveal(mut s: State) {
+    let at = for i in 0..s.shown.len() { if s.shown[i] == s.selected { break i } } else { return }
+    let row = ui.engine.units(SIDE_ROW_H)
+    let top = s.side.rows.top(at)
+    let off = s.side.offset()
+    if top < off { let _ = s.side.scroll_to(top) }
+    if top + row > off + s.side.view { let _ = s.side.scroll_to(top + row - s.side.view) }
+}
+
+priv fn open_file(mut s: State, ix: u64) {
+    if ix >= s.files.len() { return }
+    s.selected = ix
+    let top = s.list.rows.top(s.starts[ix])
+    let _ = s.list.scroll_to(top)
+    reveal(mut s)
+}
+
+/// Moves to the nearest listed file after (or before) the selected one.
+priv fn step(mut s: State, forward: bool) {
+    let to: Option<u64> = .None
+    for ix in s.shown {
+        if forward && ix > s.selected { to = .Some(ix); break }
+        if !forward && ix < s.selected { to = .Some(ix) }
+    }
+    if to is .Some(ix) { open_file(mut s, ix) }
+}
+
+/// Marks a file reviewed and moves to the next one that isn't, wrapping round.
+priv fn review(mut s: State, ix: u64) {
+    if ix >= s.files.len() { return }
+    let done = !s.files[ix].reviewed
+    let id = review_id(s)
+    let key = feedback_key(s)
+    let mark: Vec<branchline.store.FileMark> = [branchline.store.FileMark { file_id: s.files[ix].path.clone(), fingerprint: s.files[ix].fingerprint.clone() }]
+    try { let _ = branchline.store.set_reviewed(mut s.data, id, key, mark, done)? } catch { e => { s.problem = e.message; return } }
+    s.dirty = true
+    s.files[ix].reviewed = done
+    let to = ix
+    if done {
+        let n = s.files.len()
+        for k in 1..n {
+            let at = (ix + k) % n
+            if !s.files[at].reviewed { to = at; break }
+        }
+    }
+    s.selected = to
+    layout(mut s)
+    layout_side(mut s)
+    open_file(mut s, to)
+}
+
+priv fn focus_draft(s: State, mut cmds: ui.Cmds<Msg>) {
+    for i in 0..s.refs.len() {
+        if s.refs[i].part == .Draft { cmds.focus(ui.key("root").child("main").child("body").child("pane").child("diff").index(i).child("card").child("text")); return }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Scroll { dx, dy } => {
+            s.shift = std.num.clamp(s.shift + dx / 7.0, 0.0, 400.0)
+            if s.list.scroll_by(dy) && s.files.len() > 0 {
+                let at = s.refs[s.list.anchor.row].file.to_u64()
+                if at != s.selected { s.selected = at; reveal(mut s) }
+            }
+        }
+        .SideScroll(dy) => { let _ = s.side.scroll_by(dy) }
+        .Open(ix) => open_file(mut s, ix)
+        .Next => step(mut s, true)
+        .Prev => step(mut s, false)
+        .Split => { s.split = !s.split; layout(mut s); let ix = s.selected; open_file(mut s, ix) }
+        .OnlyOpen => { s.only_open = !s.only_open; layout_side(mut s) }
+        .Review(ix) => review(mut s, ix)
+        .Find => { s.finding = true; cmds.focus(ui.key("root").child("main").child("body").child("side").child("find").child("query")) }
+        .Query(text) => { s.query = move text; layout_side(mut s) }
+        .FindDone { open } => {
+            s.finding = false
+            if open && s.shown.len() > 0 { let ix = s.shown[0]; open_file(mut s, ix) }
+            if !open { s.query = ""; layout_side(mut s) }
+        }
+        .Pick(side) => {
+            s.picking = .Some(side)
+            s.pick_query = ""
+            s.pick_at = 0
+            cmds.focus(ui.key("root").child("pick").child("place").child("panel").child("query"))
+        }
+        .PickQuery(text) => { s.pick_query = move text; s.pick_at = 0 }
+        .PickMove { down } => {
+            let n = s.choices().len()
+            if down && s.pick_at + 1 < n { s.pick_at += 1 }
+            if !down && s.pick_at > 0 { s.pick_at -= 1 }
+        }
+        .PickDone { ix } => {
+            let found = s.choices()
+            let at: Option<u64> = if ix is .Some(_) { ix } else if s.pick_at < found.len() { .Some(found[s.pick_at]) } else { .None }
+            if at is .Some(i) && s.picking is .Some(side) {
+                s.finish_draft()
+                if side == .Base { s.base = s.branches[i].clone() } else { s.feature = s.branches[i].clone() }
+                s.want = .Some(Want { base: s.base.clone(), feature: s.feature.clone() })
+                s.loading = true
+                s.picking = .None
+                s.use_context()
+                place_notes(mut s)
+                layout(mut s)
+            }
+        }
+        .PickClose => s.picking = .None
+        .Refresh => {
+            s.want = .Some(Want { base: s.base.clone(), feature: s.feature.clone() })
+            s.loading = true
+        }
+        .Tick => if !s.loading && s.want is .None { s.want = .Some(Want { base: s.base.clone(), feature: s.feature.clone(), quiet: true }) }
+        .ShowGit(on) => {
+            s.finish_draft()
+            s.in_git = on
+            if on { s.git.loading = s.git.snap is .None; s.git.asks.push(.Status) }
+        }
+        .Git(m) => {
+            // The tab sits inside `git-body`; its dialog sits directly under the root.
+            let naming = m is .Act(_)
+            let base = if naming { ui.key("root").child("git") } else { ui.key("root").child("main").child("git-body").child("git") }
+            branchline.gittab.on(mut s.git, move m, base)
+            if std.mem.replace(mut s.git.focus, .None) is .Some(id) { cmds.focus(id) }
+            if std.mem.replace(mut s.git.review, .None) is .Some(name) {
+                s.finish_draft()
+                s.in_git = false
+                s.feature = name.clone()
+                s.want = .Some(Want { base: s.base.clone(), feature: s.feature.clone() })
+                s.loading = true
+                s.use_context()
+                place_notes(mut s)
+                layout(mut s)
+            }
+        }
+        .Notices => s.show_notices = !s.show_notices
+        .Write { file, removed, line } => {
+            s.finish_draft()
+            if s.draft is .None {
+                s.draft = .Some(Draft { file, removed, line })
+                let off = s.list.offset()
+                layout(mut s)
+                let _ = s.list.scroll_to(off)
+                focus_draft(s, mut cmds)
+            }
+        }
+        .Edit(id) => {
+            s.finish_draft()
+            let at = for i in 0..s.notes.len() { if s.notes[i].id == id { break i } } else { return }
+            // The box holds one line, so opening a longer comment in it would lose its line breaks.
+            if s.draft is .None && !s.notes[at].body.contains("\n") {
+                let n = s.notes[at]
+                s.draft = .Some(Draft { id: n.id.clone(), file: n.file, removed: n.removed, line: n.line, text: n.body.clone() })
+                let off = s.list.offset()
+                layout(mut s)
+                let _ = s.list.scroll_to(off)
+                focus_draft(s, mut cmds)
+            }
+        }
+        .DraftText(text) => if s.draft is .Some(d) {
+            s.draft = .Some(Draft { id: d.id.clone(), file: d.file, removed: d.removed, line: d.line, text: text.clone() })
+        }
+        .DraftSave => s.finish_draft()
+        .DraftDrop => {
+            s.draft = .None
+            let off = s.list.offset()
+            layout(mut s)
+            let _ = s.list.scroll_to(off)
+        }
+        .Resolve { id, done } => {
+            let review = review_id(s)
+            let key = feedback_key(s)
+            try { if branchline.store.set_resolved(mut s.data, review, key, id, done)? { feedback_changed(mut s) } } catch { e => s.problem = e.message }
+        }
+        .Delete(id) => {
+            let review = review_id(s)
+            let key = feedback_key(s)
+            try { if branchline.store.delete_comment(mut s.data, review, key, id)? { feedback_changed(mut s) } } catch { e => s.problem = e.message }
+        }
+        .Copy => {
+            s.finish_draft()
+            if branchline.store.review(s.data, review_id(s)) is .Some(r) { s.copy = .Some(branchline.store.feedback_text(r)) }
+            s.copied = true
+        }
+        .Expand { file, at } => {
+            if file < s.files.len() {
+                let off = s.list.offset()
+                s.files[file].diff.expand(at)
+                s.files[file].pairs = pair_up(s.files[file].diff.rows)
+                layout(mut s)
+                let _ = s.list.scroll_to(off)
+            }
+        }
+        .Resize { w: _, h } => {
+            s.body = std.num.max(h - BAR_H, 0.0)
+            s.list.view = ui.engine.height_units(s.body)
+            s.side.view = ui.engine.height_units(std.num.max(s.body - FIND_H, 0.0))
+            let body = s.body
+            s.git.resize(body)
+            let _ = s.list.scroll_by(0.0)
+            let _ = s.side.scroll_by(0.0)
+        }
+    }
+}
+
+priv fn tone_color(t: syntax.Tone) -> ui.Color {
+    match t {
+        .Keyword => rgb(0xc99bd6)
+        .StringLit => rgb(0xa7cd83)
+        .Comment => rgb(0x858585)
+        .Number | .Constant => rgb(0xd5b978)
+        .Type => rgb(0x86c1d4)
+        .Function => rgb(0x8fb4e8)
+        .Property | .Parameter => rgb(0xd3d3d3)
+        .Operator | .Punctuation => rgb(0xa3a3a3)
+        _ => rgb(0xe0e0e0)
+    }
+}
+
+/// How many columns `text[a..b]` takes, whether every character is one column wide, and whether
+/// it has tabs. Lead bytes from 0xE3 up cover CJK and emoji, which the system measures instead.
+priv fn columns(text: str, a: u64, b: u64) -> (u64, bool, bool) {
+    let n: u64 = 0
+    let ascii = true
+    let tabs = false
+    for i in a..b {
+        let c = text.byte(i)
+        if c == '\t' { n += TAB; tabs = true } else if c < 128 { n += 1 } else if c >= 192 { n += 1; if c >= 0xE3 || c == 0xE1 { ascii = false } }
+    }
+    (n, ascii, tabs)
+}
+
+/// Draws one line's highlighted spans, joining neighbours that share a colour. Code is monospaced,
+/// so plain runs get their width from their length instead of asking the system to measure them.
+priv fn code(mut v: ui.View<Msg>, text: str, from: u64, to: u64, spans: Vec<syntax.Span>, first: u64, last: u64, cell: f32, shift: u64) {
+    let skip = shift
+    let i = first
+    while i < last {
+        let color = tone_color(spans[i].tone)
+        let a = from + spans[i].start
+        let b = from + spans[i].end
+        i += 1
+        while i < last && (tone_color(spans[i].tone) == color || spans[i].tone == .Space) {
+            b = from + spans[i].end
+            i += 1
+        }
+        if b > to { b = to }
+        while a < b && skip > 0 {
+            skip -= std.num.min(skip, if text.byte(a) == '\t' { TAB } else { 1 })
+            a += 1
+            while a < b && text.byte(a) >= 128 && text.byte(a) < 192 { a += 1 }
+        }
+        if a >= b { continue }
+        let (n, ascii, tabs) = columns(text, a, b)
+        let part: view str = text[a..b]
+        let st = v.style(ui.Style { font: ui.Font.sized(CODE_PT, ui.FACE_MONO), color: .Some(color), skip_text_measure: ascii })
+        if !ascii { v.label_styled(part, st); continue }
+        let w: ui.Sizing = .Fixed(n.to_f32() * cell)
+        if tabs {
+            let owned = text[a..b].clone()
+            v.text_box("$i", owned.replace("\t", "    "), w, .Fixed(ROW_H), st)
+        } else { v.text_box("$i", part, w, .Fixed(ROW_H), st) }
+    }
+}
+
+priv fn number(mut v: ui.View<Msg>, key: str, n: u32, st: ui.StyleId) {
+    v.text_box(key, if n == 0 { "" } else { "$n" }, .Fixed(44.0), .Fixed(ROW_H), st)
+}
+
+/// A small pressable label.
+pub fn pill<M>(mut v: ui.View<M>, key: str, label: str, on: bool, move msg: M) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 4.0), radius: 5.0
+        bg: .Some(rgb(if on { 0x354638 } else { 0x2a2a2a })), hover_bg: .Some(rgb(if on { 0x3f5443 } else { 0x3d3d3d }))
+        color: .Some(rgb(if on { 0xb8d494 } else { 0xd3d3d3 }))
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn head(mut v: ui.View<Msg>, s: State, ix: u64, row: u64) {
+    let f = s.files[ix]
+    let st = v.style(ui.Style { bg: .Some(rgb(0x242424)), pad: ui.Insets.xy(14.0, 0.0), border_w: 1.0, border: .Some(rgb(0x333333)) })
+    let name = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(rgb(if f.reviewed { 0x959595 } else { 0xeeeeee })) })
+    let plus = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(rgb(0xa7cd83)) })
+    let minus = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(rgb(0xc78776)) })
+    v.row_ix(row, ui.Box { h: .Fixed(HEAD_H), gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.text_box("path", if f.was.len() > 0 { "${f.was}  ->  ${f.path}" } else { f.path }, .Fill, .Fixed(18.0), name)
+        if f.working { v.text("working", "Uncommitted", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(rgb(0xd5b978)) })) }
+        v.text("add", "+${f.diff.added}", plus)
+        v.text("del", "-${f.diff.removed}", minus)
+        pill(mut v, "done", if f.reviewed { "Reviewed" } else { "Mark reviewed" }, f.reviewed, .Review(ix))
+    }
+}
+
+priv fn tint(k: branchline.engine.RowKind) -> Option<ui.Color> {
+    match k {
+        .Added => .Some(rgb(0x222b1f))
+        .Removed => .Some(rgb(0x33221f))
+        .Gap => .Some(rgb(0x1e1e1e))
+        .Context => .None
+    }
+}
+
+priv fn gap(mut v: ui.View<Msg>, r: branchline.engine.Row) {
+    let quiet = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(0x858585)), pad: ui.Insets.xy(16.0, 0.0) })
+    v.text("gap", if r.end == 1 { "1 unchanged line" } else { "${r.end} unchanged lines" }, quiet)
+}
+
+/// A line's sign and code, from whichever side it belongs to.
+priv fn body(mut v: ui.View<Msg>, f: File, r: branchline.engine.Row, cell: f32, shift: u64) {
+    let sign = match r.kind { .Added => "+", .Removed => "-", _ => " " }
+    let ink = match r.kind { .Added => rgb(0xa7cd83), .Removed => rgb(0xc78776), _ => rgb(0x6b6b6b) }
+    let mark = v.style(ui.Style { font: ui.Font.aligned(CODE_PT, ui.FACE_MONO, .Center), color: .Some(ink) })
+    v.text_box("s", sign, .Fixed(24.0), .Fixed(ROW_H), mark)
+    if r.kind == .Removed {
+        let l = (r.old_no - 1).to_u64()
+        code(mut v, f.diff.old_text, r.start, r.end, f.old_spans, f.old_lines[l], f.old_lines[l + 1], cell, shift)
+    } else {
+        let l = (r.new_no - 1).to_u64()
+        code(mut v, f.diff.new_text, r.start, r.end, f.new_spans, f.new_lines[l], f.new_lines[l + 1], cell, shift)
+    }
+}
+
+priv fn number_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right), color: .Some(rgb(0x6b6b6b)), hover_color: .Some(rgb(0xffffff)) })
+}
+
+priv fn line(mut v: ui.View<Msg>, f: File, ix: u64, r: branchline.engine.Row, row: u64, cell: f32, shift: u64) {
+    let st = v.style(ui.Style { bg: tint(r.kind), hover_bg: if r.kind == .Gap { .Some(rgb(0x2a2a2a)) } else { .None }, clip_children: true })
+    let num = number_style(mut v)
+    v.row_ix(row, ui.Box { h: .Fixed(ROW_H), align: .Center, style: st }) { mut v =>
+        if r.kind == .Gap { gap(mut v, r) } else {
+            if f.status != .Added { number(mut v, "o", r.old_no, num); if r.old_no > 0 { v.on_click(.Write { file: ix, removed: r.kind == .Removed, line: (if r.kind == .Removed { r.old_no } else { r.new_no }).to_u64() }) } }
+            if f.status != .Deleted { number(mut v, "n", r.new_no, num); if r.new_no > 0 { v.on_click(.Write { file: ix, removed: false, line: r.new_no.to_u64() }) } }
+            body(mut v, f, r, cell, shift)
+        }
+    }
+}
+
+/// One half of a side-by-side line. An empty half is shaded so the gap reads as deliberate.
+priv fn half(mut v: ui.View<Msg>, key: str, f: File, ix: u64, at: u32, left: bool, cell: f32, shift: u64) {
+    if at == NONE {
+        v.rect(key, ui.Box { h: .Fixed(ROW_H), style: v.style(ui.Style { bg: .Some(rgb(0x1c1c1c)) }) })
+        return
+    }
+    let r = f.diff.rows[at.to_u64()]
+    let st = v.style(ui.Style { bg: tint(r.kind), clip_children: true })
+    let num = number_style(mut v)
+    v.row(key, ui.Box { h: .Fixed(ROW_H), align: .Center, style: st }) { mut v =>
+        let no = if left { r.old_no } else { r.new_no }
+        number(mut v, "n", no, num)
+        if no > 0 { v.on_click(.Write { file: ix, removed: left, line: no.to_u64() }) }
+        body(mut v, f, r, cell, shift)
+    }
+}
+
+priv fn pair(mut v: ui.View<Msg>, f: File, ix: u64, p: Pair, row: u64, cell: f32, shift: u64) {
+    if p.left == p.right && f.diff.rows[p.left.to_u64()].kind == .Gap { line(mut v, f, ix, f.diff.rows[p.left.to_u64()], row, cell, shift); return }
+    v.row_ix(row, ui.Box { h: .Fixed(ROW_H), gap: 1.0 }) { mut v =>
+        half(mut v, "l", f, ix, p.left, true, cell, shift)
+        half(mut v, "r", f, ix, p.right, false, cell, shift)
+    }
+}
+
+priv fn card_style(mut v: ui.View<Msg>, quiet: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(if quiet { 0x1e1e1e } else { 0x262626 })), radius: 7.0, border_w: 1.0, border: .Some(rgb(if quiet { 0x2a2a2a } else { 0x474747 })), pad: ui.Insets.xy(12.0, 8.0), clip_children: true })
+}
+
+priv fn comment(mut v: ui.View<Msg>, n: Note, row: u64) {
+    let outer = v.style(ui.Style { pad: ui.Insets { left: 60.0, top: 4.0, right: 16.0, bottom: 4.0 } })
+    let card = card_style(mut v, n.resolved)
+    let small = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(rgb(0x959595)) })
+    let words = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(rgb(if n.resolved { 0x858585 } else { 0xeeeeee })) })
+    let link = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(rgb(0xa3a3a3)), hover_color: .Some(rgb(0xffffff)), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(4.0, 0.0) })
+    let h = note_height(n)
+    v.col_ix(row, ui.Box { h: .Fixed(h), style: outer }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(700.0), h: .Fill, gap: 4.0, style: card }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(16.0), gap: 6.0, align: .Center }) { mut v =>
+                v.text("where", if n.resolved { "${n.label}  resolved" } else { n.label }, small)
+                v.space()
+                if !n.resolved && !n.body.contains("\n") { v.button_styled("edit", "Edit", link, .Edit(n.id.clone())) }
+                v.button_styled("done", if n.resolved { "Reopen" } else { "Resolve" }, link, .Resolve { id: n.id.clone(), done: !n.resolved })
+                v.button_styled("delete", "Delete", link, .Delete(n.id.clone()))
+            }
+            v.text_box("body", n.body, .Fill, .Hug, words)
+        }
+    }
+}
+
+priv fn draft_card(mut v: ui.View<Msg>, d: Draft, row: u64) {
+    let outer = v.style(ui.Style { pad: ui.Insets { left: 60.0, top: 4.0, right: 16.0, bottom: 4.0 } })
+    let card = card_style(mut v, false)
+    let box = v.style(ui.Style { bg: .Some(rgb(0x181818)), border_w: 1.0, border: .Some(rgb(0x585858)), radius: 5.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(rgb(0xeeeeee)) })
+    let tip = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(0x858585)) })
+    v.col_ix(row, ui.Box { h: .Fixed(DRAFT_H), style: outer }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(700.0), h: .Fill, gap: 8.0, style: card }) { mut v =>
+            v.field("text", "Comment", d.text, ui.FieldSpec { h: .Fixed(30.0), style: box, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }, { move t => .DraftText(move t) })
+            v.row("foot", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                v.text("tip", "Return saves, Escape cancels", tip)
+                v.space()
+                pill(mut v, "drop", "Cancel", false, .DraftDrop)
+                pill(mut v, "save", "Comment", true, .DraftSave)
+            }
+        }
+    }
+}
+
+priv fn list_row(mut v: ui.View<Msg>, s: State, row: u64, cell: f32) {
+    let at = s.refs[row]
+    let f = s.files[at.file.to_u64()]
+    let n = at.at.to_u64()
+    let shift = s.shift.to_u64()
+    match at.part {
+        .Head => head(mut v, s, at.file.to_u64(), row)
+        .Line => {
+            line(mut v, f, at.file.to_u64(), f.diff.rows[n], row, cell, shift)
+            if f.diff.rows[n].kind == .Gap { v.on_click(.Expand { file: at.file.to_u64(), at: n }) }
+        }
+        .Pair => {
+            let p = f.pairs[n]
+            pair(mut v, f, at.file.to_u64(), p, row, cell, shift)
+            if p.left != NONE && f.diff.rows[p.left.to_u64()].kind == .Gap { v.on_click(.Expand { file: at.file.to_u64(), at: p.left.to_u64() }) }
+        }
+        .Comment => comment(mut v, s.notes[n], row)
+        .Draft => if s.draft is .Some(d) { draft_card(mut v, d, row) }
+        .Note => {
+            let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0x858585)), pad: ui.Insets.xy(16.0, 0.0) })
+            v.item_styled(row, if f.diff.problem.len() > 0 { f.diff.problem } else if f.diff.binary { "Binary file" } else { "Larger than 1 MiB, so it isn't shown" }, quiet)
+        }
+    }
+}
+
+priv fn side_row(mut v: ui.View<Msg>, s: State, ix: u64) {
+    let f = s.files[ix]
+    let on = ix == s.selected
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 0.0), radius: 5.0, clip_children: true
+        bg: if on { .Some(rgb(0x333333)) } else { .None }, hover_bg: .Some(rgb(0x2a2a2a))
+    })
+    let slash: u64 = 0
+    for i in 0..f.path.len() { if f.path.byte(i) == '/' { slash = i + 1 } }
+    let base: view str = f.path[slash..]
+    let dir: view str = f.path[..slash]
+    let (tag, ink) = if f.reviewed { ("\u{2713}", rgb(0x858585)) } else { match f.status {
+        .Added => ("A", rgb(0xa7cd83))
+        .Deleted => ("D", rgb(0xc78776))
+        .Renamed => ("R", rgb(0x8fb4e8))
+        _ => ("M", rgb(0xd5b978))
+    } }
+    let tag_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), color: .Some(ink) })
+    let name = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(rgb(if f.reviewed { 0x858585 } else if on { 0xffffff } else { 0xd3d3d3 })) })
+    let quiet = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(0x858585)) })
+    v.row_ix(ix, ui.Box { h: .Fixed(SIDE_ROW_H), gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.text("tag", tag, tag_st)
+        v.text("name", base, name)
+        v.text_box("dir", dir, .Fill, .Fixed(16.0), quiet)
+    }
+    v.on_click(.Open(ix))
+}
+
+/// A branch name in the toolbar; pressing it opens the picker.
+priv fn branch(mut v: ui.View<Msg>, key: str, name: str, side: Side) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO), pad: ui.Insets.xy(9.0, 5.0), radius: 5.0
+        bg: .Some(rgb(0x242424)), hover_bg: .Some(rgb(0x333333)), color: .Some(rgb(0xe0e0e0))
+    })
+    v.button_styled(key, if name.len() == 0 { "Choose a branch" } else { name }, st, .Pick(side))
+}
+
+priv fn notices(mut v: ui.View<Msg>, s: State) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.35)) })
+    v.stack("notes", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Notices)
+        v.rect("away", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.Notices)
+        let card = v.style(ui.Style { bg: .Some(rgb(0x202020)), radius: 9.0, border_w: 1.0, border: .Some(rgb(0x474747)), pad: ui.Insets.all(16.0), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
+        let at = v.style(ui.Style { pad: ui.Insets { left: 300.0, top: BAR_H + 4.0, right: 0.0, bottom: 0.0 } })
+        let words = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(rgb(0xd3d3d3)) })
+        v.col("place", ui.Box { w: .Fill, h: .Hug, style: at }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(560.0), gap: 10.0, style: card }) { mut v =>
+                for i in 0..s.notices.len() { v.text_box("n$i", s.notices[i], .Fill, .Hug, words) }
+            }
+        }
+    }
+}
+
+priv fn picker(mut v: ui.View<Msg>, s: State) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.35)) })
+    v.stack("pick", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .PickClose)
+        v.key(.Enter, ui.Mods {}, .PickDone { ix: .None })
+        v.key(.Down, ui.Mods {}, .PickMove { down: true })
+        v.key(.Up, ui.Mods {}, .PickMove { down: false })
+        v.rect("away", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.PickClose)
+        let card = v.style(ui.Style {
+            bg: .Some(rgb(0x202020)), radius: 9.0, border_w: 1.0, border: .Some(rgb(0x474747)), clip_children: true
+            pad: ui.Insets.all(8.0), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.5
+        })
+        let at = v.style(ui.Style { pad: ui.Insets { left: 110.0, top: BAR_H + 4.0, right: 0.0, bottom: 0.0 } })
+        v.col("place", ui.Box { w: .Fill, h: .Hug, style: at }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(420.0), gap: 2.0, style: card }) { mut v =>
+                let box = v.style(ui.Style { bg: .Some(rgb(0x181818)), border_w: 1.0, border: .Some(rgb(0x585858)), radius: 5.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(rgb(0xeeeeee)) })
+                let hint = if s.picking is .Some(side) && side == .Base { "Compare against" } else { "Review branch" }
+                let tip = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(rgb(0x959595)), pad: ui.Insets.xy(4.0, 3.0) })
+                v.text("hint", hint, tip)
+                v.field("query", hint, s.pick_query, ui.FieldSpec { h: .Fixed(30.0), style: box, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }, { move t => .PickQuery(move t) })
+                let found = s.choices()
+                for i in 0..found.len() {
+                    let on = i == s.pick_at
+                    let st = v.style(ui.Style {
+                        font: ui.Font.sized(12.0, ui.FACE_MONO), pad: ui.Insets.xy(9.0, 6.0), radius: 5.0
+                        bg: .Some(rgb(if on { 0x3d3d3d } else { 0x202020 })), hover_bg: .Some(rgb(0x333333)), color: .Some(rgb(if on { 0xffffff } else { 0xd3d3d3 }))
+                    })
+                    v.button_box("b$i", s.branches[found[i]], .Fill, .Fixed(28.0), st, .PickDone { ix: .Some(found[i]) })
+                }
+                if found.len() == 0 { v.text("none", "No branches match", tip) }
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(0x181818)) })
+    let bar = v.style(ui.Style { bg: .Some(rgb(0x1e1e1e)), pad: ui.Insets.xy(16.0, 0.0), border_w: 1.0, border: .Some(rgb(0x2a2a2a)) })
+    let title = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0xffffff)) })
+    let quiet = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0xa3a3a3)) })
+    let panel = v.style(ui.Style { bg: .Some(rgb(0x1e1e1e)), pad: ui.Insets.xy(6.0, 0.0), clip_children: true })
+    let pane = v.style(ui.Style { clip_children: true })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+    v.col("main", ui.Box { h: .Fill }) { mut v =>
+        // Single-letter shortcuts are off while you type in the search box.
+        if s.in_git {
+            if !s.git.typing() { v.key(.Char { ch: 'g' }, ui.Mods {}, .ShowGit(false)) }
+        } else if s.draft is .Some(_) {
+            v.key(.Escape, ui.Mods {}, .DraftDrop)
+            v.key(.Enter, ui.Mods {}, .DraftSave)
+        } else if s.picking is .Some(_) { } else if !typing(s) {
+            v.key(.Char { ch: 'j' }, ui.Mods {}, .Next)
+            v.key(.Char { ch: 'g' }, ui.Mods {}, .ShowGit(true))
+            v.key(.Char { ch: 'k' }, ui.Mods {}, .Prev)
+            v.key(.Char { ch: 's' }, ui.Mods {}, .Split)
+            v.key(.Char { ch: 'r' }, ui.Mods {}, .Review(s.selected))
+            v.key(.Char { ch: 'u' }, ui.Mods {}, .OnlyOpen)
+            v.key(.Char { ch: '/' }, ui.Mods {}, .Find)
+        } else {
+            v.key(.Escape, ui.Mods {}, .FindDone { open: false })
+            v.key(.Enter, ui.Mods {}, .FindDone { open: true })
+        }
+        v.row("bar", ui.Box { h: .Fixed(BAR_H), gap: 12.0, align: .Center, style: bar }) { mut v =>
+            v.text("title", s.title, title)
+            pill(mut v, "to-review", "Review", !s.in_git, .ShowGit(false))
+            pill(mut v, "to-git", "Git", s.in_git, .ShowGit(true))
+            if s.in_git { v.space(); return }
+            branch(mut v, "feature", s.feature, .Feature)
+            v.text("against", "against", quiet)
+            branch(mut v, "base", s.base, .Base)
+            if s.loading { v.text("busy", "Reading changes", quiet) }
+            if s.notices.len() > 0 { pill(mut v, "notices", if s.notices.len() == 1 { "1 notice" } else { "${s.notices.len()} notices" }, false, .Notices) }
+            if s.problem.len() > 0 { v.text("problem", s.problem, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0xe6b09b)) })) }
+            v.space()
+            v.text("count", "${s.left()} of ${s.files.len()} files left   +${s.added}  -${s.removed}", quiet)
+            let open = s.unresolved()
+            if open > 0 { pill(mut v, "copy", if s.copied { "Copied" } else { "Copy feedback  $open" }, s.copied, .Copy) }
+            pill(mut v, "open", "Unreviewed only", s.only_open, .OnlyOpen)
+            pill(mut v, "split", if s.split { "Split" } else { "Unified" }, false, .Split)
+        }
+        if s.in_git {
+            v.row("git-body", ui.Box { h: .Fill }) { mut v =>
+                v.scope("git", { move m: branchline.gittab.Msg => .Git(move m) }, { mut v => branchline.gittab.draw(s.git, mut v) })
+            }
+            return
+        }
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, style: panel }) { mut v =>
+                v.row("find", ui.Box { h: .Fixed(FIND_H), align: .Center }) { mut v =>
+                    if s.finding || s.query.len() > 0 {
+                        let box = v.style(ui.Style { bg: .Some(rgb(0x181818)), border_w: 1.0, border: .Some(rgb(0x585858)), radius: 5.0, pad: ui.Insets.xy(8.0, 6.0), color: .Some(rgb(0xeeeeee)) })
+                        v.field("query", "Find a file", s.query, ui.FieldSpec { h: .Fixed(28.0), style: box, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }, { move t => .Query(move t) })
+                    } else {
+                        let box = v.style(ui.Style { bg: .Some(rgb(0x242424)), hover_bg: .Some(rgb(0x2a2a2a)), radius: 5.0, pad: ui.Insets.xy(9.0, 6.0), color: .Some(rgb(0x959595)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+                        v.button_box("open", "Find a file   /", .Fill, .Fixed(28.0), box, .Find)
+                    }
+                }
+                let at = s.side.shown()
+                v.list("files", ui.Box { h: .Fill }, at) { mut v =>
+                    for r in at.first..at.end { side_row(mut v, s, s.shown[r]) }
+                }
+            }
+            v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.SideScroll(dy)), _ => .Pass } }
+            v.col("pane", ui.Box { h: .Fill, style: pane }) { mut v =>
+                let cell = v.measure_text("0000000000", ui.Font.sized(CODE_PT, ui.FACE_MONO)) / 10.0
+                let at = s.list.shown()
+                v.list("diff", ui.Box { h: .Fill }, at) { mut v =>
+                    for r in at.first..at.end { list_row(mut v, s, r, cell) }
+                    if at.sticky is .Some(k) { list_row(mut v, s, k.row, cell) }
+                }
+            }
+            v.on_input { move e => match e.kind { .Wheel { dx, dy, .. } => .Send(.Scroll { dx, dy }), _ => .Pass } }
+        }
+    }
+    if s.in_git { v.scope("git", { move m: branchline.gittab.Msg => .Git(move m) }, { mut v => branchline.gittab.overlay(s.git, mut v) }) }
+    if s.picking is .Some(_) { picker(mut v, s) } else if s.show_notices { notices(mut v, s) }
+    }
+}
+
+/// A window over three small files, with a project to hold its feedback.
+priv fn sample(move files: Vec<File>) -> State {
+    let s = State.new("t", "main", "topic", move files, 800.0, 600.0)
+    s.project = "11111111-1111-4111-8111-111111111111"
+    s.next_id = "22222222-2222-4222-8222-222222222222"
+    s.now = "2026-12-23T00:00:00.000Z"
+    try { let _ = branchline.store.add_project(mut s.data, s.project, "/tmp/t", .None, .Some("main"), s.now)? } catch { _ => () }
+    s.use_context()
+    s
+}
+
+test "side by side pairs a replaced run and leaves the longer side alone" {
+    let d = branchline.engine.build(std.bytes.of_str("a\nb\nc\n"), std.bytes.of_str("a\nX\nY\nZ\nc\n"))
+    let p = pair_up(d.rows)
+    assert p.len() == 5
+    assert p[1].left == 1 && p[1].right == 2
+    assert p[2].left == NONE && p[3].left == NONE
+}
+
+test "reviewing a file folds it and moves to the next open one, wrapping round" {
+    let files: Vec<File> = []
+    for n in ["a.ts", "b.ts", "c.ts"] { files.push(File.new(n.clone(), .Added, branchline.engine.build([], std.bytes.of_str("one\ntwo\n")))) }
+    let s = sample(move files)
+    assert s.refs.len() == 9
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Review(1), mut cmds)
+    assert s.selected == 2 && s.refs.len() == 7 && s.left() == 2
+    on(mut s, .Review(2), mut cmds)
+    assert s.selected == 0
+    on(mut s, .OnlyOpen, mut cmds)
+    assert s.shown.len() == 1
+    on(mut s, .Review(1), mut cmds)
+    assert s.selected == 1 && s.shown.len() == 2
+}
+
+test "file search ignores case" {
+    assert matches("src/App.tsx", "app") && !matches("src/App.tsx", "apple") && matches("x", "")
+}
+
+test "choosing a branch asks for a new comparison and closes the picker" {
+    let s = sample([])
+    s.branches = ["main", "release/one", "release/two"]
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Pick(.Base), mut cmds)
+    on(mut s, .PickQuery("REL"), mut cmds)
+    assert s.choices().len() == 2
+    on(mut s, .PickMove { down: true }, mut cmds)
+    on(mut s, .PickMove { down: true }, mut cmds)
+    on(mut s, .PickDone { ix: .None }, mut cmds)
+    assert s.base == "release/two" && s.feature == "topic" && s.loading
+    assert s.want is .Some(_) && s.picking is .None
+}
+
+test "a refreshed comparison keeps reviewed ticks and the selected file" {
+    let one: Vec<File> = [File.new("a", .Added, branchline.engine.build([], [])), File.new("b", .Added, branchline.engine.build([], []))]
+    let s = sample(move one)
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Review(0), mut cmds)
+    let two: Vec<File> = [File.new("0", .Added, branchline.engine.build([], [])), File.new("a", .Added, branchline.engine.build([], [])), File.new("b", .Added, branchline.engine.build([], []))]
+    s.show(move two, [])
+    assert s.selected == 2 && s.files[1].reviewed && !s.files[0].reviewed
+}
+
+test "a comment is saved on its line, survives a refresh, and is dropped by delete" {
+    let text = "one\ntwo\nthree\n"
+    let s = sample([File.new("a.ts", .Added, branchline.engine.build([], std.bytes.of_str(text)))])
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Write { file: 0, removed: false, line: 2 }, mut cmds)
+    assert s.refs[3].part == .Draft
+    on(mut s, .DraftText("Rename this"), mut cmds)
+    on(mut s, .DraftSave, mut cmds)
+    assert s.problem == "" && s.draft is .None && s.dirty
+    assert s.refs[3].part == .Comment && s.notes[0].line == 2 && s.unresolved() == 1
+    s.show([File.new("a.ts", .Added, branchline.engine.build([], std.bytes.of_str(text)))], [])
+    assert s.notes.len() == 1 && s.refs[3].part == .Comment
+    on(mut s, .Copy, mut cmds)
+    assert s.copy is .Some(t) && t.contains("Rename this") && t.contains("a.ts")
+    let id = s.notes[0].id.clone()
+    on(mut s, .Resolve { id: id.clone(), done: true }, mut cmds)
+    assert s.unresolved() == 0
+    on(mut s, .Delete(id.clone()), mut cmds)
+    assert s.notes.len() == 0 && s.refs.len() == 4
+}
+
+test "a changed file loses its reviewed tick" {
+    let s = sample([File.new("a", .Added, branchline.engine.build([], []))])
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Review(0), mut cmds)
+    assert s.files[0].reviewed
+    let next = File.new("a", .Added, branchline.engine.build([], std.bytes.of_str("x\n")))
+    next.fingerprint = "other"
+    s.show([next.clone()], [])
+    assert !s.files[0].reviewed
+}
+
+test "a multi-line comment can't be opened in the one-line box" {
+    let s = sample([File.new("a.ts", .Added, branchline.engine.build([], std.bytes.of_str("one\n")))])
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Write { file: 0, removed: false, line: 1 }, mut cmds)
+    on(mut s, .DraftText("first\nsecond"), mut cmds)
+    on(mut s, .DraftSave, mut cmds)
+    let id = s.notes[0].id.clone()
+    on(mut s, .Edit(id.clone()), mut cmds)
+    assert s.draft is .None && s.notes[0].body == "first\nsecond"
+}

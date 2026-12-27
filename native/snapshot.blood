@@ -1,0 +1,1426 @@
+/// Builds a whole local review: every changed file in a repository and its submodules, from
+/// `merge-base(base, feature)` to `feature` or to the files on disk. The rules are those of
+/// `buildSnapshot` in `electron/git/repository.ts`.
+///
+/// Nothing here runs `git` or writes to a repository. The snapshot lists what changed and where each
+/// side's text lives; [[load]] reads and diffs one file, so a caller can do that later or on several
+/// threads (each thread needs a `git.object.Store` of its own, from [[open_store]]).
+namespace branchline.snapshot
+
+/// A whole untracked folder with more files than this is dependencies or build output.
+pub const UNTRACKED_FOLDER_LIMIT: u64 = 1000
+/// Submodules nested deeper than this are refused.
+priv const MAX_NESTING: u64 = 24
+/// Folders nested deeper than this are not scanned.
+priv const MAX_DEPTH: u64 = 256
+priv const MAX_CONFIG: u64 = 4_194_304
+/// Files are hashed in pieces of this size.
+priv const CHUNK: u64 = 1_048_576
+
+priv const KIND: u32 = 0xF000
+priv const FILE: u32 = 0x81A4
+priv const EXECUTABLE: u32 = 0x81ED
+priv const LINK: u32 = 0xA000
+priv const GITLINK: u32 = 0xE000
+
+// Rename detection follows `git diff -M`: scores run to 60,000, a pair needs half of that, or three
+// quarters when only the folder changed.
+priv const FULL_SCORE: u64 = 60_000
+priv const MIN_SCORE: u64 = 30_000
+priv const MIN_NAME_SCORE: u64 = 45_000
+priv const CANDIDATES: u64 = 4
+/// Git's default `diff.renameLimit`, squared: past this many pairs only exact renames and files that
+/// kept their name are paired.
+priv const MAX_PAIRS: u64 = 1_000_000
+/// Text read for rename detection, and span comparisons made, before it gives up.
+priv const MAX_RENAME_BYTES: u64 = 268_435_456
+priv const MAX_RENAME_STEPS: u64 = 4_000_000_000
+
+/// Why a review could not be built, or why a file could not be read.
+@derive(Show)
+pub struct Failed { pub message: str }
+
+@derive(Copy, Eq, Show)
+pub enum Status { Added, Modified, Deleted, Renamed, TypeChanged }
+
+/// Git's one-letter name for a status.
+pub fn Status.letter(s: Status) -> str {
+    match s {
+        .Added => "A",
+        .Modified => "M",
+        .Deleted => "D",
+        .Renamed => "R",
+        .TypeChanged => "T",
+    }
+}
+
+/// Where one side of a file is read from.
+@derive(Copy, Eq, Show)
+pub enum Source { Absent, Blob, Disk }
+
+@derive(Copy)
+pub struct Side {
+    pub source: Source
+    /// Git's file mode, `0` when absent.
+    pub mode: u32
+    pub oid: Option<git.Oid>
+    /// Known without reading only for a file on disk.
+    pub size: Option<u64>
+}
+
+pub struct File {
+    /// The path from the root repository, unique in a snapshot.
+    pub id: str
+    /// Index into `Snapshot.repos` and `Snapshot.stores`.
+    pub repo: u64
+    /// The repository's folder from the root repository, `.` for the root itself.
+    pub folder: str
+    /// The path inside its own repository.
+    pub path: str
+    pub old_path: Option<str>
+    pub status: Status
+    pub old: Side
+    pub new: Side
+    /// Changes when the contents, path or mode of either side change, and not otherwise. The same
+    /// value the Electron app computes.
+    pub fingerprint: str
+    /// Whether this holds work that is not committed.
+    pub working: bool
+}
+
+pub struct Repo {
+    pub folder: str
+    /// Absolute path of the working tree.
+    pub root: str
+    pub branch: Option<str>
+    pub base_commit: Option<git.Oid>
+    pub head_commit: Option<git.Oid>
+    pub working: bool
+    pub error: Option<str>
+    /// The change was too big to look for every rename.
+    pub renames_limited: bool
+}
+
+pub struct Snapshot {
+    pub files: Vec<File>
+    pub repos: Vec<Repo>
+    pub warnings: Vec<str>
+    /// Changes when anything above does.
+    pub fingerprint: str
+    /// The object store opened for each repository, ready for [[load]]. `.None` where it failed.
+    pub stores: Vec<Option<git.object.Store>>
+}
+
+priv struct Request { base: str, feature: str, working: bool, ignore: Vec<u8> }
+
+priv struct Visit { path: str, folder: str, depth: u64 }
+
+priv struct Visited {
+    repo: Repo
+    files: Vec<File>
+    warnings: Vec<str>
+    modules: Vec<str>
+    store: Option<git.object.Store>
+}
+
+/// One side of a change before it becomes a [[Side]].
+@derive(Copy, Eq)
+priv struct Entry { mode: u32, oid: git.Oid }
+
+/// A file on disk that differs from the index, or that the index does not know.
+@derive(Copy)
+priv struct Disk { entry: Entry, size: u64 }
+
+priv struct Change {
+    path: str
+    old_path: Option<str>
+    old: Option<Entry>
+    new: Option<Entry>
+    size: Option<u64>
+    /// `new` has to be read from disk: the object store may not have it.
+    on_disk: bool
+    status: Status
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_kind(mode: u32, kind: u32) -> bool { (mode & KIND) == kind }
+
+priv fn canon(mode: u32) -> u32 {
+    if !is_kind(mode, 0x8000) { return mode & KIND }
+    if (mode & 0x40) != 0 { EXECUTABLE } else { FILE }
+}
+
+priv fn join(folder: str, name: str) -> str {
+    if folder.len() == 0 || folder == "." { name.clone() } else { "${folder}/${name}" }
+}
+
+/// Whether a repository-relative path stays inside its repository.
+priv fn is_safe(path: str) -> bool {
+    if path.len() == 0 { return false }
+    for part in path.split("/") {
+        if part.len() == 0 || part == "." || part == ".." || part == ".git" { return false }
+    }
+    true
+}
+
+priv fn is_inside(root: str, path: str) -> bool {
+    path == root || (path.starts_with(root) && path.len() > root.len() && path.byte(root.len()) == '/')
+}
+
+/// `1234567` as `1,234,567`.
+priv fn grouped(n: u64) -> str {
+    let digits: str = "$n"
+    let out: str = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+priv fn io_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or folder",
+        .Denied => "permission denied",
+        _ => "${kind}",
+    }
+}
+
+priv fn git_text(e: git.Error) -> str {
+    match e {
+        .NotARepo => "not a Git repository.",
+        .ObjectNotFound => "A Git object is missing from this repository. Fetch it in the Git workspace, then refresh.",
+        _ => "Git data could not be read (${e}).",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings, branches and commits
+// ---------------------------------------------------------------------------------------------
+
+/// The `[core]` settings that change which files count as changed.
+priv struct Settings { ignore_case: bool, file_mode: bool, excludes: Option<str> }
+
+priv fn read_quiet(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try { std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(path, MAX_CONFIG)?) } catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn settings(repo: git.Repo) -> Settings needs { std.sys.Fs } {
+    let out = Settings { ignore_case: false, file_mode: true, excludes: .None }
+    let core = false
+    let text: str = std.text.from_utf8_lossy(read_quiet("${repo.common_dir}/config"))
+    for raw in text.split("\n") {
+        let line: str = raw.trim()
+        if line.starts_with("[") {
+            core = std.text.ascii_lower_str(line).starts_with("[core]")
+            continue
+        }
+        if !core { continue }
+        let at = std.bytes.find_byte(line, 0, line.len(), '=')
+        if at >= line.len() { continue }
+        let key: str = std.text.ascii_lower_str(line[0..at].trim())
+        let value: str = line[at + 1..line.len()].trim()
+        if key == "ignorecase" { out.ignore_case = std.text.ascii_lower_str(value) == "true" }
+        else if key == "filemode" { out.file_mode = std.text.ascii_lower_str(value) != "false" }
+        else if key == "excludesfile" && value.starts_with("/") { out.excludes = .Some(value) }
+    }
+    out
+}
+
+priv fn try_ref(repo: git.Repo, fmt: git.ObjectFormat, name: str) -> Option<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    try { .Some(git.refs.resolve_ref_fmt(repo, fmt, name)?) } catch {
+        git.Error.RefNotFound => .None,
+        git.Error.BadRef => .None,
+        _ => ?,
+    }
+}
+
+/// The branch name without its remote.
+priv fn after_remote(name: str) -> str {
+    let at = std.bytes.find_byte(name, 0, name.len(), '/')
+    if at >= name.len() { "" } else { name[at + 1..name.len()].clone() }
+}
+
+priv struct Branch { short: str, oid: git.Oid }
+
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+/// Finds a branch by name: local, then remote-qualified, then on `origin`, then on the only other
+/// remote that has it.
+priv fn branch(repo: git.Repo, fmt: git.ObjectFormat, name: str) -> Branch needs { std.sys.Fs } fails { Failed, git.Error, std.sys.IoError } {
+    if name.trim().len() == 0 { fail Failed { message: "Choose both a target branch and a feature branch." } }
+    if name.starts_with("refs/heads/") {
+        if try_ref(repo, fmt, name)? is .Some(oid) { return Branch { short: name[11..name.len()].clone(), oid } }
+    } else if name.starts_with("refs/remotes/") {
+        if try_ref(repo, fmt, name)? is .Some(oid) { return Branch { short: after_remote(name[13..name.len()].clone()), oid } }
+    } else {
+        if try_ref(repo, fmt, "refs/heads/${name}")? is .Some(oid) { return Branch { short: name.clone(), oid } }
+        if try_ref(repo, fmt, "refs/remotes/${name}")? is .Some(oid) { return Branch { short: after_remote(name), oid } }
+        if try_ref(repo, fmt, "refs/remotes/origin/${name}")? is .Some(oid) { return Branch { short: name.clone(), oid } }
+    }
+    let found: Vec<str> = []
+    for r in git.refs.list_refs(repo, "refs/remotes/")? {
+        if after_remote(r.name[13..r.name.len()].clone()) == name { found.push(r.name.clone()) }
+    }
+    if found.len() > 1 {
+        fail Failed { message: "Branch “${name}” is ambiguous across remotes. Select a remote-qualified branch." }
+    }
+    if found.len() == 1 {
+        if try_ref(repo, fmt, found[0])? is .Some(oid) { return Branch { short: name.clone(), oid } }
+    }
+    // Not a branch: maybe a commit. It has no name to match a checkout, so it never includes local edits.
+    if name.len() >= 7 && name.len() <= 64 {
+        let hex = for i in 0..name.len() { if !is_hex(name.byte(i)) { break false } } else { true }
+        if hex {
+            let store = git.object.Store.open(repo)?
+            let found: Option<git.Oid> = try { .Some(store.peel_to_commit(store.resolve_prefix(name)?)?.0) } catch { _ => .None }
+            if found is .Some(oid) { return Branch { short: "", oid } }
+        }
+    }
+    fail Failed { message: "Branch “${name}” was not found locally or in remote-tracking refs. Fetch it in the Git workspace, then refresh." }
+}
+
+priv struct Head { branch: Option<str>, commit: Option<git.Oid> }
+
+priv fn head_of(repo: git.Repo, fmt: git.ObjectFormat) -> Head needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    Head { branch: git.refs.head_branch(repo)?, commit: git.refs.resolve_head_fmt(repo, fmt)? }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files on disk
+// ---------------------------------------------------------------------------------------------
+
+/// One folder to list. `lo..hi` are its entries in the index, none for an untracked folder.
+priv struct Folder {
+    rel: str
+    lo: u64
+    hi: u64
+    /// Index into the ignore rules in force here.
+    rules: u64
+    ignored: bool
+    /// The untracked folder this belongs to, counted from 1.
+    group: u64
+    /// The first untracked folder on its path.
+    starts_group: bool
+}
+
+/// What listing one folder found.
+priv struct Listed {
+    folders: Vec<Folder>
+    /// Index entries whose file may have changed, and those whose file is gone.
+    dirty: Vec<u64>
+    gone: Vec<u64>
+    untracked: Vec<str>
+    /// The rules for the folders below, when this one adds its own.
+    rules: Vec<walk.Ignore>
+    group: u64
+    error: Option<str>
+}
+
+/// The index as the scan needs it.
+priv struct Tracked {
+    index: git.index.Index
+    root: str
+    /// When the index was written: a file changed since then may match its recorded time.
+    written_ns: i64
+    file_mode: bool
+}
+
+/// `.gitignore` has no `{a,b}` groups, but the matcher does: escape them.
+priv fn literal_braces(move text: Vec<u8>) -> Vec<u8> {
+    if std.bytes.find_byte(text, 0, text.len(), '{') >= text.len() { return text }
+    let out: Vec<u8> = Vec.with_capacity(text.len() + 16)
+    let escaped = false
+    for b in text {
+        if b == '{' && !escaped { out.push('\\') }
+        escaped = b == '\\' && !escaped
+        out.push(b)
+    }
+    out
+}
+
+/// Whether the index's record of a file still describes the file.
+priv fn is_clean(t: Tracked, i: u64, e: git.index.Entry, st: std.sys.Stat) -> bool {
+    let link = st.kind is .Symlink
+    if link != is_kind(e.mode, LINK) { return false }
+    if !link && t.file_mode && ((st.mode & 0x40) != 0) != ((e.mode & 0x40) != 0) { return false }
+    if e.intent_to_add() || (st.len & 0xFFFF_FFFF) != e.size.to_u64() { return false }
+    let ns = st.modified.ns
+    let part = t.index.entry_mtime_ns(i) ?? 0
+    let recorded = e.mtime_s.to_i64() * 1_000_000_000 + part.to_i64()
+    ns == recorded && ns < t.written_ns
+}
+
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The end of the run of entries that share the name at `from`, and whether that name is a folder.
+priv fn segment(ix: git.index.Index, from: u64, hi: u64, skip: u64) -> (u64, u64, bool) {
+    let .Some(first) = ix.entry(from) else { return (hi, skip, false) }
+    let path: [u8] = first.path(ix)
+    let slash = std.bytes.find_byte(path, skip, path.len(), '/')
+    if slash >= path.len() { return (from + 1, path.len(), false) }
+    let prefix: [u8] = path[skip..slash + 1]
+    // Gallop, then bisect: a big folder is one step for its parent.
+    let step: u64 = 1
+    let lo = from + 1
+    let top = lo
+    while top < hi {
+        let .Some(e) = ix.entry(top) else { break }
+        let p: [u8] = e.path(ix)
+        if !std.bytes.starts_with(p[skip..p.len()], prefix) { break }
+        lo = top + 1
+        top += step
+        step *= 2
+    }
+    let end = std.num.min(top, hi)
+    while lo < end {
+        let mid = lo + (end - lo) / 2
+        let .Some(e) = ix.entry(mid) else { break }
+        let p: [u8] = e.path(ix)
+        if std.bytes.starts_with(p[skip..p.len()], prefix) { lo = mid + 1 } else { end = mid }
+    }
+    (end, slash, true)
+}
+
+priv fn position(entries: [std.sys.DirEntry], name: [u8], hint: u64) -> Option<u64> {
+    if hint < entries.len() && std.bytes.eq(entries[hint].name, name) { return .Some(hint) }
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match std.bytes.cmp(entries[mid].name, name) {
+            .Less => lo = mid + 1,
+            .Equal => return .Some(mid),
+            .Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+/// Whether Git would leave this untracked folder to another repository.
+priv fn is_other_repository(path: str, entries: [std.sys.DirEntry]) -> bool needs { std.sys.Fs } {
+    for e in entries {
+        if e.name == ".git" { return e.kind is .File || stat_of("${path}/.git/HEAD") is .Some(_) }
+    }
+    false
+}
+
+/// Records what became of the index entries `lo..hi`, all under one name, now that the disk's entry
+/// of that name (if any) is known.
+priv fn settle(
+    t: Tracked, folder: Folder, rules: walk.Ignore, name: str, lo: u64, hi: u64, is_folder: bool,
+    kind: Option<std.sys.FileKind>, mut out: Listed,
+) needs { std.sys.Fs } {
+    if is_folder {
+        if kind is .Some(k) && k is .Dir {
+            let rel = join(folder.rel, name)
+            let ignored = folder.ignored || rules.ignored(rel, walk.EntryKind.Dir)
+            out.folders.push(Folder { rel, lo, hi, rules: 0, ignored, group: 0, starts_group: false })
+            return
+        }
+        for i in lo..hi { out.gone.push(i) }
+        return
+    }
+    let .Some(e) = t.index.entry(lo) else { return }
+    // A submodule is a repository of its own, and a file left out of a sparse checkout is not gone.
+    if is_kind(e.mode, GITLINK) || e.skip_worktree() || (e.flags & 0x8000) != 0 { return }
+    if !(kind is .Some(k) && (k is .File || k is .Symlink)) {
+        out.gone.push(lo)
+        return
+    }
+    match stat_of("${t.root}/${join(folder.rel, name)}") {
+        .Some(st) => if !is_clean(t, lo, e, st) { out.dirty.push(lo) },
+        .None => out.gone.push(lo),
+    }
+}
+
+priv fn match_folder(
+    t: Tracked, folder: Folder, path: str, entries: [std.sys.DirEntry], rules: walk.Ignore, mut out: Listed,
+) needs { std.sys.Fs } {
+    let known: Vec<bool> = Vec.with_capacity(entries.len())
+    for _e in entries { known.push(false) }
+    let lost: Vec<(u64, u64, u64, bool)> = []
+    let skip: u64 = if folder.rel.len() == 0 { 0 } else { folder.rel.len() + 1 }
+    let i = folder.lo
+    let hint: u64 = 0
+    while i < folder.hi {
+        let (end, name_end, is_folder) = segment(t.index, i, folder.hi, skip)
+        let .Some(e) = t.index.entry(i) else { break }
+        let raw: [u8] = e.path(t.index)
+        let name: str = std.text.from_utf8_lossy(raw[skip..name_end])
+        if position(entries, raw[skip..name_end], hint) is .Some(at) {
+            hint = at + 1
+            let kind = entries[at].kind
+            // A folder where a file was, or a file where a folder was, is new: leave it unclaimed.
+            let is_dir = kind is .Dir
+            if is_dir == (is_folder || is_kind(e.mode, GITLINK)) || kind is .Other { known[at] = true }
+            settle(t, folder, rules, name, i, end, is_folder, .Some(kind), mut out)
+        } else {
+            lost.push((i, end, name_end, is_folder))
+        }
+        i = end
+    }
+    for (lo, hi, name_end, is_folder) in lost {
+        let .Some(e) = t.index.entry(lo) else { continue }
+        let raw: [u8] = e.path(t.index)
+        let name: str = std.text.from_utf8_lossy(raw[skip..name_end])
+        // macOS finds a file under another case or accent spelling: it is the tracked file, not a
+        // deleted one next to a new one.
+        let kind: Option<std.sys.FileKind> = .None
+        if stat_of("${path}/${name}") is .Some(st) {
+            for k in 0..entries.len() {
+                if known[k] || entries[k].name == ".git" { continue }
+                if stat_of("${path}/${entries[k].name}") is .Some(other) && other.inode == st.inode {
+                    known[k] = true
+                    kind = .Some(st.kind)
+                    break
+                }
+            }
+        }
+        settle(t, folder, rules, name, lo, hi, is_folder, kind, mut out)
+    }
+    if folder.ignored { return }
+    for k in 0..entries.len() {
+        if known[k] || entries[k].name == ".git" { continue }
+        let rel = join(folder.rel, entries[k].name)
+        match entries[k].kind {
+            .Dir => {
+                if rules.ignored(rel, walk.EntryKind.Dir) { continue }
+                out.folders.push(Folder {
+                    rel, lo: 0, hi: 0, rules: 0, ignored: false, group: folder.group, starts_group: folder.group == 0,
+                })
+            },
+            .File | .Symlink => if !rules.ignored(rel, walk.EntryKind.File) { out.untracked.push(rel) },
+            .Other => (),
+        }
+    }
+}
+
+/// Lists one folder and compares it with the index.
+priv fn list_folder(t: Tracked, rules: [walk.Ignore], folder: Folder) -> Listed needs { std.sys.Fs } {
+    let out = Listed { folders: [], dirty: [], gone: [], untracked: [], rules: [], group: folder.group, error: .None }
+    let path: str = if folder.rel.len() == 0 { t.root.clone() } else { "${t.root}/${folder.rel}" }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            for i in folder.lo..folder.hi { out.gone.push(i) }
+            return out
+        },
+        std.sys.IoError { kind, .. } => {
+            // An unreadable untracked folder holds nothing to review; a tracked one hides changes.
+            if folder.lo < folder.hi { out.error = .Some("Folder “${folder.rel}” could not be read: ${io_text(kind)}.") }
+            return out
+        },
+    }
+    let tracked = folder.lo < folder.hi
+    if !tracked && folder.rel.len() > 0 && is_other_repository(path, entries) { return out }
+    let sorted = for k in 1..entries.len() {
+        if std.bytes.cmp(entries[k - 1].name, entries[k].name) is .Greater { break false }
+    } else { true }
+    if !sorted { entries.sort_by { a, b => std.bytes.cmp(a.name, b.name) } }
+    let own = false
+    if !folder.ignored && position(entries, ".gitignore", 0) is .Some(at) { own = entries[at].kind is .File }
+    if own {
+        let mine = rules[folder.rules].clone()
+        let text = literal_braces(read_quiet("${path}/.gitignore"))
+        mine.add_bytes_tiered(folder.rel, walk.BaseKind.UnderRoot, text, walk.Tier.Gitignore)
+        match_folder(t, folder, path, entries, mine, mut out)
+        out.rules.push(move mine)
+    } else {
+        match_folder(t, folder, path, entries, rules[folder.rules], mut out)
+    }
+    out
+}
+
+/// Hashes a file as Git would, without following a link. `.None` when it is not there.
+priv fn read_disk(root: str, rel: str, fmt: git.ObjectFormat) -> Option<Disk> needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let path: str = "${root}/${rel}"
+    let .Some(st) = stat_of(path) else { return .None }
+    match st.kind {
+        .Symlink => {
+            let target: str = std.sys.Fs.read_link(path)?
+            return .Some(Disk {
+                entry: Entry { mode: LINK, oid: git.Oid.hash_object(fmt, git.ObjectKind.Blob, target) }, size: target.len(),
+            })
+        },
+        .File => (),
+        .Dir | .Other => return .None,
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd)?
+    let head: str = "blob ${before.len}"
+    let sha1 = std.crypto.Sha1.new()
+    let sha256 = std.crypto.Sha256.new()
+    let wide = fmt is .Sha256
+    let zero: [u8; 1] = [0]
+    if wide {
+        sha256.update(head)
+        sha256.update(zero)
+    } else {
+        sha1.update(head)
+        sha1.update(zero)
+    }
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(before.len, CHUNK))
+    let at: u64 = 0
+    while at < before.len {
+        buf.clear()
+        let got = std.sys.Fs.read_at(fd, at, std.num.min(before.len - at, CHUNK), mut buf)?
+        if got == 0 { break }
+        if wide { sha256.update(buf) } else { sha1.update(buf) }
+        at += got
+    }
+    let after = std.sys.Fs.stat_fd(fd)?
+    if at != before.len || after.len != before.len || after.modified.ns != before.modified.ns {
+        fail Failed { message: "File changed while reading: ${rel}. Refresh to retry." }
+    }
+    let oid = if wide { git.Oid.from_sha256(sha256.finish()) } else { git.Oid.from_sha1(sha1.finish()) }
+    .Some(Disk { entry: Entry { mode: if (before.mode & 0x40) != 0 { EXECUTABLE } else { FILE }, oid }, size: before.len })
+}
+
+/// [[read_disk]] for a parallel map, which cannot fail.
+priv struct Read { disk: Option<Disk>, error: Option<str> }
+
+priv fn try_disk(root: str, rel: str, fmt: git.ObjectFormat) -> Read needs { std.sys.Fs } {
+    try { Read { disk: read_disk(root, rel, fmt)?, error: .None } } catch {
+        Failed { message } => Read { disk: .None, error: .Some(message) },
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Read { disk: .None, error: .None },
+        std.sys.IoError { kind, .. } => Read { disk: .None, error: .Some("File “${rel}” could not be read: ${io_text(kind)}.") },
+    }
+}
+
+priv struct Group { name: str, count: u64, files: Vec<str> }
+
+/// A tracked file that no longer matches the index; `.None` when it is gone.
+@derive(Copy)
+priv struct Edited { at: u64, disk: Option<Disk> }
+
+priv struct Loose { path: str, disk: Disk }
+
+/// Everything on disk that the index does not describe.
+priv struct Scan {
+    index: git.index.Index
+    edited: Vec<Edited>
+    loose: Vec<Loose>
+    warnings: Vec<str>
+}
+
+priv fn read_index(repo: git.Repo) -> git.index.Index needs { std.sys.Fs } fails { Failed } {
+    try { git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())? } catch {
+        git.index.Error.UnsupportedExtension { .. } => fail Failed { message: "This repository uses a split or sparse Git index, which Branchline cannot read yet." },
+        std.sys.IoError { kind, .. } => fail Failed { message: "The Git index could not be read: ${io_text(kind)}." },
+        _ => fail Failed { message: "The Git index is damaged or in an unknown format." },
+    }
+}
+
+/// Reads the index and, when `working` is set, compares it with every file on disk, one level of
+/// folders at a time and each level on every thread.
+priv fn scan(repo: git.Repo, fmt: git.ObjectFormat, request: Request, working: bool, label: str) -> Scan needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    // Taken before the read, so an index rewritten meanwhile only means more files are hashed.
+    let written = stat_of(repo.index_path())
+    // A committed review only uses the index to save reading trees, so it can do without.
+    let index = if working { read_index(repo)? } else { read_index(repo) ?? git.index.Index.empty() }
+    let out = Scan { index: move index, edited: [], loose: [], warnings: [] }
+    if !working || out.index.has_conflicts() { return out }
+    if !out.index.is_sorted() { fail Failed { message: "The Git index is out of order. Run git status in this repository, then refresh." } }
+
+    let core = settings(repo)
+    let base_rules = walk.Ignore.empty()
+    if core.ignore_case { base_rules.set_fold(walk.CaseMode.Insensitive) }
+    let shared: Vec<u8> = if core.excludes is .Some(p) { read_quiet(p) } else { request.ignore.clone() }
+    base_rules.add_bytes_tiered("", walk.BaseKind.UnderRoot, literal_braces(move shared), walk.Tier.Global)
+    base_rules.add_bytes_tiered("", walk.BaseKind.UnderRoot, literal_braces(read_quiet("${repo.common_dir}/info/exclude")), walk.Tier.Exclude)
+    let rules: Vec<walk.Ignore> = [move base_rules]
+
+    let written_ns: i64 = if written is .Some(st) { st.modified.ns } else { 0 }
+    let entries = out.index.len()
+    let t = Tracked { index: move out.index, root: repo.root.clone(), written_ns, file_mode: core.file_mode }
+    let dirty: Vec<u64> = []
+    let gone: Vec<u64> = []
+    let loose: Vec<str> = []
+    let groups: Vec<Group> = []
+    let level: Vec<Folder> = [Folder { rel: "", lo: 0, hi: entries, rules: 0, ignored: false, group: 0, starts_group: false }]
+    let depth: u64 = 0
+    while level.len() > 0 && depth < MAX_DEPTH {
+        let listed = std.tasks.par_map_dynamic(level.view_of(), 4, { f => list_folder(t, rules.view_of(), f) })
+        let next: Vec<Folder> = []
+        for k in 0..listed.len() {
+            if listed[k].error is .Some(message) { fail Failed { message: message.clone() } }
+            let mine = level[k].rules
+            if listed[k].rules.len() > 0 {
+                mine = rules.len()
+                rules.push(listed[k].rules[0].clone())
+            }
+            for i in listed[k].dirty { dirty.push(i) }
+            for i in listed[k].gone { gone.push(i) }
+            let g = listed[k].group
+            if g == 0 {
+                for p in listed[k].untracked { loose.push(p.clone()) }
+            } else {
+                groups[g - 1].count += listed[k].untracked.len()
+                if groups[g - 1].count > UNTRACKED_FOLDER_LIMIT { groups[g - 1].files.clear() }
+                else { for p in listed[k].untracked { groups[g - 1].files.push(p.clone()) } }
+            }
+            for f in listed[k].folders {
+                let group = f.group
+                if f.starts_group {
+                    groups.push(Group { name: "${f.rel}/", count: 0, files: [] })
+                    group = groups.len()
+                }
+                next.push(Folder { rel: f.rel.clone(), lo: f.lo, hi: f.hi, rules: mine, ignored: f.ignored, group, starts_group: false })
+            }
+        }
+        level = move next
+        depth += 1
+    }
+    for g in groups {
+        if g.count > UNTRACKED_FOLDER_LIMIT {
+            out.warnings.push("${label}: untracked folder “${g.name}” has ${grouped(g.count)} files, so it was left out. Add it to .gitignore, or stage the files you want to review.")
+        } else {
+            for p in g.files { loose.push(p.clone()) }
+        }
+    }
+
+    // Only files that may differ are read, and never those of a folder left out above.
+    let paths: Vec<str> = Vec.with_capacity(dirty.len() + loose.len())
+    for i in dirty {
+        let .Some(e) = t.index.entry(i) else { continue }
+        paths.push(std.text.from_utf8_lossy(e.path(t.index)))
+    }
+    for p in loose { paths.push(p.clone()) }
+    let root = t.root.clone()
+    let reads = std.tasks.par_map_dynamic(paths.view_of(), 1, { p => try_disk(root, p, fmt) })
+    for k in 0..reads.len() {
+        if reads[k].error is .Some(message) { fail Failed { message: message.clone() } }
+        if k >= dirty.len() {
+            if reads[k].disk is .Some(disk) { out.loose.push(Loose { path: paths[k].clone(), disk }) }
+            continue
+        }
+        let i = dirty[k]
+        let .Some(e) = t.index.entry(i) else { continue }
+        let disk = reads[k].disk
+        if disk is .Some(d) {
+            if !t.file_mode && !is_kind(d.entry.mode, LINK) && !is_kind(e.mode, LINK) {
+                d.entry.mode = e.mode
+                disk = .Some(d)
+            }
+            if !e.intent_to_add() && t.index.entry_oid(i) == .Some(d.entry.oid) && d.entry.mode == canon(e.mode) { continue }
+        }
+        out.edited.push(Edited { at: i, disk })
+    }
+    for i in gone {
+        let .Some(e) = t.index.entry(i) else { continue }
+        if is_kind(e.mode, GITLINK) || e.skip_worktree() { continue }
+        out.edited.push(Edited { at: i, disk: .None })
+    }
+    out.index = move t.index
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Renames, as `git diff -M` finds them
+// ---------------------------------------------------------------------------------------------
+
+/// A file as a sorted list of `hash << 32 | bytes`, one per distinct line (or 64-byte piece).
+priv struct Spans { size: u64, spans: Vec<u64> }
+
+@overflow(wrap)
+priv fn spans_of(data: [u8]) -> Spans {
+    let n = data.len()
+    let window = std.num.min(n, 8000)
+    let text = std.bytes.find_byte(data, 0, window, 0) >= window
+    let raw: Vec<u64> = Vec.with_capacity(n / 24 + 8)
+    let a: u32 = 0
+    let b: u32 = 0
+    let count: u64 = 0
+    for i in 0..n {
+        let c = data[i]
+        if c == '\r' && text && i + 1 < n && data[i + 1] == '\n' { continue }
+        let was = a
+        a = (a << 7) ^ (b >> 25)
+        b = (b << 7) ^ (was >> 25)
+        a += c.to_u32()
+        count += 1
+        if count < 64 && c != '\n' { continue }
+        raw.push((((a + b * 0x61) % 107_927).to_u64() << 32) | count)
+        a = 0
+        b = 0
+        count = 0
+    }
+    if count > 0 { raw.push((((a + b * 0x61) % 107_927).to_u64() << 32) | count) }
+    raw.sort()
+    let spans: Vec<u64> = Vec.with_capacity(raw.len())
+    for s in raw {
+        let last = spans.len()
+        if last > 0 && (spans[last - 1] >> 32) == (s >> 32) { spans[last - 1] += s & 0xFFFF_FFFF } else { spans.push(s) }
+    }
+    Spans { size: n, spans }
+}
+
+/// How much of the bigger file is also in the other, out of [[FULL_SCORE]].
+priv fn similarity(a: Spans, b: Spans, least: u64) -> u64 {
+    let big = std.num.max(a.size, b.size)
+    let small = std.num.min(a.size, b.size)
+    if small == 0 || big * (FULL_SCORE - least) < (big - small) * FULL_SCORE { return 0 }
+    let x: [u64] = a.spans.view_of()
+    let y: [u64] = b.spans.view_of()
+    let i: u64 = 0
+    let j: u64 = 0
+    let same: u64 = 0
+    while i < x.len() && j < y.len() {
+        let hx = x[i] >> 32
+        let hy = y[j] >> 32
+        if hx == hy {
+            same += std.num.min(x[i] & 0xFFFF_FFFF, y[j] & 0xFFFF_FFFF)
+            i += 1
+            j += 1
+        } else if hx < hy {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    same * FULL_SCORE / big
+}
+
+priv fn base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    path[i..path.len()].clone()
+}
+
+@derive(Copy)
+priv struct Pair { from: u64, to: u64, score: u64, same_name: bool, used: bool }
+
+/// Whether `a` ranks below `b`.
+priv fn is_worse(a: Pair, b: Pair) -> bool {
+    if !a.used || !b.used { return !a.used && b.used }
+    if a.score != b.score { return a.score < b.score }
+    !a.same_name && b.same_name
+}
+
+priv fn side_bytes(mut store: git.object.Store, root: str, c: Change, new: bool) -> Vec<u8> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if new && c.on_disk {
+        return std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_nofollow("${root}/${c.path}", store.max_object_bytes)?)
+    }
+    match if new { c.new } else { c.old } {
+        .Some(e) => store.read_blob(e.oid)?,
+        .None => [],
+    }
+}
+
+/// Reads and splits the files at `wanted` that `table` lacks. Answers false once `budget` runs out.
+priv fn fill(
+    mut store: git.object.Store, root: str, changes: [Change], wanted: [u64], new: bool, mut table: Vec<Option<Spans>>, mut budget: u64,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let at: u64 = 0
+    while at < wanted.len() {
+        let batch: Vec<u64> = []
+        let texts: Vec<Vec<u8>> = []
+        while at < wanted.len() && batch.len() < 64 {
+            let c = wanted[at]
+            at += 1
+            if table[c] is .Some(_) { continue }
+            // Git only scores regular files; an unreadable or oversized one just isn't similar.
+            let entry = if new { changes[c].new } else { changes[c].old }
+            let regular = entry is .Some(e) && is_kind(e.mode, 0x8000)
+            let data: Vec<u8> = if regular { side_bytes(mut store, root, changes[c], new) ?? [] } else { [] }
+            if data.len() > budget { return false }
+            budget -= data.len()
+            batch.push(c)
+            texts.push(move data)
+        }
+        let done = std.tasks.par_map_dynamic(texts.view_of(), 1, { t => spans_of(t) })
+        for k in 0..batch.len() { table[batch[k]] = .Some(done[k].clone()) }
+    }
+    true
+}
+
+priv fn score(table: [Option<Spans>], from: u64, to: u64, least: u64) -> u64 {
+    if table[from] is .Some(a) {
+        if table[to] is .Some(b) { return similarity(a, b, least) }
+    }
+    0
+}
+
+/// The best few sources for one new file, kept the way Git keeps them.
+priv fn best_sources(table: [Option<Spans>], names: [str], sources: [u64], to: u64) -> Vec<Pair> {
+    let best: Vec<Pair> = []
+    for _i in 0..CANDIDATES { best.push(Pair { from: 0, to, score: 0, same_name: false, used: false }) }
+    for from in sources {
+        let p = Pair { from, to, score: score(table, from, to, MIN_SCORE), same_name: names[from] == names[to], used: true }
+        let worst: u64 = 0
+        for i in 1..CANDIDATES {
+            if is_worse(best[i], best[worst]) { worst = i }
+        }
+        if is_worse(best[worst], p) { best[worst] = p }
+    }
+    best
+}
+
+/// Pairs deleted files with added ones. Answers whether it had to stop short of every pair.
+priv fn find_renames(mut store: git.object.Store, root: str, mut changes: Vec<Change>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let sources: Vec<u64> = []
+    let targets: Vec<u64> = []
+    for i in 0..changes.len() {
+        if changes[i].new is .None { sources.push(i) } else if changes[i].old is .None { targets.push(i) }
+    }
+    if sources.len() == 0 || targets.len() == 0 { return false }
+
+    let names: Vec<str> = Vec.with_capacity(changes.len())
+    let source_of: Vec<Option<u64>> = Vec.with_capacity(changes.len())
+    let used: Vec<bool> = Vec.with_capacity(changes.len())
+    for c in changes {
+        names.push(base_name(c.path))
+        source_of.push(.None)
+        used.push(false)
+    }
+
+    // The same contents, preferring the same file name.
+    let by_oid: Map<git.Oid, Vec<u64>> = Map.new()
+    for s in sources {
+        if changes[s].old is .Some(e) { by_oid.push_entry(e.oid, s) }
+    }
+    for d in targets {
+        let .Some(e) = changes[d].new else { continue }
+        if by_oid.get_view(e.oid) is .Some(same) {
+            let left: u64 = 100
+            let best: Option<u64> = .None
+            for k in 0..same.len() {
+                let s = same[k]
+                if used[s] { continue }
+                let .Some(o) = changes[s].old else { continue }
+                if !(is_kind(o.mode, 0x8000) && is_kind(e.mode, 0x8000)) && o.mode != e.mode { continue }
+                if names[s] == names[d] {
+                    best = .Some(s)
+                    break
+                }
+                if best is .None { best = .Some(s) }
+                left -= 1
+                if left == 0 { break }
+            }
+            if best is .Some(s) {
+                source_of[d] = best
+                used[s] = true
+            }
+        }
+    }
+
+    let budget = MAX_RENAME_BYTES
+    let table: Vec<Option<Spans>> = Vec.with_capacity(changes.len())
+    for _c in changes { table.push(.None) }
+    let limited = false
+
+    // Files that only moved to another folder: a name found once on each side.
+    let from_name: Map<str, (u64, u64)> = Map.new()
+    for s in sources {
+        if used[s] { continue }
+        let n = if from_name.lookup(names[s]) is .Some(v) { v.1 } else { 0 }
+        from_name.insert(names[s].clone(), (s, n + 1))
+    }
+    let to_name: Map<str, (u64, u64)> = Map.new()
+    for d in targets {
+        if source_of[d] is .Some(_) { continue }
+        let n = if to_name.lookup(names[d]) is .Some(v) { v.1 } else { 0 }
+        to_name.insert(names[d].clone(), (d, n + 1))
+    }
+    let pairs: Vec<(u64, u64)> = []
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    for s in sources {
+        if used[s] { continue }
+        if from_name.lookup(names[s]) is .Some(a) && a.1 == 1 {
+            if to_name.lookup(names[s]) is .Some(b) && b.1 == 1 {
+                pairs.push((s, b.0))
+                left.push(s)
+                right.push(b.0)
+            }
+        }
+    }
+    if !fill(mut store, root, changes, left, false, mut table, mut budget) { limited = true }
+    if !limited && !fill(mut store, root, changes, right, true, mut table, mut budget) { limited = true }
+    for (s, d) in pairs {
+        if score(table, s, d, MIN_NAME_SCORE) >= MIN_NAME_SCORE {
+            source_of[d] = .Some(s)
+            used[s] = true
+        }
+    }
+
+    // Every remaining pair, while there are few enough.
+    let rest_from: Vec<u64> = []
+    let rest_to: Vec<u64> = []
+    for s in sources { if !used[s] { rest_from.push(s) } }
+    for d in targets { if source_of[d] is .None { rest_to.push(d) } }
+    if rest_from.len() * rest_to.len() > MAX_PAIRS { limited = true }
+    if !limited && rest_from.len() > 0 && rest_to.len() > 0 {
+        limited = !fill(mut store, root, changes, rest_from, false, mut table, mut budget)
+            || !fill(mut store, root, changes, rest_to, true, mut table, mut budget)
+        let steps: u64 = 0
+        for s in rest_from { if table[s] is .Some(x) { steps += x.spans.len() * rest_to.len() } }
+        for d in rest_to { if table[d] is .Some(x) { steps += x.spans.len() * rest_from.len() } }
+        if steps > MAX_RENAME_STEPS { limited = true }
+        if !limited {
+            let found = std.tasks.par_map_dynamic(rest_to.view_of(), 1, { d => best_sources(table, names, rest_from, d) })
+            let ranked: Vec<Pair> = []
+            for f in found { for p in f { if p.used && p.score >= MIN_SCORE { ranked.push(p) } } }
+            // A stable order: ties go to the earlier path, as in Git.
+            ranked.sort_by { a, b => if is_worse(b, a) { .Less } else if is_worse(a, b) { .Greater } else { .Equal } }
+            for p in ranked {
+                if used[p.from] || source_of[p.to] is .Some(_) { continue }
+                source_of[p.to] = .Some(p.from)
+                used[p.from] = true
+            }
+        }
+    }
+
+    let kept: Vec<Change> = Vec.with_capacity(changes.len())
+    for i in 0..changes.len() {
+        if used[i] { continue }
+        let c = changes[i].clone()
+        if source_of[i] is .Some(s) {
+            c.old = changes[s].old
+            c.old_path = .Some(changes[s].path.clone())
+            c.status = .Renamed
+        }
+        kept.push(move c)
+    }
+    changes = move kept
+    limited
+}
+
+// ---------------------------------------------------------------------------------------------
+// One repository
+// ---------------------------------------------------------------------------------------------
+
+priv fn entry_of(mode: u32, oid: Option<git.Oid>) -> Option<Entry> {
+    if mode == 0 { return .None }
+    if oid is .Some(id) { .Some(Entry { mode: canon(mode), oid: id }) } else { .None }
+}
+
+priv fn status_of(old: Option<Entry>, new: Option<Entry>) -> Status {
+    let .Some(a) = old else { return .Added }
+    let .Some(b) = new else { return .Deleted }
+    if (a.mode & KIND) != (b.mode & KIND) { .TypeChanged } else { .Modified }
+}
+
+/// Looks a path up in a diff, which is sorted by path.
+priv fn delta(deltas: [git.diff.FileDiff], path: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = deltas.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match deltas[mid].path.cmp(path) {
+            .Less => lo = mid + 1,
+            .Equal => return .Some(mid),
+            .Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+/// A path's entry in the tree that `deltas` compares with the index.
+priv fn tree_entry(index: git.index.Index, deltas: [git.diff.FileDiff], path: str) -> Option<Entry> {
+    if delta(deltas, path) is .Some(i) { return entry_of(deltas[i].old_mode, deltas[i].old_oid) }
+    let .Some(i) = index.find(path) else { return .None }
+    let .Some(e) = index.entry(i) else { return .None }
+    if !e.stage0() || e.intent_to_add() { return .None }
+    entry_of(e.mode, index.entry_oid(i))
+}
+
+/// The submodules of the tree that `deltas` compares with the index: those of the index, corrected
+/// by the difference, so a big tree is never read in full.
+priv fn add_modules(index: git.index.Index, deltas: [git.diff.FileDiff], mut into: Set<str>) {
+    for d in deltas { if is_kind(d.old_mode, GITLINK) { let _ = into.insert(d.path.clone()) } }
+    if !index.has_gitlinks() { return }
+    for i in 0..index.len() {
+        let .Some(e) = index.entry(i) else { continue }
+        if !is_kind(e.mode, GITLINK) { continue }
+        let path: str = std.text.from_utf8_lossy(e.path(index))
+        if delta(deltas, path) is .None { let _ = into.insert(path) }
+    }
+}
+
+priv fn to_index(mut store: git.object.Store, tree: git.Oid, index: git.index.Index) -> Vec<git.diff.FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    git.diff.diff_tree_to_index(mut store, .Some(tree), index, git.diff.TreeDiffOptions.default())?
+}
+
+/// The submodules to visit when a repository could not be compared: `HEAD` only finds them, it never
+/// stands in for a missing branch.
+priv fn discover_modules(repo: git.Repo, commits: [git.Oid]) -> Vec<str> needs { std.sys.Fs } {
+    let index = read_index(repo) ?? git.index.Index.empty()
+    for c in commits {
+        // The failure that led here is already reported, so one more adds nothing.
+        let found = modules_at(repo, c, index) ?? []
+        if found.len() > 0 { return found }
+    }
+    []
+}
+
+priv fn modules_at(repo: git.Repo, commit: git.Oid, index: git.index.Index) -> Vec<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let store = git.object.Store.open(repo)?
+    let tree = store.peel_to_tree(commit)?
+    let found: Set<str> = Set.new()
+    add_modules(index, to_index(mut store, tree, index)?, mut found)
+    let out: Vec<str> = []
+    for m in found.items_view() { out.push(m.clone()) }
+    out
+}
+
+/// Six octal digits, as Git prints a mode.
+priv fn octal(mode: u32) -> str {
+    let out: str = ""
+    for i in 0..6 {
+        let digit = (mode >> ((5 - i) * 3).to_u32()) & 7
+        out.push("$digit")
+    }
+    out
+}
+
+priv fn hex_digest(text: str) -> str {
+    let digest = std.crypto.sha256(text)
+    let out: str = ""
+    std.enc.push_hex(mut out, digest, 32)
+    out
+}
+
+priv fn fingerprint(folder: str, old_path: str, path: str, old: Option<Entry>, new: Option<Entry>) -> str {
+    let parts: Vec<str> = [folder.clone(), old_path.clone(), path.clone()]
+    for side in [old, new] {
+        if side is .Some(e) {
+            parts.push(octal(e.mode))
+            parts.push(e.oid.to_hex())
+        } else {
+            parts.push("000000")
+            parts.push("")
+        }
+    }
+    hex_digest(std.json.encode(parts))
+}
+
+priv fn open_and_merge(repo: git.Repo, base: git.Oid, feature: git.Oid) -> (git.object.Store, Vec<git.Oid>) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let store = git.object.Store.open(repo)?
+    let bases = git.rev.merge_bases(mut store, base, feature)?
+    (move store, move bases)
+}
+
+priv fn compare(
+    repo: git.Repo, request: Request, label: str, folder: str, mut status: Repo, mut files: Vec<File>, mut warnings: Vec<str>,
+    mut modules: Set<str>, mut commits: Vec<git.Oid>, mut keep: Option<git.object.Store>,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Failed, git.Error, std.sys.IoError } {
+    let fmt = repo.object_format()?
+    let head = head_of(repo, fmt)?
+    status.branch = head.branch.clone()
+    if head.commit is .Some(c) { commits.push(c) }
+    let feature = branch(repo, fmt, request.feature)?
+    commits.clear()
+    commits.push(feature.oid)
+    if head.commit is .Some(c) { commits.push(c) }
+    let base = branch(repo, fmt, request.base)?
+    let current = head.branch ?? ""
+    let working = request.working && head.branch is .Some(_) && current == feature.short && head.commit == .Some(feature.oid)
+
+    // The disk scan needs no Git objects, so it runs while they are opened.
+    let ((store, bases), disk) = all {
+        open_and_merge(repo, base.oid, feature.oid)?,
+        scan(repo, fmt, request, working, label)?,
+    }
+    if bases.len() == 0 { fail Failed { message: "“${request.base}” and “${request.feature}” have no common ancestor." } }
+    if bases.len() > 1 {
+        fail Failed { message: "Multiple merge bases were found (criss-cross history). Resolve the branch history outside Branchline before reviewing this repository." }
+    }
+    status.base_commit = .Some(bases[0])
+    status.head_commit = .Some(feature.oid)
+    status.working = working
+    if request.working && !working {
+        let now: str = if head.branch is .Some(b) { b.clone() } else { "detached HEAD" }
+        warnings.push("${label}: working changes excluded because “${request.feature}” is not the checked-out feature revision (current: ${now}).")
+    }
+    if working && disk.index.has_conflicts() {
+        fail Failed { message: "The working tree has unresolved merge conflicts. Resolve them outside Branchline, or turn off working changes to review committed changes." }
+    }
+
+    let old_tree = store.peel_to_tree(bases[0])?
+    let new_tree = store.peel_to_tree(feature.oid)?
+    let from_head = to_index(mut store, new_tree, disk.index)?
+    add_modules(disk.index, from_head, mut modules)
+    if working {
+        for i in 0..if disk.index.has_gitlinks() { disk.index.len() } else { 0 } {
+            let .Some(e) = disk.index.entry(i) else { continue }
+            if is_kind(e.mode, GITLINK) { let _ = modules.insert(std.text.from_utf8_lossy(e.path(disk.index))) }
+        }
+    }
+    let deltas: Vec<git.diff.FileDiff> = if !working {
+        git.diff.diff_trees(mut store, .Some(old_tree), .Some(new_tree), git.diff.TreeDiffOptions.default())?
+    } else if old_tree == new_tree {
+        from_head.clone()
+    } else {
+        to_index(mut store, old_tree, disk.index)?
+    }
+    for d in deltas {
+        if is_kind(d.old_mode, GITLINK) && !modules.contains(d.path) {
+            warnings.push("${label}: submodule “${d.path}” was removed from the feature branch; its gitlink is not a line-reviewable file.")
+        }
+    }
+
+    for w in disk.warnings { warnings.push(w.clone()) }
+
+    // What differs on disk replaces what the index says.
+    let edits: Map<str, Option<Disk>> = Map.new()
+    for e in disk.edited {
+        let .Some(entry) = disk.index.entry(e.at) else { continue }
+        edits.insert(std.text.from_utf8_lossy(entry.path(disk.index)), e.disk)
+    }
+    let changes: Vec<Change> = []
+    for d in deltas {
+        if is_kind(d.old_mode, GITLINK) || is_kind(d.new_mode, GITLINK) { continue }
+        let c = Change {
+            path: d.path.clone(), old_path: .None, old: entry_of(d.old_mode, d.old_oid), new: entry_of(d.new_mode, d.new_oid),
+            size: .None, on_disk: false, status: .Modified,
+        }
+        if edits.remove(d.path) is .Some(edit) { put_on_disk(mut c, edit) }
+        changes.push(move c)
+    }
+    for path in edits.keys_view() {
+        let .Some(edit) = edits.lookup(path) else { continue }
+        let c = Change {
+            path: path.clone(), old_path: .None, old: tree_entry(disk.index, [], path), new: .None, size: .None, on_disk: false, status: .Modified,
+        }
+        put_on_disk(mut c, edit)
+        changes.push(move c)
+    }
+    changes.retain { c => c.old != c.new }
+    changes.sort_by { a, b => a.path.cmp(b.path) }
+    for c in mut changes { c.status = status_of(c.old, c.new) }
+    status.renames_limited = find_renames(mut store, repo.root, mut changes)
+
+    // Untracked files go on top, so they never count as the new name of a deleted file.
+    let at: Map<str, u64> = Map.new()
+    if disk.loose.len() > 0 { for i in 0..changes.len() { at.insert(changes[i].path.clone(), i) } }
+    for l in disk.loose {
+        let old: Option<Entry> = if delta(deltas, l.path) is .Some(i) { entry_of(deltas[i].old_mode, deltas[i].old_oid) } else { .None }
+        if old is .Some(e) && is_kind(e.mode, GITLINK) { continue }
+        let owned = for m in modules.items_view() { if is_inside(m, l.path) { break true } } else { false }
+        if owned { continue }
+        let c = Change {
+            path: l.path.clone(), old_path: .None, old, new: .Some(l.disk.entry), size: .Some(l.disk.size), on_disk: true,
+            status: if old is .None { .Added } else { .Modified },
+        }
+        if at.lookup(l.path) is .Some(i) { changes[i] = move c } else { changes.push(move c) }
+    }
+
+    for c in changes {
+        if c.old_path is .None && c.old == c.new { continue }
+        let old_path: str = if c.old_path is .Some(p) { p.clone() } else { c.path.clone() }
+        files.push(File {
+            id: join(folder, c.path), repo: 0, folder: folder.clone(), path: c.path.clone(), old_path: c.old_path.clone(), status: c.status,
+            old: side(c.old, false, .None), new: side(c.new, c.on_disk, c.size),
+            fingerprint: fingerprint(folder, old_path, c.path, c.old, c.new),
+            working: working && c.new != tree_entry(disk.index, from_head, c.path),
+        })
+    }
+    if working {
+        let now = head_of(repo, fmt)?
+        if now.branch != head.branch || now.commit != head.commit {
+            files.clear()
+            fail Failed { message: "The checkout changed during refresh. Refresh to retry against a consistent feature branch." }
+        }
+    }
+    keep = .Some(move store)
+}
+
+priv fn put_on_disk(mut c: Change, edit: Option<Disk>) {
+    if edit is .Some(d) {
+        c.new = .Some(d.entry)
+        c.size = .Some(d.size)
+        c.on_disk = true
+    } else {
+        c.new = .None
+    }
+}
+
+priv fn side(e: Option<Entry>, on_disk: bool, size: Option<u64>) -> Side {
+    let .Some(entry) = e else { return Side { source: .Absent, mode: 0, oid: .None, size: .None } }
+    Side { source: if on_disk { .Disk } else { .Blob }, mode: entry.mode, oid: .Some(entry.oid), size }
+}
+
+priv fn label_of(folder: str) -> str { if folder == "." { "Root repository" } else { folder.clone() } }
+
+priv fn blank(folder: str, root: str) -> Repo {
+    Repo { folder: folder.clone(), root: root.clone(), branch: .None, base_commit: .None, head_commit: .None, working: false, error: .None, renames_limited: false }
+}
+
+priv fn visit(v: Visit, request: Request) -> Visited needs { std.sys.Fs, std.tasks.Tasks } {
+    let label = label_of(v.folder)
+    let out = Visited { repo: blank(v.folder, v.path), files: [], warnings: [], modules: [], store: .None }
+    let modules: Set<str> = Set.new()
+    let commits: Vec<git.Oid> = []
+    let opened: Option<git.Repo> = .None
+    let problem: Option<str> = try {
+        let repo = git.discover(v.path)?
+        if repo.root != v.path { fail Failed { message: "Submodule is not initialized. Initialize it outside Branchline, then refresh." } }
+        opened = .Some(move repo)
+        .None
+    } catch {
+        Failed { message } => .Some(message),
+        std.sys.IoError { kind, .. } => .Some(io_text(kind)),
+        e => .Some(git_text(e)),
+    }
+    if problem is .Some(p) {
+        let text: str = "Repository unavailable or uninitialized: ${p}"
+        out.warnings.push("${label}: ${text}")
+        out.repo.error = .Some(text)
+        return out
+    }
+    let .Some(repo) = opened else { return out }
+    let failed: Option<str> = try {
+        compare(repo, request, label, v.folder, mut out.repo, mut out.files, mut out.warnings, mut modules, mut commits, mut out.store)?
+        .None
+    } catch {
+        Failed { message } => .Some(message),
+        std.sys.IoError { kind, .. } => .Some(io_text(kind)),
+        e => .Some(git_text(e)),
+    }
+    if failed is .Some(text) {
+        out.files.clear()
+        out.warnings.push("${label}: ${text}")
+        out.repo.error = .Some(text.clone())
+        if modules.len() == 0 {
+            for m in discover_modules(repo, commits) { let _ = modules.insert(m.clone()) }
+        }
+    }
+    for m in modules.items_view() { out.modules.push(m.clone()) }
+    out.modules.sort()
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------------------------
+
+/// Lists everything `feature` changed since it left `base`, in the repository at `path` and in each
+/// of its submodules. With `working`, repositories that have `feature` checked out are compared as
+/// they are on disk. Fails only when `path` is not in a repository: anything wrong with one
+/// repository is in its `error` and in `warnings`.
+pub fn snapshot(path: str, base: str, feature: str, working: bool) -> Snapshot needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Failed } {
+    let root: str = try { git.discover(path)?.root } catch {
+        std.sys.IoError { kind, .. } => fail Failed { message: "“${path}” could not be opened: ${io_text(kind)}." },
+        e => fail Failed { message: "“${path}” could not be opened: ${git_text(e)}" },
+    }
+    let shared: Vec<u8> = if walk.resolve_global_ignore_env() is .Some(p) { read_quiet(p) } else { [] }
+    let request = Request { base: base.clone(), feature: feature.clone(), working, ignore: move shared }
+    let found: Vec<Visited> = []
+    let seen: Set<str> = Set.new()
+    let pending: Vec<Visit> = [Visit { path: root.clone(), folder: ".", depth: 0 }]
+    while pending.len() > 0 {
+        let ready: Vec<Visit> = []
+        for v in pending {
+            let problem: Option<str> = .None
+            let real: str = try { std.path.resolve(v.path)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    problem = .Some(io_text(kind))
+                    ""
+                },
+            }
+            if problem is .None && !is_inside(root, real) { problem = .Some("Submodule resolves outside the selected repository.") }
+            if problem is .None && (v.depth > MAX_NESTING || !seen.insert(real.clone())) {
+                problem = .Some("Repeated or excessively nested submodule path.")
+            }
+            if problem is .Some(p) {
+                let text: str = "Repository unavailable or uninitialized: ${p}"
+                let repo = blank(v.folder, v.path)
+                repo.error = .Some(text.clone())
+                found.push(Visited { repo, files: [], warnings: ["${label_of(v.folder)}: ${text}"], modules: [], store: .None })
+            } else {
+                ready.push(Visit { path: real, folder: v.folder.clone(), depth: v.depth })
+            }
+        }
+        let next: Vec<Visit> = []
+        let results = std.tasks.par_map_dynamic(ready.view_of(), 1, { v => visit(v, request) })
+        let k: u64 = 0
+        for r in move results {
+            for m in r.modules {
+                if is_safe(m) {
+                    next.push(Visit { path: "${ready[k].path}/${m}", folder: join(ready[k].folder, m), depth: ready[k].depth + 1 })
+                } else {
+                    r.warnings.push("${label_of(ready[k].folder)}: unsafe submodule path “${m}” skipped.")
+                }
+            }
+            found.push(move r)
+            k += 1
+        }
+        pending = move next
+    }
+
+    found.sort_by { a, b => a.repo.folder.cmp(b.repo.folder) }
+    let out = Snapshot { files: [], repos: [], warnings: [], fingerprint: "", stores: [] }
+    for v in move found {
+        for f in mut v.files { f.repo = out.repos.len() }
+        out.files.append_move(move v.files)
+        out.warnings.append_move(move v.warnings)
+        out.repos.push(move v.repo)
+        out.stores.push(move v.store)
+    }
+    out.files.sort_by { a, b => a.id.cmp(b.id) }
+    out.warnings.sort()
+    let parts: Vec<str> = []
+    for f in out.files { parts.push(f.id.clone()); parts.push(f.fingerprint.clone()) }
+    for r in out.repos {
+        parts.push(r.folder.clone())
+        parts.push(r.branch.clone() ?? "")
+        parts.push(if r.base_commit is .Some(c) { c.to_hex() } else { "" })
+        parts.push(if r.head_commit is .Some(c) { c.to_hex() } else { "" })
+        parts.push(if r.working { "working" } else { "committed" })
+    }
+    for w in out.warnings { parts.push(w.clone()) }
+    out.fingerprint = hex_digest(std.json.encode(parts))
+    out
+}
+
+/// Opens another object store for a repository, for loading files on another thread.
+pub fn open_store(repo: Repo) -> git.object.Store needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    git.object.Store.open(git.discover(repo.root)?)?
+}
+
+/// One side's contents, `.None` when over [[branchline.engine.TEXT_LIMIT]].
+priv fn contents(mut store: git.object.Store, repo: Repo, path: str, s: Side) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Failed, git.Error, std.sys.IoError } {
+    match s.source {
+        .Absent => return .Some([]),
+        .Blob => {
+            let .Some(oid) = s.oid else { return .Some([]) }
+            return try { .Some(store.read_blob(oid)?) } catch {
+                git.Error.ObjectTooLarge { .. } => .None,
+                _ => ?,
+            }
+        },
+        .Disk => (),
+    }
+    if (s.size ?? 0) > branchline.engine.TEXT_LIMIT { return .None }
+    // A folder on the way may have become a link since the scan: never read outside the repository.
+    let full: str = "${repo.root}/${path}"
+    let parent: str = std.path.parent(full) ?? repo.root
+    if !is_safe(path) || std.path.resolve(parent)? != parent { fail Failed { message: "File path leaves the repository: ${path}" } }
+    let data: Vec<u8> = if is_kind(s.mode, LINK) {
+        std.bytes.of_str(std.sys.Fs.read_link(full)?)
+    } else {
+        std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_nofollow(full, branchline.engine.TEXT_LIMIT)?)
+    }
+    if s.oid is .Some(oid) {
+        if git.Oid.hash_object(oid.format(), git.ObjectKind.Blob, data) != oid {
+            fail Failed { message: "File changed while reading: ${path}. Refresh to retry." }
+        }
+    }
+    .Some(move data)
+}
+
+/// Reads and diffs one file. Binary, non-UTF-8 and oversized files come back flagged, without rows;
+/// a link's text is its target. Fails when the file on disk is no longer the one in the snapshot.
+pub fn load(mut store: git.object.Store, repo: Repo, f: File) -> branchline.engine.FileDiff needs { std.sys.Fs } fails { Failed, git.Error, std.sys.IoError } {
+    let old_path: str = if f.old_path is .Some(p) { p.clone() } else { f.path.clone() }
+    let .Some(after) = contents(mut store, repo, f.path, f.new)? else { return branchline.engine.FileDiff { too_large: true } }
+    let .Some(before) = contents(mut store, repo, old_path, f.old)? else { return branchline.engine.FileDiff { too_large: true } }
+    branchline.engine.build(move before, move after)
+}

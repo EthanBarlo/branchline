@@ -1,0 +1,461 @@
+/// Tests against temporary repositories, checked against real `git diff --raw -M` and `git status`.
+namespace branchline.snapshot
+
+/// Runs a shell script in `dir` with a fixed identity and no user settings.
+priv fn sh(dir: str, script: str) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.cwd = dir.clone()
+    cmd.args.push("-ec")
+    cmd.args.push("git() { command git -c protocol.file.allow=always \"$$@\"; }\n${script}")
+    cmd.env = .Some([
+        "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+    ])
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code(0)) { std.sys.Stdio.eprintln("script failed: ${out.stderr}") }
+    assert out.status is .Code(0)
+    out.stdout
+}
+
+/// A repository on `feature` whose `main` holds `shared.txt`, then `script`.
+const START: str = "git init -q -b main; printf 'original\\n' > shared.txt; git add .; git commit -qm initial; git checkout -qb feature\n"
+
+priv fn take(dir: str, working: bool) -> Snapshot needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Failed } {
+    snapshot(dir, "main", "feature", working)?
+}
+
+priv fn find(s: Snapshot, id: str) -> File fails { std.NotFound } {
+    for f in s.files { if f.id == id { return f.clone() } }
+    fail std.NotFound {}
+}
+
+priv fn ids(s: Snapshot) -> str {
+    let out: Vec<str> = []
+    for f in s.files { out.push(f.id.clone()) }
+    std.text.join(out, " ")
+}
+
+priv fn line(status: str, old_mode: str, new_mode: str, old_oid: str, new_oid: str, old_path: str, path: str) -> str {
+    "${status} ${old_mode} ${new_mode} ${old_oid} ${new_oid} [${old_path}] ${path}"
+}
+
+priv fn hex_of(s: Side) -> str { if s.oid is .Some(o) { o.to_hex() } else { "-" } }
+
+/// What this module found in the root repository, one line for each file.
+priv fn ours(s: Snapshot) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in s.files {
+        if f.folder != "." { continue }
+        out.push(line(f.status.letter(), octal(f.old.mode), octal(f.new.mode), hex_of(f.old), hex_of(f.new), f.old_path.clone() ?? "", f.path))
+    }
+    out.sort()
+    out
+}
+
+/// The same lines from Git: `diff --raw -M` against the merge base, with untracked files from
+/// `status` on top. Git leaves out the hashes of files on disk, so a second index supplies them.
+priv fn gits(dir: str, working: bool) -> Vec<str> needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = sh(dir, if working { "git diff --raw --no-abbrev --ignore-submodules=all -M -z $$(git merge-base main feature) --" }
+        else { "git diff --raw --no-abbrev --ignore-submodules=all -M -z $$(git merge-base main feature) feature --" })?
+    let oids: Map<str, (str, str)> = Map.new()
+    let loose: Vec<str> = []
+    if working {
+        let list = sh(dir, "i=$$(git rev-parse --git-path index); cp $$i $$i.copy; export GIT_INDEX_FILE=$$i.copy; git add -A 2>/dev/null; git ls-files -s -z")?
+        for item in list.split("\0") {
+            if item.len() == 0 { continue }
+            let tab = std.bytes.find_byte(item, 0, item.len(), '\t')
+            let info: str = item[0..tab].clone()
+            let words = info.split(" ")
+            oids.insert(item[tab + 1..item.len()].clone(), (words[0].clone(), words[1].clone()))
+        }
+        for item in sh(dir, "git status --porcelain -z -uall --no-renames")?.split("\0") {
+            if item.starts_with("?? ") && !item.ends_with("/") { loose.push(item[3..item.len()].clone()) }
+        }
+    }
+    let out: Map<str, str> = Map.new()
+    let old_of: Map<str, (str, str)> = Map.new()
+    for item in sh(dir, "git ls-tree -r -z $$(git merge-base main feature)")?.split("\0") {
+        if item.len() == 0 { continue }
+        let tab = std.bytes.find_byte(item, 0, item.len(), '\t')
+        let info: str = item[0..tab].clone()
+        let words = info.split(" ")
+        old_of.insert(item[tab + 1..item.len()].clone(), (words[0].clone(), words[2].clone()))
+    }
+    let parts = raw.split("\0")
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let first: str = parts[i][1..parts[i].len()].clone()
+        let head = first.split(" ")
+        let status: str = head[4][0..1].clone()
+        let renamed = status == "R"
+        let old_path: str = if renamed { parts[i + 1].clone() } else { "" }
+        let path: str = if renamed { parts[i + 2].clone() } else { parts[i + 1].clone() }
+        i += if renamed { 3 } else { 2 }
+        if head[0] == "160000" || head[1] == "160000" { continue }
+        let none = "0000000000000000000000000000000000000000"
+        let old: str = if head[2] == none { "-" } else { head[2].clone() }
+        let new: str = head[3].clone()
+        if new == none { new = if status != "D" && oids.lookup(path) is .Some(v) { v.1 } else { "-" } }
+        out.insert(path.clone(), line(status, head[0], head[1], old, new, old_path, path))
+    }
+    for path in loose {
+        let .Some(v) = oids.lookup(path) else { continue }
+        if old_of.lookup(path) is .Some(o) {
+            // Taken out of the index but still on disk, as it was: no change.
+            if o.0 == v.0 && o.1 == v.1 { let _ = out.remove(path) }
+            else { out.insert(path.clone(), line("M", o.0, v.0, o.1, v.1, "", path)) }
+        } else { out.insert(path.clone(), line("A", "000000", v.0, "-", v.1, "", path)) }
+    }
+    let lines: Vec<str> = []
+    for k in out.keys_view() { if out.lookup(k) is .Some(l) { lines.push(l) } }
+    lines.sort()
+    lines
+}
+
+/// Compares both kinds of review with Git, line by line, and answers the working one.
+priv fn check_like_git(dir: str) -> Snapshot needs { std.test.Asserts, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Failed, std.sys.IoError } {
+    let committed = take(dir, false)?
+    assert std.text.join(ours(committed), "\n") == std.text.join(gits(dir, false)?, "\n")
+    let working = take(dir, true)?
+    assert std.text.join(ours(working), "\n") == std.text.join(gits(dir, true)?, "\n")
+    working
+}
+
+test "staged, unstaged, untracked and ignored files, without what only the target changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "${START}
+            echo 'feature commit' > shared.txt; git commit -qam feature
+            git checkout -q main; echo no > target-only.txt; git add .; git commit -qm target; git checkout -q feature
+            echo staged > shared.txt; git add shared.txt; echo 'final worktree' > shared.txt
+            printf 'ignored.txt\\n*.log\\n!keep.log\\n/build/\\n{x}.txt\\n' > .gitignore
+            echo a > ignored.txt; echo a > a.log; echo a > keep.log; echo a > x.txt; echo a > '{x}.txt'
+            mkdir -p build sub/build; echo a > build/out; echo a > sub/build/out
+            echo '*.tmp' > sub/.gitignore; echo a > sub/a.tmp; echo a > a.tmp
+            echo a > staged-new.txt; git add staged-new.txt; echo a > intent.txt; git add -N intent.txt
+            printf 'new file' > \"$$(printf 'new\\tfile\\nname é.txt')\"")?
+        let before = sh(dir, "git status --porcelain -z; shasum .git/index")?
+        let s = check_like_git(dir)?
+        assert s.warnings.len() == 0 && s.repos[0].working
+        let f = find(s, "shared.txt")?
+        assert f.working && f.new.source is .Disk
+        let store = open_store(s.repos[0])?
+        let d = load(mut store, s.repos[0], f)?
+        assert d.old_text == "original\n" && d.new_text == "final worktree\n"
+        assert take(dir, true)?.fingerprint == s.fingerprint
+        assert sh(dir, "git status --porcelain -z; shasum .git/index")? == before
+        assert ids(take(dir, false)?) == "shared.txt"
+    }
+}
+
+test "deleted, replaced and mode-changed files match Git" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "git init -q -b main; mkdir -p d/e many
+            for i in 1 2 3 4 5 6 7 8 9; do echo $$i > many/$$i; echo $$i > d/e/$$i; done
+            for f in gone unstaged-gone cached file-to-dir file-to-link run restored; do echo \"content of $$f\" > $$f; done
+            mkdir dir-to-file; echo inner > dir-to-file/inner; echo a > a.b; echo a > a-b; mkdir a; echo a > a/b
+            git add .; git commit -qm initial; git checkout -qb feature
+            git rm -q gone; git commit -qm gone
+            rm unstaged-gone many/3; rm -r d
+            git rm -q --cached cached; echo changed > cached; git rm -q --cached restored
+            rm file-to-dir; mkdir file-to-dir; echo x > file-to-dir/x
+            rm file-to-link; ln -s run file-to-link
+            rm -r dir-to-file; echo now > dir-to-file
+            chmod +x run; echo more >> a/b; touch a.b")?
+        let s = check_like_git(dir)?
+        assert find(s, "file-to-link")?.status is .TypeChanged
+        assert find(s, "cached")?.status is .Modified
+        assert find(s, "run")?.new.mode == EXECUTABLE
+        assert !find(s, "gone")?.working && find(s, "unstaged-gone")?.working
+    }
+}
+
+test "exact and edited renames match Git, on disk and committed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "git init -q -b main; mkdir -p src lib
+            for i in $$(seq 1 40); do for j in $$(seq 1 60); do echo \"file $$i line $$j $$((i * j * 7919 % 1000))\"; done > src/f$$i.txt; done
+            for i in 1 2 3; do echo same > src/same$$i; done; ln -s src/f1.txt link; : > empty
+            git add .; git commit -qm initial; git checkout -qb feature
+            git mv src/f1.txt \"$$(printf 'moved\\tname.txt')\"; git mv src/f2.txt lib/f2.txt; git mv link link2; git mv empty empty2
+            git mv src/f3.txt lib/f3.txt; echo extra >> lib/f3.txt
+            git mv src/f4.txt lib/other4.txt; sed -i.bak 's/line 1/LINE 1/' lib/other4.txt; rm lib/*.bak
+            git mv src/f5.txt lib/rewritten.txt; for j in $$(seq 1 60); do echo \"nothing alike $$j\"; done > lib/rewritten.txt
+            git mv src/f6.txt lib/half.txt; head -33 lib/half.txt > h; mv h lib/half.txt
+            git mv src/same1 lib/same1; git mv src/same2 lib/z; git rm -q src/same3
+            git add -A; git commit -qm rename
+            for i in 10 11 12 13 14 15; do git mv src/f$$i.txt lib/n$$i.txt; sed -i.bak \"s/line $$i/changed/\" lib/n$$i.txt; done; rm lib/*.bak
+            git mv src/f20.txt lib/f20.txt; git add -A
+            mv src/f21.txt lib/f21.txt; echo back > src/f20.txt; echo edit >> lib/n10.txt")?
+        let s = check_like_git(dir)?
+        let f = find(s, "moved\tname.txt")?
+        assert f.status is .Renamed && f.old_path == .Some("src/f1.txt")
+        let edited = find(s, "lib/other4.txt")?
+        assert edited.status is .Renamed && edited.old_path == .Some("src/f4.txt")
+        let store = open_store(s.repos[0])?
+        let d = load(mut store, s.repos[0], edited)?
+        assert d.added > 0 && d.added == d.removed
+        // An untracked file is never the new name of a deleted one.
+        assert find(s, "lib/f21.txt")?.status is .Added && find(s, "src/f21.txt")?.status is .Deleted
+        assert !s.repos[0].renames_limited
+    }
+}
+
+test "too many possible renames are cut short instead of stalling, keeping the sure ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "git init -q -b main; mkdir a b
+            awk 'BEGIN { for (i = 0; i < 1100; i++) { f = \"a/old\" i; for (j = 0; j < 8; j++) print i, j, \"text\" > f; close(f) } }'
+            echo exact > a/exact; git add .; git commit -qm initial; git checkout -qb feature
+            git rm -rq a; mkdir -p b; echo exact > b/moved
+            awk 'BEGIN { for (i = 0; i < 1100; i++) { f = \"b/new\" i; for (j = 0; j < 8; j++) print i, j, \"text\" > f; print \"more\" > f; close(f) } }'
+            git add .; git commit -qm all")?
+        let from = std.perf.now_ns()
+        let s = take(dir, false)?
+        assert std.perf.now_ns() - from < 5_000_000_000
+        assert s.repos[0].renames_limited
+        assert find(s, "b/moved")?.status is .Renamed
+        assert std.text.join(ours(s), "\n") == std.text.join(gits(dir, false)?, "\n")
+    }
+}
+
+test "a big untracked folder is counted, not read, and small ones are reviewed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "${START}
+            mkdir -p packages/ui/node_modules/dependency src/new exactly nested
+            (cd packages/ui/node_modules/dependency; seq 1 1001 | xargs touch; chmod 000 1 2 3)
+            (cd exactly; seq 1 1000 | xargs touch)
+            echo 'export {};' > src/new/feature.ts; echo loose > loose.txt
+            (cd nested; git init -q; echo a > a)")?
+        let s = take(dir, true)?
+        // Reading any of the three locked files would have failed the review.
+        assert s.repos[0].error is .None
+        assert s.warnings.len() == 1
+        assert s.warnings[0] == "Root repository: untracked folder “packages/” has 1,001 files, so it was left out. Add it to .gitignore, or stage the files you want to review."
+        assert s.files.len() == 1002
+        assert find(s, "loose.txt")?.working && find(s, "src/new/feature.ts")?.working
+    }
+}
+
+test "another branch or a detached HEAD never adds working changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "${START}
+            echo feature > shared.txt; git commit -qam feature; git checkout -q main; echo wrong > shared.txt; echo wrong > wrong.txt")?
+        let s = take(dir, true)?
+        assert ids(s) == "shared.txt" && !s.files[0].working && !s.repos[0].working
+        assert s.warnings[0].contains("working changes excluded") && s.warnings[0].contains("(current: main)")
+        let _ = sh(dir, "git checkout -q -- shared.txt; git checkout -q --detach feature")?
+        let d = take(dir, true)?
+        assert ids(d) == "shared.txt" && !d.repos[0].working && d.warnings[0].contains("detached HEAD")
+    }
+}
+
+test "a fingerprint follows contents, path and mode, not commits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "${START} echo changed > shared.txt; echo new > new.txt")?
+        let first = take(dir, true)?
+        // The value the Electron app stores for the same file.
+        assert find(first, "new.txt")?.fingerprint == hex_digest("[\".\",\"new.txt\",\"new.txt\",\"000000\",\"\",\"100644\",\"3e757656cf36eca53338e520d134963a44f793f8\"]")
+        let _ = sh(dir, "git add .; git commit -qm reviewed; echo other > unrelated.txt; git add .; git commit -qm unrelated")?
+        let second = take(dir, true)?
+        for f in first.files {
+            assert find(second, f.id)?.fingerprint == f.fingerprint
+            assert f.working && !find(second, f.id)?.working
+        }
+        let _ = sh(dir, "echo again > shared.txt; chmod +x new.txt")?
+        let third = take(dir, true)?
+        assert find(third, "shared.txt")?.fingerprint != find(first, "shared.txt")?.fingerprint
+        assert find(third, "new.txt")?.fingerprint != find(first, "new.txt")?.fingerprint
+        assert third.fingerprint != second.fingerprint
+    }
+}
+
+test "binary, non-UTF-8 and big files are flagged, and links are only their target" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "${START}
+            printf '\\0\\1\\2\\377' > binary.dat; printf 'caf\\351\\n' > latin.txt; ln -s /etc/passwd outside; ln -s missing dangling; ln -s . loop
+            head -c 1048586 /dev/zero | tr '\\0' a > large.txt; head -c 1048576 /dev/zero | tr '\\0' a > limit.txt")?
+        for committed in [false, true] {
+            if committed { let _ = sh(dir, "git add .; git commit -qm all")? }
+            let s = check_like_git(dir)?
+            assert s.files.len() == 7
+            let store = open_store(s.repos[0])?
+            assert load(mut store, s.repos[0], find(s, "binary.dat")?)?.binary
+            assert load(mut store, s.repos[0], find(s, "latin.txt")?)?.binary
+            assert load(mut store, s.repos[0], find(s, "large.txt")?)?.too_large
+            assert !load(mut store, s.repos[0], find(s, "limit.txt")?)?.too_large
+            let link = find(s, "outside")?
+            assert link.new.mode == LINK
+            assert load(mut store, s.repos[0], link)?.new_text == "/etc/passwd"
+        }
+        let s = take(dir, true)?
+        let _ = sh(dir, "head -c 1048586 /dev/zero | tr '\\0' b > large.txt")?
+        assert find(take(dir, true)?, "large.txt")?.fingerprint != find(s, "large.txt")?.fingerprint
+    }
+}
+
+test "loading refuses a file that changed, or moved behind a link, after the snapshot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "mkdir repo secret; echo secret > secret/a; cd repo; ${START} mkdir in; echo secret > in/a; echo b > b")?
+        let s = take("${dir}/repo", true)?
+        let store = open_store(s.repos[0])?
+        let _ = sh("${dir}/repo", "rm -r in; ln -s ../secret in; echo c > b")?
+        for id in ["in/a", "b"] {
+            let f = find(s, id)?
+            let refused = try { let _ = load(mut store, s.repos[0], f)?; false } catch { Failed { .. } => true, _ => ? }
+            assert refused
+        }
+    }
+}
+
+const MODULES: str = "mk() { git init -q -b main $$1; (cd $$1; echo original > shared.txt; git add .; git commit -qm initial); }
+    mk leaf; mk child; mk root
+    (cd child; git submodule add -q ../leaf nested; git commit -qm nested)
+    (cd root; git submodule add -q ../child packages/child; git commit -qm child; git submodule update --init --recursive -q; git checkout -qb feature)\n"
+
+test "submodules are compared on the same branches, at any depth" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "${MODULES}
+            cd root/packages/child; git checkout -qb feature; echo 'child feature' > shared.txt; git commit -qam c
+            cd nested; git checkout -qb feature; echo 'leaf feature' > shared.txt; git commit -qam l; echo working > new.txt")?
+        let root: str = "${dir}/root"
+        let s = take(root, true)?
+        assert ids(s) == "packages/child/nested/new.txt packages/child/nested/shared.txt packages/child/shared.txt"
+        assert s.repos.len() == 3 && s.warnings.len() == 0
+        let f = find(s, "packages/child/nested/shared.txt")?
+        assert f.folder == "packages/child/nested" && f.path == "shared.txt" && s.repos[f.repo].folder == f.folder
+        let store = open_store(s.repos[f.repo])?
+        assert load(mut store, s.repos[f.repo], f)?.new_text == "leaf feature\n"
+        for r in s.repos { let _ = check_like_git(r.root)? }
+    }
+}
+
+test "a missing branch, an uninitialised submodule and a removed one are warnings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "${MODULES}")?
+        let root: str = "${dir}/root"
+        let s = take(root, true)?
+        assert s.files.len() == 0 && s.repos.len() == 3
+        assert (s.repos[1].error.clone() ?? "").contains("“feature” was not found")
+        let gone = snapshot(root, "main", "missing", true)?
+        assert (gone.repos[0].error.clone() ?? "").contains("“missing” was not found") && gone.repos.len() == 3
+        let _ = sh(root, "git submodule -q deinit -f -- packages/child")?
+        let empty = take(root, true)?
+        assert empty.repos.len() == 2 && (empty.repos[1].error.clone() ?? "").contains("not initialized")
+        let _ = sh(root, "git rm -qf packages/child; git commit -qm removed")?
+        let removed = take(root, true)?
+        assert removed.repos.len() == 1 && removed.warnings.len() == 1
+        assert removed.warnings[0].contains("submodule “packages/child” was removed from the feature branch")
+        assert ids(removed) == ".gitmodules"
+    }
+}
+
+test "a submodule path that leaves the repository is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "${MODULES} rm -rf root/packages/child; ln -s ../../child root/packages/child")?
+        let s = take("${dir}/root", true)?
+        assert s.repos.len() == 2 && s.files.len() == 0
+        assert (s.repos[1].error.clone() ?? "").contains("resolves outside the selected repository")
+        assert is_safe("a/b") && !is_safe("../a") && !is_safe("a/../../b") && !is_safe("/a") && !is_safe("a/.git/b") && !is_safe("")
+    }
+}
+
+test "unresolved conflicts stop the working review, not the committed one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "${START}
+            echo 'feature change' > shared.txt; git commit -qam f; git checkout -q main; echo 'conflicting target' > shared.txt; git commit -qam m
+            git checkout -q feature; ! git merge -q main >/dev/null 2>&1")?
+        let s = take(dir, true)?
+        assert s.files.len() == 0 && (s.repos[0].error.clone() ?? "").contains("unresolved merge conflicts")
+        let c = take(dir, false)?
+        assert c.repos[0].error is .None
+        assert std.text.join(ours(c), "\n") == std.text.join(gits(dir, false)?, "\n")
+    }
+}
+
+test "several merge bases, or none, are reported instead of guessed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "${START}
+            o=$$(git rev-parse HEAD); tree=$$(git rev-parse 'HEAD^{tree}')
+            l=$$(git commit-tree $$tree -p $$o -m left); r=$$(git commit-tree $$tree -p $$o -m right)
+            git update-ref refs/heads/main $$(git commit-tree $$tree -p $$l -p $$r -m t)
+            git update-ref refs/heads/feature $$(git commit-tree $$tree -p $$r -p $$l -m f)
+            git update-ref refs/heads/alone $$(git commit-tree $$tree -m alone)")?
+        assert (take(dir, true)?.repos[0].error.clone() ?? "").contains("Multiple merge bases")
+        assert (snapshot(dir, "alone", "feature", true)?.repos[0].error.clone() ?? "").contains("no common ancestor")
+    }
+}
+
+test "remote-tracking branches stand in for missing local ones, unless ambiguous" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "${START}
+            echo remote > shared.txt; git commit -qam r; git update-ref refs/remotes/up/feature HEAD
+            git checkout -q main; git branch -qD feature; git pack-refs --all")?
+        assert ids(take(dir, false)?) == "shared.txt"
+        assert ids(snapshot(dir, "main", "up/feature", false)?) == "shared.txt"
+        let _ = sh(dir, "git update-ref refs/remotes/fork/feature main")?
+        assert (take(dir, false)?.repos[0].error.clone() ?? "").contains("ambiguous across remotes")
+        let _ = sh(dir, "git update-ref refs/remotes/origin/feature refs/remotes/up/feature")?
+        assert ids(take(dir, false)?) == "shared.txt"
+    }
+}
+
+test "linked worktrees, packed objects and SHA-256 repositories read the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let _ = sh(dir, "git init -q -b main --object-format=sha256 wide; cd wide; echo a > a; echo b > b; git add .; git commit -qm i; git checkout -qb feature
+            echo c >> a; git commit -qam c; echo d > d; echo e >> b
+            cd ..; mkdir one; cd one; ${START} echo x > x; git add .; git commit -qm x; git gc -q; git checkout -q main; git worktree add -q ../two feature; cd ../two; echo y >> x")?
+        let wide = take("${dir}/wide", true)?
+        assert ids(wide) == "a b d"
+        assert hex_of(find(wide, "d")?.new) == sh("${dir}/wide", "git hash-object d")?.trim()
+        let two = take("${dir}/two", true)?
+        assert ids(two) == "x" && two.files[0].working && two.repos[0].working
+        let failed = try { let _ = take(dir, true)?; false } catch { Failed { .. } => true }
+        assert failed
+    }
+}

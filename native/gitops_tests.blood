@@ -1,0 +1,454 @@
+/// Tests against temporary repositories, local bare remotes and a submodule.
+namespace branchline.gitops
+
+test "redact hides credentials and keeps the rest" {
+    assert redact("fatal: https://me:secret@example.com/a.git failed") == "fatal: https://[redacted]@example.com/a.git failed"
+    assert redact("https://example.com/a@b") == "https://example.com/a@b"
+}
+
+priv const T0: u64 = 1_700_000_000
+
+/// Runs `git` in a test repository with a fixed identity and no user settings.
+priv fn git_in(dir: str, words: Vec<str>, at: u64) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = dir.clone()
+    cmd.args.push("-c")
+    cmd.args.push("protocol.file.allow=always")
+    for w in words { cmd.args.push(w.clone()) }
+    let env = test_env()
+    env.push("GIT_AUTHOR_DATE=$at +0000")
+    env.push("GIT_COMMITTER_DATE=$at +0000")
+    cmd.env = .Some(move env)
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code(0)) { std.sys.Stdio.eprintln("git ${std.text.join(words, " ")}: ${out.stderr}") }
+    assert out.status is .Code(0)
+    out.stdout.trim()
+}
+
+priv fn test_env() -> Vec<str> needs { std.sys.Env } {
+    let env = child_env()
+    for v in ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com"] { env.push(v.clone()) }
+    env
+}
+
+/// Writes one file and commits it.
+priv fn commit(dir: str, file: str, text: str, at: u64) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/$file", std.bytes.of_str(text))?
+    let _ = git_in(dir, ["add", "-A"], at)?
+    let _ = git_in(dir, ["commit", "-qm", "$file"], at)?
+    git_in(dir, ["rev-parse", "HEAD"], at)?
+}
+
+/// Makes `$base/$name` with one commit, pushed to the bare `$base/$name.git` with tracking.
+priv fn make(base: str, name: str) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$base/$name"
+    let _ = git_in(base, ["init", "-q", "--bare", "-b", "main", "$dir.git"], T0)?
+    let _ = git_in(base, ["init", "-q", "-b", "main", dir.clone()], T0)?
+    let _ = commit(dir, "file.txt", "one\n", T0)?
+    let _ = git_in(dir, ["remote", "add", "origin", "$dir.git"], T0)?
+    let _ = git_in(dir, ["push", "-qu", "origin", "main"], T0)?
+    dir
+}
+
+priv fn find(s: Snapshot, remote: str, name: str) -> Branch {
+    for b in s.branches { if b.name == name && b.remote == remote { return b.clone() } }
+    Branch { name: "missing" }
+}
+
+test "one repository's HTTPS and SSH addresses compare equal" {
+    assert home("https://me@example.com/a/b.git") == "example.com/a/b" && home("git@example.com:a/b.git") == "example.com/a/b"
+    assert home("ssh://git@example.com/a/b/") == "example.com/a/b" && home("https://example.com/a/c") != home("git@example.com:a/b")
+    assert home("/tmp/a.git") == "/tmp/a.git" && home("https://example.com") == "https://example.com" && home("") == ""
+}
+
+test "the pool runs children side by side, reports failures and stops when asked" {
+    provide { std.sys.Host } {
+        let env = child_env()
+        let out = run_all(env, [Job { dir: "/", args: ["--version"] }, Job { dir: "/", args: ["no-such-command"] }], never)
+        assert out[0].ok && out[0].out.starts_with("git version")
+        assert !out[1].ok && out[1].err.len() > 0
+        let t = std.perf.now_ns()
+        let slow = run_one(env, Job { dir: "/", args: ["-c", "alias.nap=!sleep 20", "nap"] }, { => std.perf.now_ns() > t + 100_000_000 })
+        assert slow.cancelled && !slow.ok
+        assert std.perf.now_ns() - t < 6 * SECOND_NS
+        let late = run_one(env, Job { dir: "/", args: ["-c", "alias.nap=!sleep 20", "nap"], limit: 100_000_000 }, never)
+        assert !late.ok && !late.cancelled && late.err.contains("too long")
+    }
+}
+
+test "status counts incoming, outgoing and changes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(base, ["clone", "-q", "$dir.git", "peer"], T0)?
+        let _ = commit("$base/peer", "a.txt", "a", T0 + 10)?
+        let _ = commit("$base/peer", "b.txt", "b", T0 + 20)?
+        let _ = git_in("$base/peer", ["push", "-q"], T0)?
+        let mine = commit(dir, "c.txt", "c", T0 + 30)?
+        let _ = git_in(dir, ["fetch", "-q"], T0)?
+        let _ = git_in(dir, ["branch", "solo"], T0)?
+        let s = status(Env.read(), dir, never)
+        assert s.repositories.len() == 1 && s.repositories[0].clean()
+        assert s.repositories[0].head is .Some(h) && h.to_hex() == mine
+        let main = find(s, "", "main")
+        assert main.incoming() == .Some(2) && main.outgoing() == .Some(1)
+        assert main.places[0].current && main.places[0].diverged
+        let there = find(s, "origin", "main")
+        assert there.incoming() == .Some(2) && there.outgoing() == .Some(1)
+        let solo = find(s, "", "solo")
+        assert solo.incoming().is_none() && solo.places[0].push.is_none()
+        std.sys.Fs.write("$dir/new.txt", std.bytes.of_str("x"))?
+        std.sys.Fs.write("$dir/file.txt", std.bytes.of_str("two\n"))?
+        assert status(Env.read(), dir, never).repositories[0].changes == 2
+    }
+}
+
+test "history pages match git log and carry labels" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = commit(dir, "a.txt", "a", T0 + 10)?
+        let _ = git_in(dir, ["switch", "-qc", "side", "HEAD~1"], T0)?
+        let _ = commit(dir, "b.txt", "b", T0 + 20)?
+        let _ = git_in(dir, ["switch", "-q", "main"], T0)?
+        let _ = commit(dir, "c.txt", "c", T0 + 30)?
+        let _ = git_in(dir, ["merge", "-q", "--no-ff", "-m", "join\nthe two\n\nbody text", "side"], T0 + 40)?
+        // A commit dated before its parent, as a wrong clock would leave it.
+        let _ = commit(dir, "d.txt", "d", T0 - 500)?
+        let _ = git_in(dir, ["tag", "-a", "v1", "-m", "v1"], T0)?
+        let want = git_in(dir, ["log", "--all", "--date-order", "--format=%H"], T0)?.lines()
+        let h = History.open(dir, "", "")?
+        let got: Vec<Commit> = []
+        while h.more() { for c in h.next(2)? { got.push(c.clone()) } }
+        assert got.len() == want.len()
+        for i in 0..want.len() { assert got[i].id.to_hex() == want[i] }
+        assert got[0].labels.len() == 3
+        let joined = for c in got { if c.parents.len() == 2 { break c.clone() } } else { got[0].clone() }
+        assert joined.subject == "join the two" && joined.body == "body text" && joined.author == "Test"
+        let side = History.open(dir, "side", "")?
+        assert side.next(10)?.len() == 2 && !side.more()
+        let missing: Option<History> = try History.open(dir, "nope", "")
+        assert missing.is_none()
+    }
+}
+
+priv fn quiet(_p: Progress) {}
+
+/// `$base/root` with the submodule `lib`, both on `main` and pushed.
+priv fn nested(base: str) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = make(base, "lib")?
+    let root = make(base, "root")?
+    let _ = git_in(root, ["submodule", "--quiet", "add", "$base/lib.git", "lib"], T0)?
+    let _ = git_in(root, ["commit", "-qm", "add lib"], T0 + 1)?
+    let _ = git_in(root, ["push", "-q"], T0)?
+    root
+}
+
+priv fn tip(dir: str, name: str) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    git_in(dir, ["rev-parse", name.clone()], T0)?
+}
+
+test "fetch and pull move a clean branch forward, and push publishes only committed work" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(base, ["clone", "-q", "$dir.git", "peer"], T0)?
+        let theirs = commit("$base/peer", "a.txt", "a", T0 + 10)?
+        let _ = git_in("$base/peer", ["push", "-q"], T0)?
+        let before = tip(dir, "HEAD")?
+        let f = preview(Env.read(), dir, Request { action: .Fetch }, never, quiet)
+        assert f.ready
+        assert run(Env.read(), f, never, quiet).end == .Completed
+        assert tip(dir, "HEAD")? == before && tip(dir, "origin/main")? == theirs
+        // Local edits block a pull.
+        std.sys.Fs.write("$dir/file.txt", std.bytes.of_str("edited"))?
+        let dirty = preview(Env.read(), dir, Request { action: .Pull }, never, quiet)
+        assert !dirty.ready && dirty.rows[0].blockers[0].contains("Commit or stash")
+        let _ = git_in(dir, ["checkout", "-q", "--", "file.txt"], T0)?
+        let pull = preview(Env.read(), dir, Request { action: .Pull }, never, quiet)
+        assert pull.ready && pull.rows[0].incoming == .Some(1)
+        assert run(Env.read(), pull, never, quiet).end == .Completed
+        assert tip(dir, "HEAD")? == theirs
+        let ours = commit(dir, "b.txt", "b", T0 + 20)?
+        std.sys.Fs.write("$dir/file.txt", std.bytes.of_str("not committed"))?
+        let push = preview(Env.read(), dir, Request { action: .Push, branch: "main" }, never, quiet)
+        assert push.ready && push.rows[0].outgoing == .Some(1) && !push.rows[0].publishes
+        assert run(Env.read(), push, never, quiet).end == .Completed
+        assert tip("$dir.git", "main")? == ours
+        assert preview(Env.read(), dir, Request { action: .Push, branch: "main" }, never, quiet).rows[0].noop
+    }
+}
+
+test "the first push of a branch creates it on the chosen remote and starts tracking" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(dir, ["switch", "-qc", "feature/new"], T0)?
+        let ours = commit(dir, "n.txt", "n", T0 + 10)?
+        let unset = preview(Env.read(), dir, Request { action: .Push }, never, quiet)
+        assert !unset.ready && unset.rows[0].choices.len() == 1 && unset.rows[0].choices[0] == "origin"
+        let push = preview(Env.read(), dir, Request { action: .Push, publish: [Publish { path: ".", remote: "origin" }] }, never, quiet)
+        assert push.ready && push.rows[0].publishes && push.rows[0].track
+        assert run(Env.read(), push, never, quiet).end == .Completed
+        assert tip("$dir.git", "feature/new")? == ours
+        assert tip(dir, "feature/new@{upstream}")? == ours
+    }
+}
+
+test "diverged history blocks pull and push, and a push is never forced" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(base, ["clone", "-q", "$dir.git", "peer"], T0)?
+        let ours = commit(dir, "ours.txt", "o", T0 + 10)?
+        let early = preview(Env.read(), dir, Request { action: .Push, branch: "main" }, never, quiet)
+        assert early.ready
+        let theirs = commit("$base/peer", "theirs.txt", "t", T0 + 20)?
+        let _ = git_in("$base/peer", ["push", "-q"], T0)?
+        // The remote moved after the preview.
+        let late = run(Env.read(), early, never, quiet)
+        assert late.end == .Refused && late.message.contains("changed since the preview")
+        for action in [Action.Pull, Action.Push] {
+            let p = preview(Env.read(), dir, Request { action, branch: "main" }, never, quiet)
+            assert !p.ready && p.rows[0].blockers[0].contains("diverged")
+            assert run(Env.read(), p, never, quiet).end == .Refused
+        }
+        assert tip(dir, "HEAD")? == ours && tip("$dir.git", "main")? == theirs
+        // Even past every check, the remote refuses the push itself.
+        let env = child_env()
+        let core = try_core(mut Repository { path: ".", directory: dir.clone(), level: 0 }, env)
+        assert core is .Ok(c) && {
+            let row = Row { path: ".", directory: dir.clone(), level: 0, source: .Some(Target { remote: "", branch: "main", commit: git.Oid.try_from_hex(ours) }), destination: .Some(Target { remote: "origin", branch: "main", commit: git.Oid.try_from_hex(tip(dir, "main~1")?) }) }
+            let reply = run_one(env, write_job(c, row, .Push), never)
+            !reply.ok
+        }
+        assert tip("$dir.git", "main")? == theirs
+    }
+}
+
+test "checkout needs clean files, tracks remote branches and refuses when files change after the preview" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(dir, ["push", "-q", "origin", "main:topic"], T0)?
+        let _ = git_in(dir, ["fetch", "-q"], T0)?
+        let want = Request { action: .Checkout, branch: "topic", remote: "origin" }
+        std.sys.Fs.write("$dir/new.txt", std.bytes.of_str("x"))?
+        let dirty = preview(Env.read(), dir, want, never, quiet)
+        assert !dirty.ready && dirty.rows[0].blockers[0].contains("Commit or stash")
+        std.sys.Fs.remove("$dir/new.txt")?
+        let clean = preview(Env.read(), dir, want, never, quiet)
+        assert clean.ready && clean.rows[0].track
+        std.sys.Fs.write("$dir/new.txt", std.bytes.of_str("x"))?
+        assert run(Env.read(), clean, never, quiet).end == .Refused
+        assert git_in(dir, ["branch", "--show-current"], T0)? == "main"
+        std.sys.Fs.remove("$dir/new.txt")?
+        assert run(Env.read(), clean, never, quiet).end == .Completed
+        assert git_in(dir, ["branch", "--show-current"], T0)? == "topic"
+        assert git_in(dir, ["config", "branch.topic.merge"], T0)? == "refs/heads/topic"
+        // A branch another worktree holds can't be checked out here.
+        let _ = git_in(dir, ["worktree", "add", "-q", "$base/tree", "main"], T0)?
+        let held = preview(Env.read(), dir, Request { action: .Checkout, branch: "main" }, never, quiet)
+        assert !held.ready && held.rows[0].blockers[0].contains("another worktree")
+    }
+}
+
+test "create and rename leave files alone and refuse bad or taken names" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = nested(base)?
+        std.sys.Fs.write("$root/file.txt", std.bytes.of_str("edited"))?
+        for bad in ["-x", "a..b", "a b", "HEAD", "@", "x.lock", "main", "MAIN", "main/x", ""] {
+            assert !preview(Env.read(), root, Request { action: .Create, branch: "main", name: bad.clone() }, never, quiet).ready
+        }
+        let make = preview(Env.read(), root, Request { action: .Create, branch: "main", name: "work/one" }, never, quiet)
+        assert make.ready && make.rows.len() == 2
+        assert run(Env.read(), make, never, quiet).end == .Completed
+        assert tip(root, "work/one")? == tip(root, "main")? && tip("$root/lib", "work/one")? == tip("$root/lib", "main")?
+        assert git_in(root, ["branch", "--show-current"], T0)? == "main"
+        let rename = preview(Env.read(), root, Request { action: .Rename, branch: "main", name: "trunk" }, never, quiet)
+        assert rename.ready
+        assert run(Env.read(), rename, never, quiet).end == .Completed
+        assert git_in(root, ["branch", "--show-current"], T0)? == "trunk"
+        assert git_in(root, ["config", "branch.trunk.merge"], T0)? == "refs/heads/main"
+        assert std.sys.Fs.read_text("$root/file.txt")? == "edited"
+    }
+}
+
+test "a parent waits for its submodule's commit, and children are pushed first" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = nested(base)?
+        let child = commit("$root/lib", "lib.txt", "l", T0 + 10)?
+        let differs = status(Env.read(), root, never)
+        assert differs.repositories[0].pointers.len() == 1 && differs.repositories[0].changes == 0
+        let parent = commit(root, "root.txt", "r", T0 + 20)?
+        let alone = preview(Env.read(), root, Request { action: .Push, branch: "main", skip: ["lib"] }, never, quiet)
+        assert !alone.ready && alone.rows[0].blockers[0].contains("Push the commit recorded for lib first")
+        let both = preview(Env.read(), root, Request { action: .Push, branch: "main" }, never, quiet)
+        assert both.ready
+        let order: Vec<str> = []
+        let out = run(Env.read(), both, never, { p => if p.state == .Done { order.push(p.path.clone()) } })
+        assert out.end == .Completed
+        assert order.len() == 2 && order[0] == "lib" && order[1] == "."
+        assert tip("$base/lib.git", "main")? == child && tip("$base/root.git", "main")? == parent
+        assert preview(Env.read(), root, Request { action: .Push, branch: "main", skip: ["lib"] }, never, quiet).ready
+    }
+}
+
+test "a later failure keeps and reports the finished repositories" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = nested(base)?
+        let _ = git_in(root, ["branch", "work"], T0)?
+        let _ = git_in("$root/lib", ["branch", "work"], T0)?
+        // The child is edited while the parent is being checked out.
+        let checkout = preview(Env.read(), root, Request { action: .Checkout, branch: "work" }, never, quiet)
+        assert checkout.ready
+        let out = run(Env.read(), checkout, never, { p => if p.path == "." && p.state == .Done { let _ = try std.sys.Fs.write("$root/lib/late.txt", std.bytes.of_str("x")) } })
+        assert out.end == .Failed
+        assert out.rows[0].state == .Done && out.rows[1].state == .Failed && out.rows[1].message.contains("changed since the preview")
+        assert git_in(root, ["branch", "--show-current"], T0)? == "work"
+        assert git_in("$root/lib", ["branch", "--show-current"], T0)? == "main"
+        assert std.sys.Fs.read_text("$root/lib/late.txt")? == "x"
+        std.sys.Fs.remove("$root/lib/late.txt")?
+        // The parent's remote rejects a push after the child's went through.
+        let _ = git_in(root, ["switch", "-q", "main"], T0)?
+        let child = commit("$root/lib", "lib.txt", "l", T0 + 10)?
+        let old = tip("$base/root.git", "main")?
+        let _ = commit(root, "root.txt", "r", T0 + 20)?
+        std.sys.Fs.write("$base/root.git/hooks/pre-receive", std.bytes.of_str("#!/bin/sh\nexit 1\n"))?
+        let chmod = std.sys.command("chmod")
+        chmod.args.push("+x")
+        chmod.args.push("$base/root.git/hooks/pre-receive")
+        let _ = std.sys.Process.run_status(chmod)?
+        let push = preview(Env.read(), root, Request { action: .Push, branch: "main" }, never, quiet)
+        assert push.ready
+        let half = run(Env.read(), push, never, quiet)
+        assert half.end == .Failed && half.rows[1].state == .Done && half.rows[0].state == .Failed
+        assert tip("$base/lib.git", "main")? == child && tip("$base/root.git", "main")? == old
+    }
+}
+
+test "an uninitialized submodule and an unfinished merge block, and cancelling changes nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let root = nested(base)?
+        let _ = git_in(base, ["clone", "-q", "$base/root.git", "bare-lib"], T0)?
+        let missing = preview(Env.read(), "$base/bare-lib", Request { action: .Create, branch: "main", name: "x" }, never, quiet)
+        assert !missing.ready && missing.rows[1].blockers[0].contains("isn't initialized")
+        let ok = preview(Env.read(), root, Request { action: .Create, branch: "main", name: "x" }, never, quiet)
+        assert run(Env.read(), ok, { => true }, quiet).end == .Cancelled
+        assert find(status(Env.read(), root, never), "", "x").name == "missing"
+        std.sys.Fs.write("$root/.git/MERGE_HEAD", std.bytes.of_str(tip(root, "HEAD")?))?
+        assert !preview(Env.read(), root, Request { action: .Create, branch: "main", name: "y" }, never, quiet).ready
+    }
+}
+
+test "a separate push address is checked itself, and more than one is refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(base, ["clone", "-q", "--bare", "$dir.git", "fork.git"], T0)?
+        let _ = git_in(dir, ["config", "remote.origin.pushurl", "$base/fork.git"], T0)?
+        let ours = commit(dir, "a.txt", "a", T0 + 10)?
+        assert find(status(Env.read(), dir, never), "", "main").outgoing().is_none()
+        let push = preview(Env.read(), dir, Request { action: .Push, branch: "main" }, never, quiet)
+        assert push.ready && push.rows[0].outgoing == .Some(1) && push.rows[0].url.ends_with("fork.git")
+        assert run(Env.read(), push, never, quiet).end == .Completed
+        assert tip("$base/fork.git", "main")? == ours && tip("$dir.git", "main")? != ours
+        // Commits that exist only at the push address still block.
+        let _ = git_in(base, ["clone", "-q", "$base/fork.git", "peer"], T0)?
+        let _ = commit("$base/peer", "p.txt", "p", T0 + 20)?
+        let _ = git_in("$base/peer", ["push", "-q"], T0)?
+        let behind = preview(Env.read(), dir, Request { action: .Push, branch: "main" }, never, quiet)
+        assert !behind.ready && behind.rows[0].incoming == .Some(1)
+        assert git_in(dir, ["for-each-ref", "--format=%(refname)"], T0)?.lines().len() == 2
+        let _ = git_in(dir, ["config", "--add", "remote.origin.pushurl", "$dir.git"], T0)?
+        assert preview(Env.read(), dir, Request { action: .Push, branch: "main" }, never, quiet).rows[0].blockers[0].contains("more than one address")
+    }
+}
+
+test "fetching never moves a local branch, even with a mirror's fetch rules" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(dir, ["branch", "side"], T0)?
+        let _ = git_in(dir, ["push", "-q", "origin", "side"], T0)?
+        let _ = git_in(base, ["clone", "-q", "$dir.git", "peer"], T0)?
+        let _ = git_in("$base/peer", ["switch", "-q", "side"], T0)?
+        let theirs = commit("$base/peer", "s.txt", "s", T0 + 10)?
+        let _ = git_in("$base/peer", ["push", "-q"], T0)?
+        let _ = git_in(dir, ["config", "remote.origin.fetch", "+refs/*:refs/*"], T0)?
+        let before = tip(dir, "side")?
+        assert run(Env.read(), preview(Env.read(), dir, Request { action: .Fetch }, never, quiet), never, quiet).end == .Completed
+        assert tip(dir, "side")? == before && tip(dir, "refs/remotes/origin/side")? == theirs
+    }
+}
+
+test "leaving a commit that is on no branch gives a warning" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let _ = git_in(dir, ["switch", "-q", "--detach"], T0)?
+        assert preview(Env.read(), dir, Request { action: .Checkout, branch: "main" }, never, quiet).rows[0].warnings.is_empty()
+        let _ = commit(dir, "loose.txt", "l", T0 + 10)?
+        let p = preview(Env.read(), dir, Request { action: .Checkout, branch: "main" }, never, quiet)
+        assert p.ready && p.rows[0].warnings[0].contains("on no branch")
+    }
+}
+
+test "an action can run on a worker thread, send its progress back and be stopped from outside" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("gitops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = std.path.resolve(t.path())?
+        let dir = make(base, "app")?
+        let env = Env.read()
+        let steps: std.sync.Channel<Progress> = std.sync.Channel.new(0)
+        let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let ends: Vec<End> = []
+        scope {
+            for stop in [false, true] {
+                halt.store(stop, .Release)
+                let job = fork {
+                    let plan = preview(env, dir, Request { action: .Create, branch: "main", name: if stop { "two" } else { "one" } }, never, quiet)
+                    run(env, plan, { => halt.load(.Acquire) }, { p => let _ = steps.try_send(p.clone()) }).end
+                }
+                ends.push(std.tasks.Task.join_ok(move job))
+            }
+        }
+        assert ends[0] == .Completed && ends[1] == .Cancelled
+        let seen: Vec<State> = []
+        while steps.try_recv() is .Ok(p) { seen.push(p.state) }
+        std.sync.Channel.release(move steps)
+        assert seen.len() == 2 && seen[0] == .Running && seen[1] == .Done
+        assert find(status(env, dir, never), "", "two").name == "missing"
+    }
+}

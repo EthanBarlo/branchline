@@ -1,0 +1,1542 @@
+/// Projects, reviews, comments, reviewed markers and settings, as `electron/reviews/review-store.ts`
+/// keeps them. Everything that changes a `State` is pure: it applies a whole change and answers
+/// whether there is something to save, or fails `Refused` and changes nothing. The JSON has the
+/// Electron app's shape, so one reader serves this app's file and the import.
+namespace branchline.store
+
+pub const FILE: str = "reviews.json"
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Side { Additions, Deletions }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Kind { Current, Saved }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Theme { System, Light, Dark }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum TicketView { Website, Summary }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Project {
+    pub id: str
+    pub name: str
+    pub repo_path: str
+    /// The target branch remembered for new saved reviews.
+    pub default_base_branch: Option<str>
+    pub created_at: str
+}
+
+/// A note on a line range of one side, counted from 1. Lines `0..0` mean the whole file.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Comment {
+    pub id: str
+    pub file_id: str
+    pub repo_relative_path: str = "."
+    pub path: str
+    pub side: Side
+    pub line_start: u64
+    pub line_end: u64
+    pub body: str
+    /// The version of the file the comment was written on.
+    pub fingerprint: str
+    pub context: str
+    @std.Json(omit_empty: true) pub context_before: Option<str> = .None
+    @std.Json(omit_empty: true) pub context_after: Option<str> = .None
+    pub created_at: str
+    pub resolved: bool = false
+}
+
+/// The feedback of one feature-and-target pair that Current isn't showing.
+@derive(Eq, std.Json)
+pub struct Feedback {
+    pub comments: Vec<Comment>
+    pub approvals: Map<str, str>
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Review {
+    pub id: str
+    pub project_id: str
+    pub kind: Kind
+    pub name: str
+    pub repo_path: str
+    pub base_branch: str
+    pub feature_branch: str
+    pub include_working_tree: bool
+    pub created_at: str
+    @std.Json(omit_empty: true) pub remote: Option<bool> = .None
+    pub comments: Vec<Comment> = []
+    /// File id to the exact fingerprint that was reviewed.
+    pub approvals: Map<str, str> = Map.new()
+    /// Current's other branch pairs, by `context_key`.
+    @std.Json(omit_empty: true) pub current_contexts: Map<str, Feedback> = Map.new()
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Settings {
+    pub jira_base_url: str = ""
+    pub jira_ticket_view: TicketView = .Website
+    pub theme: Theme = .System
+}
+
+@derive(Eq, std.Json)
+pub struct State {
+    pub projects: Vec<Project> = []
+    pub reviews: Vec<Review> = []
+    pub settings: Settings = Settings {}
+}
+
+/// Why a change was not applied, in words for the user.
+@derive(Eq, Show)
+pub struct Refused { pub message: str }
+
+/// One file at one exact version.
+@derive(Eq)
+pub struct FileMark {
+    pub file_id: str
+    pub fingerprint: str
+}
+
+// ---- Text rules shared with the Electron app ----
+
+/// JavaScript's whitespace, for `trim` and `\s`.
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+priv fn trimmed(s: str) -> str {
+    let from: u64 = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let next = at + d.len
+        if !is_space(d.c) {
+            if from > at { from = at }
+            to = next
+        }
+        at = next
+    }
+    if from >= to { return "" }
+    s[from..to].clone()
+}
+
+/// The length JavaScript reports for `s`.
+priv fn utf16_len(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    for i in 0..b.len() {
+        if b[i] & 0xC0 != 0x80 { n += 1 }
+        if b[i] >= 0xF0 { n += 1 }
+    }
+    n
+}
+
+priv fn fits(s: str, max: u64) -> bool { s.len() <= max || utf16_len(s) <= max }
+
+/// The start of `s` up to `max` UTF-16 units, never splitting a character.
+priv fn clipped(s: str, max: u64) -> str {
+    if fits(s, max) { return s.clone() }
+    let units: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        units += if d.c >= 0x10000 { 2 } else { 1 }
+        if units > max { break }
+        at += d.len
+    }
+    s[0..at].clone()
+}
+
+priv fn has_nul(s: str) -> bool { s.contains("\0") }
+
+priv fn saved_text(s: str) -> bool { s.len() > 0 && !has_nul(s) }
+
+/// `value` as it stands, for paths, where spaces count.
+priv fn exact(value: str, label: str, max: u64) -> str fails { Refused } {
+    if value.len() == 0 || !fits(value, max) || has_nul(value) { fail Refused { message: "$label is required and must be valid text." } }
+    value.clone()
+}
+
+priv fn required(value: str, label: str, max: u64) -> str fails { Refused } {
+    let t = trimmed(value)
+    if t.len() == 0 || !fits(value, max) || has_nul(value) { fail Refused { message: "$label is required and must be valid text." } }
+    t
+}
+
+/// An `http(s)` origin with an optional path, without a trailing slash. Blank clears it.
+pub fn jira_base_url(value: str) -> str fails { Refused } {
+    let bad: str = "Enter a valid Jira base URL starting with http:// or https://, without credentials, a query, or a fragment."
+    if !fits(value, 8192) { fail Refused { message: bad } }
+    for c in value.chars() {
+        if c < 0x20 || (c >= 0x7F && c <= 0x9F) { fail Refused { message: bad } }
+    }
+    let text = trimmed(value)
+    if text.len() == 0 { return "" }
+    let lower = std.text.ascii_lower_str(text)
+    let from: u64 = if lower.starts_with("https://") { 8 } else if lower.starts_with("http://") { 7 } else { fail Refused { message: bad } }
+    if text.contains("\\") || text.contains("?") || text.contains("#") { fail Refused { message: bad } }
+    let slash = text.find_from("/", from) ?? text.len()
+    let authority: view str = text[from..slash]
+    if authority.len() == 0 || authority.contains("@") { fail Refused { message: bad } }
+    let url = try { std.url.parse(text)? } catch { std.Malformed { .. } => fail Refused { message: bad } }
+    if url.host.len() == 0 { fail Refused { message: bad } }
+    if !url.host.starts_with("[") {
+        let host = std.text.strip_suffix(url.host, ".") ?? url.host.clone()
+        if host.len() > 253 { fail Refused { message: bad } }
+        for label in host.split(".") {
+            let n = label.len()
+            if n == 0 || n > 63 || label.byte(0) == '-' || label.byte(n - 1) == '-' { fail Refused { message: bad } }
+            for i in 0..n {
+                if !std.text.is_ascii_alnum(label.byte(i)) && label.byte(i) != '-' { fail Refused { message: bad } }
+            }
+        }
+    }
+    let end = url.text.len()
+    while end > 0 && url.text.byte(end - 1) == '/' { end -= 1 }
+    url.text[0..end].clone()
+}
+
+// ---- Looking things up ----
+
+pub fn current_id(project_id: str) -> str { "current:$project_id" }
+
+/// Names a feature-and-target pair, spelled as the Electron app's `reviewContextKey`.
+pub fn key_of(feature: str, target: str) -> str {
+    let pair: Vec<str> = [feature.clone(), target.clone()]
+    std.json.encode(pair)
+}
+
+/// The pair `r` shows now. Every feedback change names the key its view was drawn from, so a
+/// comment typed before a branch switch can't land on the wrong branch.
+pub fn context_key(r: Review) -> str { key_of(r.feature_branch, r.base_branch) }
+
+pub fn project(s: State, id: str) -> Option<view Project> {
+    for i in 0..s.projects.len() {
+        if s.projects[i].id == id { return s.projects.get_view(i) }
+    }
+    .None
+}
+
+pub fn project_at(s: State, repo_path: str) -> Option<view Project> {
+    for i in 0..s.projects.len() {
+        if s.projects[i].repo_path == repo_path { return s.projects.get_view(i) }
+    }
+    .None
+}
+
+pub fn review(s: State, id: str) -> Option<view Review> {
+    for i in 0..s.reviews.len() {
+        if s.reviews[i].id == id { return s.reviews.get_view(i) }
+    }
+    .None
+}
+
+pub fn is_reviewed(r: Review, file_id: str, fingerprint: str) -> bool {
+    match r.approvals.get_view_str(file_id) {
+        .Some(f) => f == fingerprint
+        .None => false
+    }
+}
+
+priv fn project_index(s: State, id: str) -> u64 fails { Refused } {
+    for i in 0..s.projects.len() {
+        if s.projects[i].id == id { return i }
+    }
+    fail Refused { message: "This project no longer exists." }
+}
+
+priv fn review_index(s: State, id: str) -> u64 fails { Refused } {
+    for i in 0..s.reviews.len() {
+        if s.reviews[i].id == id { return i }
+    }
+    fail Refused { message: "This review no longer exists." }
+}
+
+priv fn feedback_index(s: State, id: str, key: str) -> u64 fails { Refused } {
+    let i = review_index(s, id)?
+    if context_key(s.reviews[i]) != key { fail Refused { message: "This review context changed. Refresh before applying feedback." } }
+    i
+}
+
+priv fn comment_index(r: Review, id: str) -> u64 fails { Refused } {
+    for i in 0..r.comments.len() {
+        if r.comments[i].id == id { return i }
+    }
+    fail Refused { message: "This comment no longer exists." }
+}
+
+// ---- Projects ----
+
+priv fn new_current(p: Project) -> Review {
+    Review {
+        id: current_id(p.id), project_id: p.id.clone(), kind: .Current, name: "Current", repo_path: p.repo_path.clone()
+        base_branch: "", feature_branch: "", include_working_tree: true, created_at: p.created_at.clone()
+    }
+}
+
+priv fn folder_name(repo_path: str) -> str { std.path.file_name(repo_path) ?? repo_path.clone() }
+
+/// Adds a project and its permanent Current review. A folder that is already a project keeps
+/// that project unchanged; find it with `project_at`.
+pub fn add_project(mut s: State, id: str, repo_path: str, name: Option<str>, target: Option<str>, now: str) -> bool fails { Refused } {
+    let path = exact(repo_path, "Repository path", 8192)?
+    let title = match name {
+        .Some(n) => required(n, "Project name", 200)?
+        .None => folder_name(path)
+    }
+    let base: Option<str> = match target {
+        .Some(t) => .Some(required(t, "Target branch", 1024)?)
+        .None => .None
+    }
+    if project_at(s, path) is .Some(_) { return false }
+    let p = Project { id: exact(id, "Project ID", 1024)?, name: title, repo_path: path, default_base_branch: base, created_at: now.clone() }
+    s.reviews.push(new_current(p))
+    s.projects.push(move p)
+    true
+}
+
+/// Removes a project and all of its reviews and feedback.
+pub fn remove_project(mut s: State, id: str) -> bool fails { Refused } {
+    let _ = project_index(s, id)?
+    s.projects.retain { p => p.id != id }
+    s.reviews.retain { r => r.project_id != id }
+    true
+}
+
+pub fn rename_project(mut s: State, id: str, name: str) -> bool fails { Refused } {
+    let i = project_index(s, id)?
+    let title = required(name, "Project name", 200)?
+    if s.projects[i].name == title { return false }
+    s.projects[i].name = title
+    true
+}
+
+/// Remembers the target branch for new saved reviews; `.None` forgets it.
+pub fn set_default_target(mut s: State, id: str, target: Option<str>) -> bool fails { Refused } {
+    let i = project_index(s, id)?
+    let base: Option<str> = match target {
+        .Some(t) => .Some(required(t, "Target branch", 1024)?)
+        .None => .None
+    }
+    if s.projects[i].default_base_branch == base { return false }
+    s.projects[i].default_base_branch = base
+    true
+}
+
+/// Puts the projects in the order of `ids`, which must name each of them once.
+pub fn reorder_projects(mut s: State, ids: Vec<str>) -> bool fails { Refused } {
+    let stale: str = "The project list changed. Try reordering again."
+    if ids.len() != s.projects.len() { fail Refused { message: stale } }
+    let seen: Set<str> = Set.new()
+    let changed = false
+    for i in 0..ids.len() {
+        if project(s, ids[i]) is .None || !seen.insert(ids[i].clone()) { fail Refused { message: stale } }
+        if s.projects[i].id != ids[i] { changed = true }
+    }
+    if !changed { return false }
+    for i in 0..ids.len() {
+        let from = project_index(s, ids[i])?
+        s.projects.swap(i, from)
+    }
+    true
+}
+
+// ---- Reviews ----
+
+/// Adds a saved review above the others. Without a target it uses the project's remembered one.
+pub fn add_review(mut s: State, id: str, project_id: str, feature: str, target: Option<str>, name: Option<str>, include_working_tree: bool, now: str) -> bool fails { Refused } {
+    let p = project_index(s, project_id)?
+    let feature_branch = required(feature, "Feature branch", 1024)?
+    let base_branch = required(target ?? (s.projects[p].default_base_branch.clone() ?? ""), "Target branch", 1024)?
+    let title = match name {
+        .Some(n) => required(n, "Review name", 200)?
+        .None => feature_branch.clone()
+    }
+    let review_id = exact(id, "Review ID", 1024)?
+    if review(s, review_id) is .Some(_) { fail Refused { message: "This review ID is already in use." } }
+    let r = Review {
+        id: review_id, project_id: project_id.clone(), kind: .Saved, name: title, repo_path: s.projects[p].repo_path.clone()
+        base_branch: base_branch.clone(), feature_branch, include_working_tree, created_at: now.clone()
+    }
+    s.projects[p].default_base_branch = .Some(base_branch)
+    s.reviews.push(move r)
+    let i = s.reviews.len() - 1
+    while i > 0 {
+        s.reviews.swap(i, i - 1)
+        i -= 1
+    }
+    true
+}
+
+pub fn remove_review(mut s: State, id: str) -> bool fails { Refused } {
+    let .Some(r) = review(s, id) else { return false }
+    if r.kind == .Current { fail Refused { message: "Current is permanent. Remove the project to remove its Current review." } }
+    s.reviews.retain { r => r.id != id }
+    true
+}
+
+/// Points Current at another feature-and-target pair, putting the old pair's feedback away and
+/// bringing back the new pair's. `target: .None` keeps the target; an empty branch means none.
+pub fn switch_context(mut s: State, project_id: str, feature: str, target: Option<str>) -> bool fails { Refused } {
+    let p = project_index(s, project_id)?
+    let i = review_index(s, current_id(project_id))?
+    let next_feature = if feature.len() == 0 { "" } else { required(feature, "Feature branch", 1024)? }
+    let next_target = match target {
+        .Some(t) => if t.len() == 0 { "" } else { required(t, "Target branch", 1024)? }
+        .None => s.reviews[i].base_branch.clone()
+    }
+    let old_key = context_key(s.reviews[i])
+    let next_key = key_of(next_feature, next_target)
+    let changed = false
+    if old_key != next_key {
+        let comments = std.mem.take(mut s.reviews[i].comments)
+        let approvals = std.mem.replace(mut s.reviews[i].approvals, Map.new())
+        s.reviews[i].current_contexts.insert(move old_key, Feedback { comments: move comments, approvals: move approvals })
+        let fresh = Feedback { comments: [], approvals: Map.new() }
+        let next = s.reviews[i].current_contexts.take_or(next_key, move fresh)
+        let Feedback { comments: back, approvals: marks } = move next
+        s.reviews[i].comments = move back
+        s.reviews[i].approvals = move marks
+        s.reviews[i].feature_branch = move next_feature
+        s.reviews[i].base_branch = next_target.clone()
+        changed = true
+    }
+    if target is .Some(_) && next_target.len() > 0 && s.projects[p].default_base_branch != .Some(next_target.clone()) {
+        s.projects[p].default_base_branch = .Some(move next_target)
+        changed = true
+    }
+    changed
+}
+
+/// Sets Current's target branch, keeping its feature branch. An empty target unsets it.
+pub fn set_target(mut s: State, project_id: str, target: str) -> bool fails { Refused } {
+    let i = review_index(s, current_id(project_id))?
+    let feature = s.reviews[i].feature_branch.clone()
+    switch_context(mut s, project_id, feature, .Some(target.clone()))?
+}
+
+// ---- Comments ----
+
+priv fn is_uuid(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36 {
+        let c = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else if !std.text.is_ascii_hexdigit(c) { return false }
+    }
+    let version = id.byte(14)
+    let variant = std.text.ascii_lower(id.byte(19))
+    version >= '1' && version <= '8' && (variant == '8' || variant == '9' || variant == 'a' || variant == 'b')
+}
+
+priv fn valid_range(start: u64, end: u64) -> bool { end >= start && (start != 0 || end == 0) }
+
+priv fn clipped_option(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(t) => .Some(clipped(t, 20000))
+        .None => .None
+    }
+}
+
+/// Adds a comment under the UUID the caller made for it. Saving the same comment twice is safe:
+/// the second add changes nothing, even after the comment was edited.
+pub fn add_comment(mut s: State, review_id: str, key: str, c: Comment) -> bool fails { Refused } {
+    let r = feedback_index(s, review_id, key)?
+    if !valid_range(c.line_start, c.line_end) { fail Refused { message: "Select a valid line or line range." } }
+    if !is_uuid(c.id) { fail Refused { message: "Comment ID must be a valid UUID." } }
+    let new = Comment {
+        id: std.text.ascii_lower_str(c.id)
+        file_id: exact(c.file_id, "File", 20000)?
+        repo_relative_path: if c.repo_relative_path.len() == 0 { "." } else { exact(c.repo_relative_path, "Repository", 20000)? }
+        path: exact(c.path, "File path", 20000)?
+        side: c.side, line_start: c.line_start, line_end: c.line_end, body: ""
+        fingerprint: required(c.fingerprint, "File version", 20000)?
+        context: clipped(c.context, 20000)
+        context_before: clipped_option(c.context_before)
+        context_after: clipped_option(c.context_after)
+        created_at: c.created_at.clone()
+    }
+    for old in s.reviews[r].comments {
+        if old.id != new.id { continue }
+        let same = old.file_id == new.file_id && old.repo_relative_path == new.repo_relative_path && old.path == new.path && old.side == new.side
+            && old.line_start == new.line_start && old.line_end == new.line_end && old.fingerprint == new.fingerprint
+            && old.context == new.context && old.context_before == new.context_before && old.context_after == new.context_after
+        if !same { fail Refused { message: "This comment ID is already attached to different code." } }
+        return false
+    }
+    new.body = required(c.body, "Comment", 50000)?
+    s.reviews[r].comments.push(move new)
+    true
+}
+
+pub fn edit_comment(mut s: State, review_id: str, key: str, comment_id: str, body: str) -> bool fails { Refused } {
+    let r = feedback_index(s, review_id, key)?
+    let c = comment_index(s.reviews[r], comment_id)?
+    let text = required(body, "Comment", 50000)?
+    if s.reviews[r].comments[c].body == text { return false }
+    s.reviews[r].comments[c].body = text
+    true
+}
+
+/// Resolves a comment, or reopens it with `resolved: false`.
+pub fn set_resolved(mut s: State, review_id: str, key: str, comment_id: str, resolved: bool) -> bool fails { Refused } {
+    let r = feedback_index(s, review_id, key)?
+    let c = comment_index(s.reviews[r], comment_id)?
+    if s.reviews[r].comments[c].resolved == resolved { return false }
+    s.reviews[r].comments[c].resolved = resolved
+    true
+}
+
+pub fn delete_comment(mut s: State, review_id: str, key: str, comment_id: str) -> bool fails { Refused } {
+    let r = feedback_index(s, review_id, key)?
+    for i in 0..s.reviews[r].comments.len() {
+        if s.reviews[r].comments[i].id == comment_id { return s.reviews[r].comments.try_remove(i) is .Some(_) }
+    }
+    false
+}
+
+// ---- Reviewed markers ----
+
+/// Marks files reviewed at the exact versions given, or clears them. The whole selection is
+/// checked before any of it applies.
+pub fn set_reviewed(mut s: State, review_id: str, key: str, files: Vec<FileMark>, reviewed: bool) -> bool fails { Refused } {
+    let r = feedback_index(s, review_id, key)?
+    if files.len() == 0 { fail Refused { message: "Select at least one file to update." } }
+    let versions: Map<str, str> = Map.with_capacity(files.len())
+    for f in files {
+        let file_id = exact(f.file_id, "File", 20000)?
+        let fingerprint = required(f.fingerprint, "File version", 20000)?
+        if versions.get_view_str(file_id) is .Some(other) && other != fingerprint {
+            fail Refused { message: "A selected file has conflicting versions. Refresh and try again." }
+        }
+        versions.insert(move file_id, move fingerprint)
+    }
+    let changed = false
+    for entry in move versions.into_entries() {
+        let (file_id, fingerprint) = move entry
+        if reviewed {
+            if is_reviewed(s.reviews[r], file_id, fingerprint) { continue }
+            s.reviews[r].approvals.insert(move file_id, move fingerprint)
+            changed = true
+        } else if s.reviews[r].approvals.remove(file_id) is .Some(_) { changed = true }
+    }
+    changed
+}
+
+/// One repository of the comparison: `.` for the root, or a submodule's path. `unread` means its
+/// files could not be listed, or are still loading.
+@derive(Eq)
+pub struct RepoRead {
+    pub path: str
+    pub unread: bool
+}
+
+/// Drops every marker whose file changed or left the comparison. The marker is gone for good, so
+/// a file that changes back must be reviewed again. Files of an unread repository keep theirs.
+pub fn reconcile(mut s: State, review_id: str, key: str, files: Vec<FileMark>, repos: Vec<RepoRead>) -> bool fails { Refused } {
+    let r = feedback_index(s, review_id, key)?
+    if s.reviews[r].approvals.is_empty() { return false }
+    let versions: Map<str, u64> = Map.with_capacity(files.len())
+    for i in 0..files.len() { versions.insert(files[i].file_id.clone(), i) }
+    let stale: Vec<str> = []
+    let ids = s.reviews[r].approvals.keys_view()
+    let marks = s.reviews[r].approvals.values_view()
+    for i in 0..ids.len() {
+        if versions.get_cloned_str(ids[i]) is .Some(at) && files[at].fingerprint == marks[i] { continue }
+        if !in_unread(repos, ids[i]) { stale.push(ids[i].clone()) }
+    }
+    for id in stale { let _ = s.reviews[r].approvals.remove(id) }
+    stale.len() > 0
+}
+
+/// Whether the innermost repository holding `file_id` could not be read.
+priv fn in_unread(repos: Vec<RepoRead>, file_id: str) -> bool {
+    let depth: u64 = 0
+    let unread = false
+    let found = false
+    for repo in repos {
+        let root = repo.path == "."
+        let inside = root || (file_id.starts_with(repo.path) && (file_id.len() == repo.path.len() || file_id.byte(repo.path.len()) == '/'))
+        let d: u64 = if root { 0 } else { repo.path.len() }
+        if inside && (!found || d > depth) {
+            depth = d
+            unread = repo.unread
+            found = true
+        }
+    }
+    unread
+}
+
+/// The Electron app's fingerprint of a file version, so imported markers and comments still match.
+/// Modes are Git's six octal digits; an absent side has mode `000000` and an empty object id.
+pub fn fingerprint(repo_relative_path: str, old_path: str, path: str, old_mode: str, old_oid: str, new_mode: str, new_oid: str) -> str {
+    let parts: Vec<str> = [repo_relative_path.clone(), old_path.clone(), path.clone(), old_mode.clone(), old_oid.clone(), new_mode.clone(), new_oid.clone()]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(parts)))
+}
+
+// ---- Settings ----
+
+pub fn set_theme(mut s: State, theme: Theme) -> bool {
+    if s.settings.theme == theme { return false }
+    s.settings.theme = theme
+    true
+}
+
+pub fn set_ticket_view(mut s: State, ticket_view: TicketView) -> bool {
+    if s.settings.jira_ticket_view == ticket_view { return false }
+    s.settings.jira_ticket_view = ticket_view
+    true
+}
+
+pub fn set_jira_url(mut s: State, url: str) -> bool fails { Refused } {
+    let next = jira_base_url(url)?
+    if s.settings.jira_base_url == next { return false }
+    s.settings.jira_base_url = next
+    true
+}
+
+// ---- Copy feedback ----
+
+/// Every unresolved comment as `path:line` and its text: files in the order they were first
+/// commented on, lines in order within each file.
+pub fn feedback_text(r: Review) -> str {
+    let by_file: Map<str, Vec<u64>> = Map.new()
+    for i in 0..r.comments.len() {
+        let c: view Comment = r.comments[i]
+        if c.resolved { continue }
+        by_file.push_entry(if c.repo_relative_path == "." { c.path.clone() } else { "${c.repo_relative_path}/${c.path}" }, i)
+    }
+    let out = std.text.Builder.new()
+    for f in 0..by_file.len() {
+        let order = by_file.values_view()[f].clone()
+        order.sort_by { a, b =>
+            let x: view Comment = r.comments[a]
+            let y: view Comment = r.comments[b]
+            if x.line_start != y.line_start { x.line_start.cmp(y.line_start) } else { x.line_end.cmp(y.line_end) }
+        }
+        for i in order {
+            let c: view Comment = r.comments[i]
+            if out.len() > 0 { out.push_str("\n\n") }
+            out.push_str(by_file.keys_view()[f])
+            if c.line_start != 0 {
+                out.push_str(":")
+                out.push_u64(c.line_start)
+                if c.line_end != c.line_start {
+                    out.push_str("-")
+                    out.push_u64(c.line_end)
+                }
+            }
+            out.push_str("\n")
+            out.push_str(c.body)
+        }
+    }
+    out.finish()
+}
+
+// ---- Where comments go after the file changes ----
+
+/// Both sides of one file version. Empty text means the side doesn't exist. It only borrows the
+/// texts, so placing comments never copies a file.
+@derive(Copy)
+pub struct Sides {
+    pub fingerprint: view str
+    pub old_text: [u8]
+    pub new_text: [u8]
+    /// Binary and oversized files have no lines to place a comment on.
+    pub no_lines: bool
+}
+
+/// Where a comment shows now. Its saved lines never change; those are what gets copied.
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub side: Side
+    pub line_start: u64
+    pub line_end: u64
+}
+
+@derive(Copy)
+priv struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Text split into lines without their breaks, with `\r\n` read as `\n`.
+priv struct Lines {
+    pub text: [u8]
+    pub spans: Vec<Span>
+}
+
+/// Splits as JavaScript's `split('\n')`: text ending in a break has an empty last line.
+priv fn split(text: [u8]) -> Lines {
+    let spans: Vec<Span> = Vec.with_capacity(text.len() / 32 + 1)
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text[i] != '\n' { continue }
+        spans.push(Span { start, end: if i > start && text[i - 1] == '\r' { i - 1 } else { i } })
+        start = i + 1
+    }
+    spans.push(Span { start, end: text.len() })
+    Lines { text, spans }
+}
+
+/// The lines a reader sees: no empty line after the last break.
+priv fn content_lines(text: [u8]) -> Lines {
+    let l = split(text)
+    let last = l.spans[l.spans.len() - 1]
+    if last.start == last.end { l.spans.truncate(l.spans.len() - 1) }
+    l
+}
+
+priv fn Lines.line(l: Lines, i: u64) -> [u8] { l.text[l.spans[i].start..l.spans[i].end] }
+
+priv fn as_text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+/// The selected lines and up to three lines around them, saved with a comment so it can be found
+/// again after the file changes.
+pub struct Excerpt {
+    pub context: str
+    pub before: str
+    pub after: str
+}
+
+priv fn joined(l: Lines, from: u64, to: u64) -> str {
+    let out: Vec<u8> = []
+    for i in from..to {
+        if i > from { out.push('\n') }
+        out.push_bytes(l.line(i))
+    }
+    as_text(out)
+}
+
+pub fn capture_context(text: [u8], line_start: u64, line_end: u64) -> Excerpt {
+    let l = content_lines(text)
+    let n = l.spans.len()
+    let first = std.num.min(if line_start == 0 { 0 } else { line_start - 1 }, n)
+    let last = std.num.max(first, std.num.min(line_end, n))
+    let from: u64 = if first > 3 { first - 3 } else { 0 }
+    let to = std.num.min(last + 3, n)
+    let before = joined(l, from, first)
+    while !fits(before, 20000) {
+        from += 1
+        before = joined(l, from, first)
+    }
+    let after = joined(l, last, to)
+    while !fits(after, 20000) {
+        to -= 1
+        after = joined(l, last, to)
+    }
+    Excerpt { context: joined(l, first, last), before, after }
+}
+
+/// Lines by content: where each distinct line first stands, and the next line equal to it.
+priv struct Index {
+    pub hashes: Vec<u64>
+    pub heads: Map<u64, u64>
+    pub next: Vec<u64>
+}
+
+priv const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv fn hash_lines(l: Lines) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(l.spans.len())
+    for i in 0..l.spans.len() { out.push(std.hash.xxh64(l.line(i), 0)) }
+    out
+}
+
+priv fn index_of(l: Lines) -> Index {
+    let hashes = hash_lines(l)
+    let n = hashes.len()
+    let heads: Map<u64, u64> = Map.with_capacity(n)
+    let next: Vec<u64> = Vec.filled(n, NONE)
+    for k in 0..n {
+        let i = n - 1 - k
+        next[i] = heads.get_cloned(hashes[i]) ?? NONE
+        heads.insert(hashes[i], i)
+    }
+    Index { hashes, heads, next }
+}
+
+/// Every place the whole of `needle` stands in `hay`, first to last. Blank needles match nothing.
+priv fn matches(needle: Lines, hay: Lines, index: Index) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let m = needle.spans.len()
+    if m == 0 || !(any_text(needle)) { return found }
+    let hashes = hash_lines(needle)
+    for h in hashes { if !index.heads.contains(h) { return found } }
+    // Knuth-Morris-Pratt, so large repetitive selections stay linear.
+    let prefix: Vec<u64> = Vec.filled(m, 0)
+    let k: u64 = 0
+    for i in 1..m {
+        while k > 0 && !(hashes[i] == hashes[k] && std.bytes.eq(needle.line(i), needle.line(k))) { k = prefix[k - 1] }
+        if hashes[i] == hashes[k] && std.bytes.eq(needle.line(i), needle.line(k)) { k += 1 }
+        prefix[i] = k
+    }
+    k = 0
+    let start: u64 = index.heads.get_cloned(hashes[0]) ?? NONE
+    let at = start
+    while at < hay.spans.len() {
+        while k > 0 && !(index.hashes[at] == hashes[k] && std.bytes.eq(hay.line(at), needle.line(k))) { k = prefix[k - 1] }
+        if index.hashes[at] == hashes[k] && std.bytes.eq(hay.line(at), needle.line(k)) { k += 1 }
+        if k == m {
+            found.push(at + 1 - m)
+            k = prefix[k - 1]
+        }
+        at += 1
+        if k == 0 {
+            // Nothing is half matched, so go straight to the next line that can start a match.
+            while start < at { start = index.next[start] }
+            at = start
+        }
+    }
+    found
+}
+
+priv fn is_blank(b: [u8]) -> bool {
+    let wide = false
+    for i in 0..b.len() {
+        if b[i] >= 0x80 { wide = true } else if !is_space(b[i].to_u32()) { return false }
+    }
+    !wide || trimmed(as_text(b)).len() == 0
+}
+
+priv fn any_text(l: Lines) -> bool {
+    for i in 0..l.spans.len() { if !is_blank(l.line(i)) { return true } }
+    false
+}
+
+priv fn clamp_line(line: i64, count: u64) -> u64 {
+    if line < 1 { 1 } else { std.num.min(line.to_u64(), count) }
+}
+
+/// A line of the selection worth looking for, and where it stood in the selection.
+@derive(Copy)
+priv struct Sample {
+    pub offset: u64
+    pub hash: u64
+}
+
+/// The best place seen so far, as 0-based lines. Equal scores keep the one nearest the saved
+/// line, then the first found.
+@derive(Copy)
+priv struct Best {
+    pub start: u64
+    pub end: u64
+    pub score: i64
+    pub distance: u64
+}
+
+/// One saved excerpt and the text it is looked up in.
+priv struct Search {
+    pub selected: Lines
+    pub before: Lines
+    pub after: Lines
+    pub samples: Vec<Sample>
+    pub hay: view Lines
+    pub line_start: u64
+    pub length: u64
+}
+
+priv fn Search.same(s: Search, needle: Lines, i: u64, at: i64) -> bool {
+    at >= 0 && at < s.hay.spans.len().to_i64() && std.bytes.eq(needle.line(i), s.hay.line(at.to_u64()))
+}
+
+/// Tries lines `start..=end`, 0-based and possibly outside the text.
+priv fn Search.offer(s: Search, start: i64, end: i64, mut best: Best) {
+    let n = s.hay.spans.len()
+    let from = clamp_line(start + 1, n) - 1
+    let to = std.num.max(from, clamp_line(end + 1, n) - 1)
+    // Weights are four times the Electron app's 4 and 0.25, to stay whole.
+    let score: i64 = 0
+    for x in s.samples {
+        if from + x.offset <= to && s.same(s.selected, x.offset, (from + x.offset).to_i64()) { score += 16 }
+    }
+    let b = s.before.spans.len()
+    for i in 0..b {
+        if s.same(s.before, i, from.to_i64() - b.to_i64() + i.to_i64()) { score += if is_blank(s.before.line(i)) { 2 } else { 32 } }
+    }
+    for i in 0..s.after.spans.len() {
+        if s.same(s.after, i, (to + 1 + i).to_i64()) { score += if is_blank(s.after.line(i)) { 2 } else { 32 } }
+    }
+    let distance = if from + 1 > s.line_start { from + 1 - s.line_start } else { s.line_start - from - 1 }
+    if score > best.score || (score == best.score && distance < best.distance) { best = Best { start: from, end: to, score, distance } }
+}
+
+priv fn split_option(t: Option<str>) -> Vec<u8> {
+    match t {
+        .Some(s) => std.bytes.of_str(s)
+        .None => []
+    }
+}
+
+/// Finds a saved excerpt by its own lines and the ones that stood around it.
+priv fn find_saved(c: Comment, hay: Lines, index: Index) -> Best {
+    let around_before = split_option(c.context_before)
+    let around_after = split_option(c.context_after)
+    let selected = split(c.context)
+    let samples: Vec<Sample> = []
+    for i in 0..selected.spans.len() {
+        if samples.len() == 20 { break }
+        if !is_blank(selected.line(i)) { samples.push(Sample { offset: i, hash: std.hash.xxh64(selected.line(i), 0) }) }
+    }
+    let before = split(around_before)
+    let after = split(around_after)
+    if around_before.len() == 0 { before.spans.clear() }
+    if around_after.len() == 0 { after.spans.clear() }
+    let s = Search { selected, before, after, samples, hay, line_start: c.line_start, length: c.line_end - c.line_start + 1 }
+    let length = s.length.to_i64()
+    let best = Best { start: 0, end: 0, score: -1, distance: 0 }
+    let saved = c.line_start.to_i64() - 1
+    s.offer(saved, saved + length - 1, mut best)
+    for i in matches(s.selected, s.hay, index) { s.offer(i.to_i64(), (i + s.selected.spans.len()).to_i64() - 1, mut best) }
+    let befores = matches(s.before, s.hay, index)
+    let afters = matches(s.after, s.hay, index)
+    let height = s.before.spans.len()
+    for i in befores { s.offer((i + height).to_i64(), (i + height).to_i64() + length - 1, mut best) }
+    for i in afters { s.offer(i.to_i64() - length, i.to_i64() - 1, mut best) }
+    // The lines between both surroundings, for a selection that grew, shrank or went away.
+    let next: u64 = 0
+    for i in befores {
+        let start = i + height
+        while next < afters.len() && afters[next] < start { next += 1 }
+        if next < afters.len() { s.offer(start.to_i64(), std.num.max(start.to_i64(), afters[next].to_i64() - 1), mut best) }
+    }
+    // Any single surviving line still says something. One-character lines are too common to.
+    for x in s.samples {
+        let line = s.selected.line(x.offset)
+        if utf16_len(trimmed(as_text(line))) < 2 { continue }
+        let at = index.heads.get_cloned(x.hash) ?? NONE
+        while at != NONE {
+            if std.bytes.eq(s.hay.line(at), line) {
+                let start = at.to_i64() - x.offset.to_i64()
+                s.offer(start, start + length - 1, mut best)
+            }
+            at = index.next[at]
+        }
+    }
+    best
+}
+
+/// A run of a hunk: `lines` unchanged ones, or `dels` old lines replaced by `adds` new ones.
+/// `a` and `b` are the 0-based lines it starts at.
+@derive(Copy)
+priv struct Block {
+    pub change: bool = false
+    pub lines: u64 = 0
+    pub dels: u64 = 0
+    pub adds: u64 = 0
+    pub a: u64
+    pub b: u64
+}
+
+/// The unchanged lines jsdiff keeps around a change in a patch.
+priv const HUNK_CONTEXT: u64 = 4
+
+priv fn u64_at(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+/// The line edits in jsdiff's own order, which decides which of two equal lines counts as kept.
+priv fn line_runs(old: [u8], new: [u8]) -> Vec<diff.Edit> {
+    let buf: Vec<u8> = Vec.zeroed_u8(16 + 40 * 256)
+    let size = diff.abi_lines(old, new, mut buf)
+    if size < 0 { return diff.diff_lines(old, new) }
+    if size.to_u64() > buf.len() {
+        buf = Vec.zeroed_u8(size.to_u64())
+        let _ = diff.abi_lines(old, new, mut buf)
+    }
+    let out: Vec<diff.Edit> = []
+    let at: u64 = 16
+    while at < size.to_u64() {
+        let op: diff.EditOp = if buf[at] == 0 { .Equal } else if buf[at] == 1 { .Delete } else { .Insert }
+        out.push(diff.Edit { op, a_start: u64_at(buf, at + 8), a_len: u64_at(buf, at + 16), b_start: u64_at(buf, at + 24), b_len: u64_at(buf, at + 32) })
+        at += 40
+    }
+    out
+}
+
+/// Every line with its break.
+priv fn raw_lines(text: [u8]) -> Lines {
+    let l = split(text)
+    let n = l.spans.len()
+    for i in 0..n - 1 { l.spans[i].end = l.spans[i + 1].start }
+    if l.spans[n - 1].start == l.spans[n - 1].end { l.spans.truncate(n - 1) }
+    l
+}
+
+/// The changed blocks between two texts, split and placed as `@pierre/diffs` does.
+priv fn changed_blocks(old: [u8], new: [u8]) -> Vec<Block> {
+    let runs = line_runs(old, new)
+    let a = raw_lines(old)
+    let b = raw_lines(new)
+    let out: Vec<Block> = []
+    let hunk: Vec<Block> = []
+    for i in 0..runs.len() {
+        let e = runs[i]
+        if e.op != .Equal {
+            let last = hunk.len()
+            if last > 0 && hunk[last - 1].change {
+                hunk[last - 1].dels += e.a_len
+                hunk[last - 1].adds += e.b_len
+            } else {
+                hunk.push(Block { change: true, dels: e.a_len, adds: e.b_len, a: e.a_start, b: e.b_start })
+            }
+            continue
+        }
+        let first = i == 0
+        let ends = i + 1 == runs.len()
+        if !first && !ends && e.a_len <= HUNK_CONTEXT * 2 {
+            hunk.push(Block { lines: e.a_len, a: e.a_start, b: e.b_start })
+            continue
+        }
+        let n = std.num.min(HUNK_CONTEXT, e.a_len)
+        if !first {
+            hunk.push(Block { lines: n, a: e.a_start, b: e.b_start })
+            finish_hunk(mut hunk, a, b, mut out)
+        }
+        if !ends { hunk.push(Block { lines: n, a: e.a_start + e.a_len - n, b: e.b_start + e.b_len - n }) }
+    }
+    finish_hunk(mut hunk, a, b, mut out)
+    out
+}
+
+priv fn finish_hunk(mut hunk: Vec<Block>, a: Lines, b: Lines, mut out: Vec<Block>) {
+    let blocks: Vec<Block> = []
+    for k in hunk {
+        if k.change { realign(k, a, b, mut blocks) } else { blocks.push(k) }
+    }
+    slide_blanks(mut blocks, a, b)
+    for k in blocks { if k.change { out.push(k) } }
+    hunk.clear()
+}
+
+/// The UTF-16 units of a line without its whitespace.
+priv fn units(line: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let text = as_text(line)
+    for c in text.chars() {
+        if is_space(c) { continue }
+        if c < 0x10000 { out.push(c.to_u16()) } else {
+            let v: u32 = c - 0x10000
+            out.push((0xD800 + (v >> 10)).to_u16())
+            out.push((0xDC00 + (v & 0x3FF)).to_u16())
+        }
+    }
+    out
+}
+
+/// How much of two lines agrees at both ends, from 0 to 1.
+priv fn similarity(a: Vec<u16>, b: Vec<u16>) -> f64 {
+    let n = std.num.min(a.len(), b.len())
+    let m = std.num.max(a.len(), b.len())
+    if m == 0 { return 1.0 }
+    if n == 0 { return 0.0 }
+    let head: u64 = 0
+    while head < n && a[head] == b[head] { head += 1 }
+    if head == m { return 1.0 }
+    let tail: u64 = 0
+    while tail < n - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    (head + tail).to_f64() / m.to_f64()
+}
+
+/// Splits a block that adds and removes different numbers of lines, so that similar lines pair up.
+priv fn realign(k: Block, a: Lines, b: Lines, mut out: Vec<Block>) {
+    let pairs = std.num.min(k.dels, k.adds)
+    let surplus = std.num.max(k.dels, k.adds) - pairs
+    if pairs == 0 || surplus == 0 || pairs * (surplus + 1) > 4096 {
+        out.push(k)
+        return
+    }
+    let dels: Vec<Vec<u16>> = []
+    for i in 0..k.dels { dels.push(units(a.line(k.a + i))) }
+    let adds: Vec<Vec<u16>> = []
+    for i in 0..k.adds { adds.push(units(b.line(k.b + i))) }
+    let more_added = k.adds > k.dels
+    let shift: u64 = 0
+    let best: f64 = 0.0
+    for offset in 0..surplus + 1 {
+        let score: f64 = 0.0
+        for i in 0..pairs {
+            score += similarity(dels[if more_added { i } else { i + offset }], adds[if more_added { i + offset } else { i }])
+        }
+        if offset == 0 { best = score + pairs.to_f64() * 0.5 } else if score > best {
+            best = score
+            shift = offset
+        }
+    }
+    if shift == 0 {
+        out.push(k)
+        return
+    }
+    let rest = surplus - shift
+    if more_added {
+        out.push(Block { change: true, adds: shift, a: k.a, b: k.b })
+        out.push(Block { change: true, dels: pairs, adds: pairs, a: k.a, b: k.b + shift })
+        if rest > 0 { out.push(Block { change: true, adds: rest, a: k.a + pairs, b: k.b + shift + pairs }) }
+    } else {
+        out.push(Block { change: true, dels: shift, a: k.a, b: k.b })
+        out.push(Block { change: true, dels: pairs, adds: pairs, a: k.a + shift, b: k.b })
+        if rest > 0 { out.push(Block { change: true, dels: rest, a: k.a + shift + pairs, b: k.b + pairs }) }
+    }
+}
+
+/// Moves added or removed blank lines to the top of the blank run they are in.
+priv fn slide_blanks(mut h: Vec<Block>, a: Lines, b: Lines) {
+    let i: u64 = 1
+    while i < h.len() {
+        let k = h[i]
+        let above = h[i - 1]
+        i += 1
+        if !k.change || (k.adds > 0 && k.dels > 0) || above.change { continue }
+        let side: view Lines = if k.adds > 0 { b } else { a }
+        let from = if k.adds > 0 { k.b } else { k.a }
+        let count = k.adds + k.dels
+        let unit = side.line(from)
+        if !is_blank(unit) { continue }
+        let uniform = true
+        for x in 1..count { if !std.bytes.eq(side.line(from + x), unit) { uniform = false } }
+        if !uniform { continue }
+        let slide: u64 = 0
+        while slide < above.lines && std.bytes.eq(b.line(above.b + above.lines - 1 - slide), unit) { slide += 1 }
+        if slide == 0 || (i == 2 && slide == above.lines) { continue }
+        let at = i - 1
+        h[at].a -= slide
+        h[at].b -= slide
+        let below = Block { lines: slide, a: h[at].a + k.dels, b: h[at].b + k.adds }
+        if i < h.len() && !h[i].change {
+            below.lines += h[i].lines
+            h[i] = below
+        } else { let _ = try h.insert(i, below) }
+        h[at - 1].lines -= slide
+        if h[at - 1].lines == 0 {
+            let _ = h.try_remove(at - 1)
+            i -= 1
+        }
+    }
+}
+
+/// Where 1-based `line` of the old text is in the new one. A replaced line keeps its place in
+/// the replacement; a deleted one goes to the next line that survived.
+priv fn moved(line: u64, blocks: Vec<Block>, count: u64) -> u64 {
+    let i = line.to_i64() - 1
+    let offset: i64 = 0
+    for k in blocks {
+        let a = k.a.to_i64()
+        if i < a { break }
+        if i < a + k.dels.to_i64() {
+            let into = std.num.min((i - a).to_u64(), if k.adds > 0 { k.adds - 1 } else { 0 })
+            return clamp_line((k.b + into + 1).to_i64(), count)
+        }
+        offset = (k.b + k.adds).to_i64() - a - k.dels.to_i64()
+    }
+    clamp_line(line.to_i64() + offset, count)
+}
+
+/// Places comments on a file that was just opened, by comment id. `.None` puts one at the top of
+/// the file: a whole-file comment, or a file with no lines to show.
+pub fn place(comments: Vec<Comment>, file: Sides) -> Map<str, Option<Placement>> {
+    let nothing: Map<str, Option<Placement>> = Map.new()
+    follow(comments, file, file, nothing)
+}
+
+/// Places comments on `file`, moving the ones already in `placed` along with the edits made
+/// since `previous`, the version `placed` was worked out for.
+pub fn follow(comments: Vec<Comment>, file: Sides, previous: Sides, placed: Map<str, Option<Placement>>) -> Map<str, Option<Placement>> {
+    let out: Map<str, Option<Placement>> = Map.with_capacity(comments.len())
+    if comments.len() == 0 { return out }
+    let old = content_lines(if file.no_lines { file.old_text[0..0] } else { file.old_text })
+    let new = content_lines(if file.no_lines { file.new_text[0..0] } else { file.new_text })
+    // Worked out once each, and only when a comment needs them.
+    let old_index: Option<Index> = .None
+    let new_index: Option<Index> = .None
+    let maps: Vec<Option<Vec<Block>>> = [.None, .None, .None, .None]
+    for c in comments {
+        if c.line_start == 0 || (old.spans.len() == 0 && new.spans.len() == 0) {
+            out.insert(c.id.clone(), .None)
+            continue
+        }
+        let side: Side = if c.side == .Additions { if new.spans.len() > 0 { .Additions } else { .Deletions } } else if old.spans.len() > 0 { .Deletions } else { .Additions }
+        let added = side == .Additions
+        let target: view Lines = if added { new } else { old }
+        let count = target.spans.len()
+        if c.fingerprint == file.fingerprint {
+            out.insert(c.id.clone(), .Some(Placement { side, line_start: clamp_line(c.line_start.to_i64(), count), line_end: clamp_line(c.line_end.to_i64(), count) }))
+            continue
+        }
+        let prior: Option<Placement> = placed.get_cloned(c.id) ?? .None
+        if prior is .Some(p) {
+            if previous.fingerprint == file.fingerprint {
+                out.insert(c.id.clone(), .Some(p))
+                continue
+            }
+            let was_added = p.side == .Additions
+            let m: u64 = if was_added { 2 } else { 0 }
+            if added { m += 1 }
+            if maps[m] is .None {
+                maps[m] = .Some(changed_blocks(if was_added { previous.new_text } else { previous.old_text }, target.text))
+            }
+            if maps[m] is .Some(blocks) {
+                let start = moved(p.line_start, blocks, count)
+                out.insert(c.id.clone(), .Some(Placement { side, line_start: start, line_end: std.num.max(start, moved(p.line_end, blocks, count)) }))
+            }
+            continue
+        }
+        if added {
+            if new_index is .None { new_index = .Some(index_of(new)) }
+        } else if old_index is .None { old_index = .Some(index_of(old)) }
+        let best = match (if added { new_index } else { old_index }) {
+            .Some(index) => find_saved(c, target, index)
+            .None => continue
+        }
+        out.insert(c.id.clone(), .Some(Placement { side, line_start: best.start + 1, line_end: best.end + 1 }))
+    }
+    out
+}
+
+// ---- Reading saved data ----
+
+/// A review as the file spells it. Files from before projects and Current existed leave out
+/// `projectId` and `kind`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SavedReview {
+    pub id: str
+    pub project_id: Option<str>
+    pub kind: Option<Kind>
+    pub name: str
+    pub repo_path: str
+    pub base_branch: str
+    pub feature_branch: str
+    pub include_working_tree: bool
+    pub created_at: str
+    pub remote: Option<bool>
+    pub comments: Vec<Comment>
+    pub approvals: Map<str, str>
+    pub current_contexts: Option<Map<str, Feedback>>
+}
+
+@derive(std.Json)
+priv struct SavedState {
+    pub projects: Option<Vec<Project>>
+    pub reviews: Vec<SavedReview>
+    pub settings: Option<Settings>
+}
+
+/// Why saved data can't be used. `reason` never quotes the data.
+@derive(Eq, Show)
+pub struct Unreadable { pub reason: str }
+
+priv fn invalid(what: str) -> Unreadable { Unreadable { reason: "The saved review file has an invalid format ($what)." } }
+
+priv fn is_date(s: str) -> bool { (try std.time.parse_rfc3339(s)) is .Ok(_) }
+
+priv fn is_branch(s: str) -> bool { fits(s, 1024) && !has_nul(s) }
+
+priv fn check_feedback(comments: Vec<Comment>, approvals: Map<str, str>) fails { Unreadable } {
+    for c in comments {
+        let texts = saved_text(c.id) && saved_text(c.file_id) && saved_text(c.repo_relative_path) && saved_text(c.path) && saved_text(c.body) && saved_text(c.fingerprint)
+        if !texts || !valid_range(c.line_start, c.line_end) || !is_date(c.created_at) { fail invalid("a comment") }
+        if !fits(c.context_before ?? "", 20000) || !fits(c.context_after ?? "", 20000) { fail invalid("a comment") }
+    }
+    for f in approvals.values_view() { if !saved_text(f) { fail invalid("a reviewed marker") } }
+}
+
+priv fn is_context_key(key: str) -> bool {
+    let pair: Vec<str> = std.json.decode<Vec<str>>(key) ?? []
+    pair.len() == 2 && is_branch(pair[0]) && is_branch(pair[1]) && std.json.encode(pair) == key
+}
+
+priv fn check_review(r: SavedReview) fails { Unreadable } {
+    if !saved_text(r.id) || !saved_text(r.name) || !saved_text(r.repo_path) || !is_date(r.created_at) { fail invalid("a review") }
+    check_feedback(r.comments, r.approvals)?
+    let current = r.kind is .Some(k) && k == .Current
+    let saved = r.kind is .Some(k) && k == .Saved
+    if r.remote is .Some(remote) {
+        if !remote || !saved || r.include_working_tree { fail invalid("a review") }
+    }
+    if !current {
+        if !saved_text(r.base_branch) || !saved_text(r.feature_branch) || r.current_contexts is .Some(_) { fail invalid("a review") }
+        return
+    }
+    let project_id = r.project_id ?? ""
+    if !saved_text(project_id) || r.id != current_id(project_id) || r.name != "Current" || !r.include_working_tree || !is_branch(r.base_branch) || !is_branch(r.feature_branch) {
+        fail invalid("a Current review")
+    }
+    if r.current_contexts is .Some(contexts) {
+        let active = key_of(r.feature_branch, r.base_branch)
+        let keys = contexts.keys_view()
+        let values = contexts.values_view()
+        for i in 0..keys.len() {
+            if keys[i] == active || !is_context_key(keys[i]) { fail invalid("feedback of another branch") }
+            check_feedback(values[i].comments, values[i].approvals)?
+        }
+    }
+}
+
+priv fn check_project(p: Project) fails { Unreadable } {
+    let target = p.default_base_branch ?? "none"
+    if !saved_text(p.id) || !saved_text(p.name) || !saved_text(p.repo_path) || !saved_text(target) || !is_date(p.created_at) { fail invalid("a project") }
+}
+
+/// A steady id for a project the oldest format only knew by its folder, so importing the same
+/// file twice finds the same project.
+priv fn legacy_project_id(repo_path: str) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(repo_path))
+    "${hex[0..8]}-${hex[8..12]}-8${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+}
+
+/// Projects for reviews saved before projects existed: one for each folder, remembering the
+/// target of its newest review.
+priv fn legacy_projects(reviews: Vec<SavedReview>) -> Vec<Project> fails { Unreadable } {
+    let out: Vec<Project> = []
+    let at: Map<str, u64> = Map.new()
+    let newest: Vec<i64> = []
+    let oldest: Vec<i64> = []
+    for r in reviews {
+        if r.project_id is .Some(_) || r.kind is .Some(_) { fail invalid("reviews without projects") }
+        let made = (std.time.parse_rfc3339(r.created_at) catch { std.Malformed { .. } => std.time.Timestamp { ns: 0 } }).ns
+        if at.get_cloned(r.repo_path) is .Some(i) {
+            if made > newest[i] {
+                newest[i] = made
+                out[i].default_base_branch = .Some(r.base_branch.clone())
+            }
+            if made < oldest[i] {
+                oldest[i] = made
+                out[i].created_at = r.created_at.clone()
+            }
+            continue
+        }
+        at.insert(r.repo_path.clone(), out.len())
+        newest.push(made)
+        oldest.push(made)
+        out.push(Project {
+            id: legacy_project_id(r.repo_path), name: folder_name(r.repo_path), repo_path: r.repo_path.clone()
+            default_base_branch: .Some(r.base_branch.clone()), created_at: r.created_at.clone()
+        })
+    }
+    out
+}
+
+/// Reads this app's file or the Electron app's, any version, and checks all of it. Older formats
+/// come back in today's shape.
+pub fn parse(bytes: [u8]) -> State fails { Unreadable } {
+    let saved = try { std.json.decode_bytes<SavedState>(bytes)? } catch {
+        std.json.Bad { at, .. } => fail Unreadable { reason: "The saved review file is damaged at byte $at." }
+    }
+    let SavedState { projects: known, reviews: saved_reviews, settings: chosen } = move saved
+    let ids: Set<str> = Set.with_capacity(saved_reviews.len())
+    let with_kind: u64 = 0
+    for r in saved_reviews {
+        check_review(r)?
+        if !ids.insert(r.id.clone()) { fail invalid("a repeated review") }
+        if r.kind is .Some(_) { with_kind += 1 }
+    }
+    let settings = match move chosen {
+        .Some(s) => s
+        .None => Settings {}
+    }
+    settings.jira_base_url = try { jira_base_url(settings.jira_base_url)? } catch { Refused { .. } => fail invalid("the Jira address") }
+    let legacy = known is .None
+    let projects: Vec<Project> = match move known {
+        .Some(p) => p
+        .None => legacy_projects(saved_reviews)?
+    }
+    let by_id: Map<str, u64> = Map.new()
+    let paths: Map<str, u64> = Map.new()
+    for i in 0..projects.len() {
+        check_project(projects[i])?
+        by_id.insert(projects[i].id.clone(), i)
+        paths.insert(projects[i].repo_path.clone(), i)
+    }
+    if by_id.len() != projects.len() || paths.len() != projects.len() { fail invalid("a repeated project") }
+    if with_kind != 0 && with_kind != saved_reviews.len() { fail invalid("a review") }
+    let currents: Vec<u64> = Vec.filled(projects.len(), 0)
+    let reviews: Vec<Review> = Vec.with_capacity(saved_reviews.len() + projects.len())
+    for r in move saved_reviews {
+        let owner = (if legacy { paths.get_cloned(r.repo_path) } else { by_id.get_cloned(r.project_id ?? "") }) ?? NONE
+        if owner == NONE || projects[owner].repo_path != r.repo_path { fail invalid("a review without its project") }
+        let kind = r.kind ?? .Saved
+        if kind == .Current { currents[owner] += 1 }
+        let SavedReview { id, project_id: _, kind: _, name, repo_path, base_branch, feature_branch, include_working_tree, created_at, remote, comments, approvals, current_contexts } = move r
+        reviews.push(Review {
+            id, project_id: projects[owner].id.clone(), kind, name, repo_path, base_branch, feature_branch, include_working_tree, created_at, remote, comments, approvals
+            current_contexts: match move current_contexts {
+                .Some(m) => m
+                .None => Map.new()
+            }
+        })
+    }
+    for i in 0..projects.len() {
+        if with_kind > 0 && currents[i] != 1 { fail invalid("a project without its Current review") }
+        if with_kind == 0 {
+            // A file with projects but no reviews of any kind predates Current too.
+            if ids.contains(current_id(projects[i].id)) { fail invalid("a review") }
+            reviews.push(new_current(projects[i]))
+        }
+    }
+    State { projects, reviews, settings }
+}
+
+// ---- Files ----
+
+/// This app's own folder in the user's `home`.
+pub fn default_dir(home: str) -> str { std.path.join(home, "Library/Application Support/Branchline Native") }
+
+/// The Electron app's saved reviews in the user's `home`. Only ever read.
+pub fn electron_file(home: str) -> str { std.path.join(home, "Library/Application Support/Branchline/reviews.json") }
+
+/// A damaged file, moved out of the way untouched.
+@derive(Eq, Show)
+pub struct Damaged {
+    pub reason: str
+    pub kept_at: str
+}
+
+/// The state with the folder it lives in. Only `open` makes one, so nothing can be saved over a
+/// file that wasn't read first.
+pub struct Store {
+    pub state: State
+    /// Set when the saved file was damaged. The user must be told, and where it was kept.
+    pub damaged: Option<Damaged>
+    /// No file yet: the time to offer the import.
+    pub is_new: bool
+    priv dir: str
+}
+
+/// Loads the saved state from `dir`. A missing file starts empty. A damaged one is first moved
+/// aside in the same folder; if that fails, so does `open`, and the file stays where it is.
+pub fn open(dir: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = std.path.join(dir, FILE)
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        e => {
+            if !(e.kind is .NotFound) { fail e }
+            return Store { state: State {}, damaged: .None, is_new: true, dir: dir.clone() }
+        }
+    }
+    let read = try parse(bytes)
+    match move read {
+        .Ok(state) => Store { state, damaged: .None, is_new: false, dir: dir.clone() }
+        .Err(e) => {
+            let kept_at = spare_name(dir)?
+            std.sys.Fs.rename(path, kept_at)?
+            Store { state: State {}, damaged: .Some(Damaged { reason: e.reason, kept_at }), is_new: false, dir: dir.clone() }
+        }
+    }
+}
+
+/// A free name for a damaged file, such as `reviews.damaged-2026-12-23T10-15-00.json`.
+priv fn spare_name(dir: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let stamp = now().replace(":", "-")
+    let n: u64 = 1
+    let path = std.path.join(dir, "reviews.damaged-${stamp[0..19]}.json")
+    while std.sys.Fs.exists(path)? {
+        n += 1
+        path = std.path.join(dir, "reviews.damaged-${stamp[0..19]}-$n.json")
+    }
+    path
+}
+
+/// The state as text, ready to be written away from the UI thread.
+pub struct Snapshot {
+    priv dir: str
+    priv text: str
+}
+
+/// Copies out what to save. This part must run where the state is changed.
+pub fn snapshot(s: Store) -> Snapshot { Snapshot { dir: s.dir.clone(), text: std.json.encode(s.state) } }
+
+/// Replaces the saved file whole: a crash at any point leaves the old file or the new one. Write
+/// snapshots one at a time, in order. After a failure the state still holds the change; keep it
+/// and save again.
+pub fn write(w: Snapshot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(w.dir)?
+    let file = std.sys.AtomicFile.create(std.path.join(w.dir, FILE), 0o600)?
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(file, w.text)?
+        .None
+    } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail e.clone()
+    }
+    // `Ordered` puts the bytes on the disk before the new name, without waiting for the drive
+    // to empty its whole cache.
+    std.sys.AtomicFile.commit_with(move file, .Some(.Ordered))?
+}
+
+/// Saves on this thread.
+pub fn save(s: Store) needs { std.sys.Fs } fails { std.sys.IoError } { write(snapshot(s))? }
+
+/// Reads the Electron app's file without writing, renaming or locking anything. `.None` means
+/// there is none to import.
+pub fn read_electron(path: str) -> Option<State> needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        e => {
+            if !(e.kind is .NotFound) { fail e }
+            return .None
+        }
+    }
+    .Some(parse(bytes)?)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Merged {
+    pub added: u64
+    /// Projects left out because this app already holds feedback for them.
+    pub kept: u64
+}
+
+priv fn has_feedback(s: State, project_id: str) -> bool {
+    for r in s.reviews {
+        if r.project_id != project_id { continue }
+        if r.kind == .Saved || r.comments.len() > 0 || r.approvals.len() > 0 { return true }
+        for f in r.current_contexts.values_view() { if f.comments.len() > 0 || f.approvals.len() > 0 { return true } }
+    }
+    false
+}
+
+/// Adds imported projects with all their feedback. It never touches a project that already has
+/// feedback here, so importing twice is safe. Settings come along only if none were chosen yet.
+pub fn merge(mut s: State, move other: State) -> Merged {
+    let wanted: Set<str> = Set.new()
+    let kept: u64 = 0
+    for p in other.projects {
+        let here = match project_at(s, p.repo_path) {
+            .Some(q) => q.id.clone()
+            .None => ""
+        }
+        if here.len() == 0 && project(s, p.id) is .None {
+            wanted.insert(p.id.clone())
+        } else if here.len() > 0 && !has_feedback(s, here) && has_feedback(other, p.id) {
+            s.projects.retain { q => q.id != here }
+            s.reviews.retain { r => r.project_id != here }
+            wanted.insert(p.id.clone())
+        } else if has_feedback(other, p.id) { kept += 1 }
+    }
+    let State { projects, reviews, settings } = move other
+    for p in move projects { if wanted.contains(p.id) { s.projects.push(move p) } }
+    for r in move reviews { if wanted.contains(r.project_id) { s.reviews.push(move r) } }
+    if s.settings == (Settings {}) { s.settings = move settings }
+    Merged { added: wanted.len(), kept }
+}
+
+// ---- Ids and times for the callers of the pure functions ----
+
+pub fn new_id() -> str needs { std.sys.Random } fails { std.os.Errno } { std.Uuid.v4()?.text() }
+
+/// The time as JavaScript's `toISOString`: `2026-12-23T10:15:00.042Z`.
+pub fn now() -> str needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 })
+    let ms = "${1000 + (ns % 1_000_000_000) / 1_000_000}"
+    "${whole[0..19]}.${ms[1..4]}Z"
+}
