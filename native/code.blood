@@ -1,0 +1,203 @@
+/// A changed file with its highlighted text, and how one line of it is drawn.
+namespace branchline.code
+
+pub const ROW_H: f32 = 20.0
+pub const PT: f32 = 12.0
+pub const NUMBER_W: f32 = 44.0
+const TAB: u64 = 4
+
+pub struct File {
+    pub path: str
+    /// The path inside its own repository, that repository's folder, and the exact version shown.
+    pub inner: str = ""
+    pub folder: str = "."
+    pub was: str = ""
+    pub fingerprint: str = ""
+    pub working: bool = false
+    pub status: branchline.engine.Status
+    pub diff: branchline.engine.FileDiff
+    /// A closed pull request's word, such as `Merged`. Its files are history, not work to review.
+    pub history: str = ""
+    /// Highlighted spans of every line of the new text, and where each line's spans start.
+    pub new_spans: Vec<syntax.Span> = []
+    pub new_lines: Vec<u64> = []
+    pub old_spans: Vec<syntax.Span> = []
+    pub old_lines: Vec<u64> = []
+    /// The same rows laid out side by side.
+    pub pairs: Vec<Pair> = []
+    pub reviewed: bool = false
+    /// Reviewed before, at a different version.
+    pub changed: bool = false
+}
+
+/// One side-by-side line: indexes into the file's rows, or `NONE` for an empty half.
+@derive(Copy)
+pub struct Pair { pub left: u32, pub right: u32 }
+
+pub const NONE: u32 = 0xFFFFFFFF
+
+/// Puts each run of removed lines beside the added lines that follow it.
+pub fn pair_up(rows: Vec<branchline.engine.Row>) -> Vec<Pair> {
+    let out: Vec<Pair> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].kind == .Context || rows[i].kind == .Gap {
+            out.push(Pair { left: i.to_u32(), right: i.to_u32() })
+            i += 1
+            continue
+        }
+        let a = i
+        while i < rows.len() && rows[i].kind == .Removed { i += 1 }
+        let b = i
+        while i < rows.len() && rows[i].kind == .Added { i += 1 }
+        for k in 0..std.num.max(b - a, i - b) {
+            out.push(Pair {
+                left: if k < b - a { (a + k).to_u32() } else { NONE }
+                right: if k < i - b { (b + k).to_u32() } else { NONE }
+            })
+        }
+    }
+    out
+}
+
+priv fn extension(path: str) -> str {
+    let dot = path.len()
+    for i in 0..path.len() { if path.byte(i) == '.' { dot = i + 1 } }
+    path[dot..path.len()].clone()
+}
+
+/// Lexes a whole file once, so block comments and template strings colour correctly mid-file.
+priv fn highlight(text: str, lang: str, mut spans: Vec<syntax.Span>, mut lines: Vec<u64>) {
+    let lexer = syntax.start(lang)
+    let one: Vec<syntax.Span> = []
+    let starts = branchline.engine.line_starts(text)
+    for i in 0..starts.len() - 1 {
+        lines.push(spans.len())
+        let e = starts[i + 1]
+        if e > starts[i] && text.byte(e - 1) == '\n' { e -= 1 }
+        let line: view str = text[starts[i]..e]
+        syntax.lex_line(mut lexer, line, mut one)
+        for s in one { spans.push(s) }
+    }
+    lines.push(spans.len())
+}
+
+pub fn File.new(move path: str, status: branchline.engine.Status, move d: branchline.engine.FileDiff) -> File {
+    let lang = extension(path)
+    let ns: Vec<syntax.Span> = []
+    let nl: Vec<u64> = []
+    let os: Vec<syntax.Span> = []
+    let ol: Vec<u64> = []
+    highlight(d.new_text, lang, mut ns, mut nl)
+    if d.removed > 0 { highlight(d.old_text, lang, mut os, mut ol) }
+    let pairs = pair_up(d.rows)
+    File { inner: path.clone(), fingerprint: path.clone(), path: move path, status, diff: move d, pairs, new_spans: move ns, new_lines: move nl, old_spans: move os, old_lines: move ol }
+}
+
+/// Whether there are lines to show, and so to comment on.
+pub fn File.has_lines(f: File) -> bool { !f.diff.binary && !f.diff.too_large && f.diff.problem.len() == 0 }
+
+priv fn tone_color(k: branchline.theme.Look, t: syntax.Tone) -> ui.Color {
+    match t {
+        .Keyword => k.code_keyword
+        .StringLit => k.code_string
+        .Comment => k.code_comment
+        .Number | .Constant => k.code_number
+        .Type => k.code_type
+        .Function => k.code_function
+        .Property | .Parameter => k.code_name
+        .Operator | .Punctuation => k.code_mark
+        _ => k.code_plain
+    }
+}
+
+/// How many columns `text[a..b]` takes, whether every character is one column wide, and whether
+/// it has tabs. Lead bytes from 0xE3 up cover CJK and emoji, which the system measures instead.
+priv fn columns(text: str, a: u64, b: u64) -> (u64, bool, bool) {
+    let n: u64 = 0
+    let ascii = true
+    let tabs = false
+    for i in a..b {
+        let c = text.byte(i)
+        if c == '\t' { n += TAB; tabs = true } else if c < 128 { n += 1 } else if c >= 192 { n += 1; if c >= 0xE3 || c == 0xE1 { ascii = false } }
+    }
+    (n, ascii, tabs)
+}
+
+/// Draws one line's highlighted spans, joining neighbours that share a colour. Code is monospaced,
+/// so plain runs get their width from their length instead of asking the system to measure them.
+priv fn code<M>(mut v: ui.View<M>, k: branchline.theme.Look, text: str, from: u64, to: u64, spans: Vec<syntax.Span>, first: u64, last: u64, cell: f32, shift: u64) {
+    let skip = shift
+    let i = first
+    while i < last {
+        let color = tone_color(k, spans[i].tone)
+        let a = from + spans[i].start
+        let b = from + spans[i].end
+        i += 1
+        while i < last && (tone_color(k, spans[i].tone) == color || spans[i].tone == .Space) {
+            b = from + spans[i].end
+            i += 1
+        }
+        if b > to { b = to }
+        while a < b && skip > 0 {
+            skip -= std.num.min(skip, if text.byte(a) == '\t' { TAB } else { 1 })
+            a += 1
+            while a < b && text.byte(a) >= 128 && text.byte(a) < 192 { a += 1 }
+        }
+        if a >= b { continue }
+        let (n, ascii, tabs) = columns(text, a, b)
+        let part: view str = text[a..b]
+        let st = v.style(ui.Style { font: ui.Font.sized(PT, ui.FACE_MONO), color: .Some(color), skip_text_measure: ascii })
+        if !ascii { v.label_styled(part, st); continue }
+        let w: ui.Sizing = .Fixed(n.to_f32() * cell)
+        if tabs {
+            let owned = text[a..b].clone()
+            v.text_box("$i", owned.replace("\t", "    "), w, .Fixed(ROW_H), st)
+        } else { v.text_box("$i", part, w, .Fixed(ROW_H), st) }
+    }
+}
+
+pub fn tint(k: branchline.theme.Look, kind: branchline.engine.RowKind) -> Option<ui.Color> {
+    match kind {
+        .Added => .Some(k.added_line)
+        .Removed => .Some(k.removed_line)
+        .Gap => .Some(k.gap_line)
+        .Context => .None
+    }
+}
+
+pub fn gap<M>(mut v: ui.View<M>, k: branchline.theme.Look, r: branchline.engine.Row) {
+    let quiet = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(k.text_faint), pad: ui.Insets.xy(16.0, 0.0) })
+    v.text("gap", if r.end == 1 { "1 unchanged line" } else { "${r.end} unchanged lines" }, quiet)
+}
+
+/// A line's sign and code, from whichever side it belongs to.
+pub fn body<M>(mut v: ui.View<M>, k: branchline.theme.Look, f: File, r: branchline.engine.Row, cell: f32, shift: u64) {
+    let sign = match r.kind { .Added => "+", .Removed => "-", _ => " " }
+    let ink = match r.kind { .Added => k.diff_added, .Removed => k.diff_removed, _ => k.sign }
+    let mark = v.style(ui.Style { font: ui.Font.aligned(PT, ui.FACE_MONO, .Center), color: .Some(ink) })
+    v.text_box("s", sign, .Fixed(24.0), .Fixed(ROW_H), mark)
+    if r.kind == .Removed {
+        let l = (r.old_no - 1).to_u64()
+        code(mut v, k, f.diff.old_text, r.start, r.end, f.old_spans, f.old_lines[l], f.old_lines[l + 1], cell, shift)
+    } else {
+        let l = (r.new_no - 1).to_u64()
+        code(mut v, k, f.diff.new_text, r.start, r.end, f.new_spans, f.new_lines[l], f.new_lines[l + 1], cell, shift)
+    }
+}
+
+pub fn number<M>(mut v: ui.View<M>, key: str, n: u32, st: ui.StyleId) {
+    v.text_box(key, if n == 0 { "" } else { "$n" }, .Fixed(NUMBER_W), .Fixed(ROW_H), st)
+}
+
+pub fn number_style<M>(mut v: ui.View<M>, k: branchline.theme.Look, on: bool) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right), color: .Some(if on { k.text_strong } else { k.sign }), bg: if on { .Some(k.interactive) } else { .None } })
+}
+
+test "side by side pairs a replaced run and leaves the longer side alone" {
+    let d = branchline.engine.build(std.bytes.of_str("a\nb\nc\n"), std.bytes.of_str("a\nX\nY\nZ\nc\n"))
+    let p = pair_up(d.rows)
+    assert p.len() == 5
+    assert p[1].left == 1 && p[1].right == 2
+    assert p[2].left == NONE && p[3].left == NONE
+}

@@ -1,0 +1,116 @@
+/// The workspace's rules: tabs, saved reviews, following the checkout, and going back.
+namespace branchline.desk_tests
+
+priv fn send(mut s: branchline.desk.State, move m: branchline.desk.Msg) {
+    let cmds = ui.Cmds.new<branchline.desk.Msg>()
+    branchline.desk.on(mut s, move m, mut cmds)
+    for i in 0..4 { if s.ids.len() < 4 { s.ids.push("0000000$i-1111-4111-8111-${100000000000 + s.view.data.reviews.len() * 10 + s.ids.len()}") } }
+    s.view.now = "2026-12-27T00:00:00.000Z"
+    if s.view.next_id == "" { s.view.next_id = "99999999-1111-4111-8111-${200000000000 + s.view.data.reviews.len()}" }
+}
+
+/// A window with one project, `one`, on branch `topic` against `main`.
+priv fn sample() -> branchline.desk.State {
+    let s = branchline.desk.State.new(1200.0, 800.0)
+    send(mut s, .Tick)
+    send(mut s, .Added("/tmp/one"))
+    s.branches = ["main", "topic", "other"]
+    s.known = true
+    send(mut s, .OpenPicker { what: .Target, x: 0.0, y: 0.0, wide: 300.0 })
+    send(mut s, .PickQuery("MAI"))
+    send(mut s, .PickDone)
+    s
+}
+
+priv fn file(path: str, text: str) -> branchline.code.File { branchline.code.File.new(path.clone(), .Added, branchline.engine.build([], std.bytes.of_str(text))) }
+
+/// Answers the newest request with these files.
+priv fn answer(mut s: branchline.desk.State, feature: str, move files: Vec<branchline.code.File>) -> bool {
+    let w = s.wants[s.wants.len() - 1].clone()
+    s.wants = []
+    s.found(branchline.desk.Found { review: w.review.clone(), base: w.base.clone(), feature: if w.feature.len() > 0 { w.feature.clone() } else { feature.clone() }, print: "p$feature", files: move files })
+}
+
+test "a new project asks for its target, then follows the checkout" {
+    let s = sample()
+    assert s.view.data.projects.len() == 1 && s.wants.len() == 1
+    assert s.wants[0].base == "main" && s.wants[0].feature == "" && !s.wants[0].quiet
+    assert answer(mut s, "topic", [file("a.ts", "1\n")])
+    assert s.head == "topic" && s.view.files.len() == 1 && !s.loading
+}
+
+test "switching the checkout swaps the feedback, and switching back returns it" {
+    let s = sample()
+    let _ = answer(mut s, "topic", [file("a.ts", "1\n"), file("b.ts", "1\n")])
+    send(mut s, .View(.Review(0)))
+    assert s.view.left() == 1
+    send(mut s, .Tick)
+    assert s.wants[0].quiet && s.wants[0].known == "ptopic"
+    let _ = answer(mut s, "other", [file("a.ts", "1\n")])
+    assert s.view.left() == 1 && s.head == "other"
+    send(mut s, .Tick)
+    let _ = answer(mut s, "topic", [file("a.ts", "1\n"), file("b.ts", "1\n")])
+    assert s.view.left() == 1 && s.view.files[0].reviewed
+}
+
+test "a saved review opens beside Current, and going back is instant" {
+    let s = sample()
+    let _ = answer(mut s, "topic", [file("a.ts", "1\n")])
+    let first = s.view.review.clone()
+    send(mut s, .NewReview)
+    assert s.sheet is .New(n) && n.target == "main"
+    send(mut s, .OpenPicker { what: .NewFeature, x: 0.0, y: 0.0, wide: 300.0 })
+    send(mut s, .PickAt(2))
+    send(mut s, .NewDone)
+    assert s.sheet is .None && s.view.review != first && s.view.files.len() == 0
+    assert s.wants[s.wants.len() - 1].feature == "other"
+    let _ = answer(mut s, "", [file("z.ts", "1\n")])
+    send(mut s, .Back)
+    assert s.view.review == first && s.view.files.len() == 1 && s.view.files[0].path == "a.ts"
+    // What was kept is still checked, but only read again if something changed.
+    assert s.wants[s.wants.len() - 1].known == "ptopic"
+    send(mut s, .Forward)
+    assert s.view.files.len() == 1 && s.view.files[0].path == "z.ts"
+}
+
+test "an answer for a review that was left is dropped" {
+    let s = sample()
+    let w = s.wants[0].clone()
+    send(mut s, .Added("/tmp/two"))
+    assert !s.found(branchline.desk.Found { review: w.review.clone(), base: "main", feature: "topic", files: [file("a.ts", "1\n")] })
+    assert s.view.files.len() == 0 && s.view.data.projects.len() == 2
+}
+
+test "the same two branches can't be compared, and the sheet says so" {
+    let s = sample()
+    send(mut s, .NewReview)
+    send(mut s, .OpenPicker { what: .NewFeature, x: 0.0, y: 0.0, wide: 300.0 })
+    send(mut s, .PickAt(0))
+    send(mut s, .NewDone)
+    assert s.sheet is .New(n) && n.problem.len() > 0
+}
+
+test "dragging a tab reorders projects, and removing the open one opens another" {
+    let s = sample()
+    send(mut s, .Added("/tmp/two"))
+    let two = s.project.clone()
+    let w = s.tab_w()
+    send(mut s, .TabDown { at: 1, x: w * 1.5 })
+    send(mut s, .TabMove(w * 0.4))
+    send(mut s, .TabUp)
+    assert s.view.data.projects[0].id == two && s.drag is .None
+    send(mut s, .RemoveProject(two))
+    assert s.view.data.projects.len() == 1 && s.project == s.view.data.projects[0].id && s.back.len() == 1
+    let last = s.project.clone()
+    send(mut s, .RemoveProject(last))
+    assert s.project == "" && s.view.files.len() == 0
+}
+
+test "the theme follows macOS until one is chosen" {
+    let s = sample()
+    s.dark = false
+    s.dress()
+    assert !s.look.dark && !s.git.look.dark
+    send(mut s, .Theme(.Dark))
+    assert s.look.dark && s.view.look.dark
+}

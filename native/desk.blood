@@ -1,0 +1,894 @@
+/// The whole window: project tabs across the top, then a project's reviews, its Git tab, or
+/// Settings. It holds everything but the diff itself, which is `app`, and never does I/O: work for
+/// other threads goes in `wants`, and the main loop brings the answers back.
+namespace branchline.desk
+
+pub const TABS_H: f32 = 40.0
+pub const BAR_H: f32 = 44.0
+const LEFT_PAD: f32 = 84.0
+const ROWS: u64 = 12
+const KEEP: u64 = 6
+
+@derive(Copy, Eq, Show)
+pub enum Page { Review, Git, Settings }
+
+/// What a list lets you choose.
+@derive(Copy, Eq, Show)
+pub enum Choice { Review, Target, NewTarget, NewFeature }
+
+/// An open list with a search box. `at` is the highlighted line and `top` the first one drawn.
+pub struct Picker { pub what: Choice, pub x: f32, pub y: f32, pub wide: f32, pub query: str = "", pub at: u64 = 0, pub top: u64 = 0 }
+
+@derive(Eq)
+pub struct NewReview { pub target: str, pub feature: str = "", pub name: str = "", pub working: bool = false, pub problem: str = "" }
+
+pub enum Sheet {
+    None
+    New(NewReview)
+    Project { id: str, name: str }
+    RemoveProject(str)
+    RemoveReview(str)
+    Repositories
+    Notices
+    Help
+    Menu
+    TabMenu { id: str, at: ui.canvas.Pt }
+}
+
+/// A comparison to read. An empty `feature` follows the branch checked out in `path`, and an empty
+/// `base` only asks which branches there are. `known` names the comparison already on screen, and a
+/// quiet one runs in the background.
+@derive(Eq)
+pub struct Want { pub review: str, pub path: str, pub base: str, pub feature: str, pub working: bool, pub known: str = "", pub quiet: bool = false }
+
+/// What a comparison found in one repository, for the Repositories sheet.
+pub struct Repo { pub folder: str, pub branch: str = "", pub base: str = "", pub head: str = "", pub working: bool = false, pub error: str = "" }
+
+/// A finished comparison. `feature` is the branch that was compared.
+pub struct Found {
+    pub review: str
+    pub base: str
+    pub feature: str
+    pub print: str = ""
+    pub files: Vec<branchline.code.File> = []
+    pub reads: Vec<branchline.store.RepoRead> = []
+    pub repos: Vec<Repo> = []
+    pub notices: Vec<str> = []
+}
+
+/// Somewhere to go back to.
+@derive(Eq)
+pub struct Place { pub page: Page, pub review: str }
+
+/// A project tab being dragged.
+@derive(Copy, Eq)
+pub struct Drag { pub at: u64, pub from: f32, pub moving: bool = false }
+
+/// What the window remembers between launches, apart from reviews.
+@derive(Eq, std.Json)
+pub struct Prefs {
+    pub project: str = ""
+    pub side: f32 = 280.0
+    pub side_open: bool = true
+    pub split: bool = false
+    pub filter: str = "unreviewed"
+    /// Whether the offer to bring over the Electron app's reviews has been answered.
+    pub offered: bool = false
+}
+
+pub struct State {
+    pub look: branchline.theme.Look = branchline.theme.Look.night()
+    /// Whether macOS is in dark mode, for the System theme.
+    pub dark: bool = true
+    pub w: f32
+    pub h: f32
+    pub page: Page = .Review
+    pub project: str = ""
+    pub view: branchline.app.State
+    pub git: branchline.gittab.State
+    /// The open project's branches, and the one checked out: empty when none is.
+    pub branches: Vec<str> = []
+    pub head: str = ""
+    pub known: bool = false
+    pub loading: bool = false
+    pub problem: str = ""
+    pub notices: Vec<str> = []
+    pub repos: Vec<Repo> = []
+    pub sheet: Sheet = .None
+    pub picker: Option<Picker> = .None
+    pub drag: Option<Drag> = .None
+    pub copied: bool = false
+    pub wants: Vec<Want> = []
+    /// The comparison on screen, and others put aside with theirs.
+    pub shown: str = ""
+    pub kept: Vec<(str, branchline.app.Kept)> = []
+    pub back: Vec<Place> = []
+    pub forward: Vec<Place> = []
+    /// Spare ids for new projects and reviews, topped up by the main loop.
+    pub ids: Vec<str> = []
+    /// Asks the main loop to show the folder dialog.
+    pub choose_folder: bool = false
+    pub offered: bool = true
+    pub import: bool = false
+}
+
+pub enum Msg {
+    View(branchline.app.Msg)
+    Git(branchline.gittab.Msg)
+    Resize { w: f32, h: f32 }
+    Tick
+    Refresh
+    Go(Page)
+    Back
+    Forward
+    Project(str)
+    TabDown { at: u64, x: f32 }
+    TabMove(f32)
+    TabUp
+    TabMenu { at: u64, spot: ui.canvas.Pt }
+    TabShift { id: str, right: bool }
+    AddProject
+    /// A folder the user chose, already resolved to its repository.
+    Added(str)
+    Open(str)
+    OpenPicker { what: Choice, x: f32, y: f32, wide: f32 }
+    PickQuery(str)
+    PickMove(bool)
+    PickWheel(f32)
+    PickAt(u64)
+    PickDone
+    ClosePicker
+    Show(Sheet)
+    Close
+    NewReview
+    NewName(str)
+    NewWorking
+    NewDone
+    ProjectName(str)
+    ProjectDone
+    RemoveProject(str)
+    RemoveReview(str)
+    Theme(branchline.store.Theme)
+    Import(bool)
+    Dismiss
+}
+
+pub fn State.new(w: f32, h: f32) -> State {
+    State { w, h, view: branchline.app.State.new(w, std.num.max(h - TABS_H - BAR_H, 0.0)), git: branchline.gittab.State.new(std.num.max(h - TABS_H - BAR_H, 0.0)) }
+}
+
+// ---- Looking things up ----
+
+pub fn State.path(s: State) -> str { match branchline.store.project(s.view.data, s.project) { .Some(p) => p.repo_path.clone(), .None => "" } }
+
+/// The open review, copied out: its branch pair decides what to read and where feedback goes.
+priv fn State.pair(s: State) -> (str, str, bool, bool) {
+    match branchline.store.review(s.view.data, s.view.review) {
+        .Some(r) => (r.base_branch.clone(), r.feature_branch.clone(), r.kind == .Current, r.include_working_tree)
+        .None => ("", "", false, false)
+    }
+}
+
+pub fn State.is_current(s: State) -> bool { let (_, _, current, _) = s.pair(); current }
+
+/// Names what is on screen: a review and the branches it compares.
+priv fn State.name(s: State) -> str {
+    let (base, feature, _, _) = s.pair()
+    "${s.view.review}\n$base\n$feature"
+}
+
+/// Whether single letters are text rather than shortcuts.
+priv fn State.busy(s: State) -> bool { !(s.sheet is .None) || s.picker is .Some(_) || s.view.typing() || s.view.menu is .Some(_) }
+
+// ---- Opening things ----
+
+/// Asks for the open review to be read again.
+pub fn State.ask(mut s: State, quiet: bool) {
+    if s.project.len() == 0 || s.view.remote { return }
+    let (base, feature, current, working) = s.pair()
+    let want = Want { review: s.view.review.clone(), path: s.path(), base, feature: if current { "" } else { feature }, working, known: s.view.print.clone(), quiet }
+    if quiet { for w in s.wants { if w.review == want.review { return } } } else { s.wants.retain({ w => w.review != want.review }); s.loading = true }
+    s.wants.push(move want)
+}
+
+/// Puts the page on screen aside and shows another, straight from memory when it was open before.
+priv fn State.turn(mut s: State, review: str) {
+    let old = s.shown.clone()
+    let remote = branchline.store.review(s.view.data, review) is .Some(r) && r.remote == .Some(true)
+    let page = s.view.turn_to(review, remote)
+    if old.len() > 0 && page.files.len() > 0 {
+        s.kept.retain({ k => k.0 != old })
+        if s.kept.len() == KEEP { let _ = try { s.kept.remove(0)?; true } catch { _ => false } }
+        s.kept.push((move old, move page))
+    }
+    s.shown = s.name()
+    s.notices = []
+    s.repos = []
+    s.problem = ""
+    s.copied = false
+    for i in 0..s.kept.len() {
+        if s.kept[i].0 != s.shown { continue }
+        let (_, page) = try { s.kept.remove(i)? } catch { _ => break }
+        s.view.restore(move page)
+        break
+    }
+    s.ask(false)
+}
+
+/// Opens a project at its Current review, or at `review`.
+pub fn State.open_project(mut s: State, id: str, review: str) {
+    let changed = s.project != id
+    s.project = id.clone()
+    if changed {
+        s.known = false
+        s.branches = []
+        s.head = ""
+        let git = branchline.gittab.State.new(std.num.max(s.h - TABS_H - BAR_H, 0.0))
+        git.look = s.look
+        s.git = move git
+        s.git.asks.push(.Status)
+        s.git.loading = true
+    }
+    s.turn(if review.len() > 0 { review } else { branchline.store.current_id(id) })
+}
+
+priv fn State.here(s: State) -> Place { Place { page: s.page, review: s.view.review.clone() } }
+
+/// Remembers this place before leaving it.
+priv fn State.leave(mut s: State) {
+    let at = s.here()
+    if s.back.len() > 0 && s.back[s.back.len() - 1] == at { s.forward = []; return }
+    if s.back.len() == 100 { let _ = try { s.back.remove(0)?; true } catch { _ => false } }
+    s.back.push(move at)
+    s.forward = []
+}
+
+priv fn State.travel(mut s: State, forward: bool) {
+    loop {
+        let to = try { if forward { s.forward.pop()? } else { s.back.pop()? } } catch { std.NotFound {} => return }
+        if to == s.here() { continue }
+        let project = match branchline.store.review(s.view.data, to.review) { .Some(r) => r.project_id.clone(), .None => continue }
+        let now = s.here()
+        if forward { s.back.push(move now) } else { s.forward.push(move now) }
+        s.view.finish()
+        s.page = to.page
+        if to.review != s.view.review { s.open_project(project, to.review) }
+        if s.page == .Git { s.enter_git() }
+        return
+    }
+}
+
+priv fn State.enter_git(mut s: State) {
+    s.git.loading = s.git.snap is .None
+    s.git.asks.push(.Status)
+}
+
+priv fn State.go(mut s: State, page: Page) {
+    if page == s.page { return }
+    s.view.finish()
+    s.leave()
+    s.page = page
+    if page == .Git { s.enter_git() }
+}
+
+/// Takes in a finished comparison. Answers false when it is for a review no longer on screen.
+pub fn State.found(mut s: State, move f: Found) -> bool {
+    if f.review != s.view.review { return false }
+    let project = s.project.clone()
+    if s.is_current() {
+        s.head = f.feature.clone()
+        s.view.finish()
+        try { if branchline.store.switch_context(mut s.view.data, project, f.feature, .None)? { s.view.dirty = true } } catch { e => s.problem = e.message }
+    }
+    let (base, _, _, _) = s.pair()
+    if base != f.base { return false }
+    s.loading = false
+    s.problem = ""
+    let Found { files, print, reads, repos, notices, .. } = move f
+    s.repos = move repos
+    s.notices = move notices
+    s.view.show(move files, reads, false)
+    s.view.print = move print
+    s.shown = s.name()
+    true
+}
+
+/// Follows the theme setting, and macOS for the System one.
+pub fn State.dress(mut s: State) {
+    let dark = match s.view.data.settings.theme { .Dark => true, .Light => false, .System => s.dark }
+    if s.look.dark == dark { return }
+    s.look = branchline.theme.Look.of(dark)
+    s.view.look = s.look
+    s.git.look = s.look
+}
+
+pub fn State.prefs(s: State) -> Prefs {
+    Prefs {
+        project: s.project.clone(), side: s.view.side_w, side_open: s.view.side_open, split: s.view.split, offered: s.offered
+        filter: match s.view.filter { .Unreviewed => "unreviewed", .All => "all", .Commented => "commented" }
+    }
+}
+
+/// Opens where the last launch left off.
+pub fn State.start(mut s: State, p: Prefs) {
+    s.view.side_w = std.num.clamp(p.side, 180.0, 520.0)
+    s.view.side_open = p.side_open
+    s.view.split = p.split
+    s.offered = p.offered
+    s.view.filter = if p.filter == "all" { .All } else if p.filter == "commented" { .Commented } else { .Unreviewed }
+    s.dress()
+    let projects = s.view.data.projects.len()
+    if projects == 0 { return }
+    let first = if branchline.store.project(s.view.data, p.project) is .Some(_) { p.project.clone() } else { s.view.data.projects[0].id.clone() }
+    s.open_project(first, "")
+}
+
+// ---- Lists ----
+
+pub struct Option_ { pub value: str, pub label: str, pub hint: str = "" }
+
+/// The picker's lines that match its search.
+pub fn State.options(s: State) -> Vec<Option_> {
+    let out: Vec<Option_> = []
+    let .Some(p) = s.picker else { return out }
+    if p.what == .Review {
+        for r in s.view.data.reviews {
+            if r.project_id != s.project { continue }
+            let hint = if r.kind == .Current { "follows your checkout" } else if r.remote == .Some(true) { "Bitbucket" } else { "${r.base_branch} \u{2190} ${r.feature_branch}" }
+            if !branchline.app.matches(r.name, p.query) && !branchline.app.matches(r.feature_branch, p.query) { continue }
+            let line = Option_ { value: r.id.clone(), label: r.name.clone(), hint }
+            out.push(move line)
+            // Current comes first.
+            if r.kind == .Current { for i in 1..out.len() { out.swap(out.len() - i, out.len() - i - 1) } }
+        }
+        return out
+    }
+    for b in s.branches { if branchline.app.matches(b, p.query) { out.push(Option_ { value: b.clone(), label: b.clone() }) } }
+    out
+}
+
+priv fn State.set_picker(mut s: State, edit: |mut Picker| -> ()) {
+    if std.mem.replace(mut s.picker, .None) is .Some(taken) {
+        let p = move taken
+        edit(mut p)
+        s.picker = .Some(move p)
+    }
+}
+
+priv fn State.move_picker(mut s: State, to: i64) {
+    let n = s.options().len()
+    s.set_picker({ mut p =>
+        p.at = if to < 0 || n == 0 { 0 } else { std.num.min(to.to_u64(), n - 1) }
+        if p.at < p.top { p.top = p.at }
+        if p.at >= p.top + ROWS { p.top = p.at + 1 - ROWS }
+    })
+}
+
+priv fn State.picked(mut s: State) {
+    let found = s.options()
+    let .Some(p) = s.picker else { return }
+    let (what, at) = (p.what, p.at)
+    if at >= found.len() { return }
+    let value = found[at].value.clone()
+    s.picker = .None
+    match what {
+        .Review => if value != s.view.review { s.leave(); s.page = .Review; s.turn(value) }
+        .Target => {
+            s.view.finish()
+            let project = s.project.clone()
+            try { if branchline.store.set_target(mut s.view.data, project, value)? { s.view.dirty = true } } catch { e => s.problem = e.message }
+            let id = s.view.review.clone()
+            s.turn(id)
+        }
+        .NewTarget => s.change_new({ mut n => n.target = value.clone() })
+        .NewFeature => s.change_new({ mut n => n.feature = value.clone() })
+    }
+}
+
+priv fn State.change_new(mut s: State, edit: |mut NewReview| -> ()) {
+    if std.mem.replace(mut s.sheet, .None) is .New(taken) {
+        let n = move taken
+        n.problem = ""
+        edit(mut n)
+        s.sheet = .New(move n)
+    }
+}
+
+// ---- Changes ----
+
+priv fn State.take_id(mut s: State) -> str { try { s.ids.pop()? } catch { std.NotFound {} => "" } }
+
+priv fn State.create_review(mut s: State) {
+    let .New(n) = s.sheet else { return }
+    let (target, feature, name, working) = (n.target.clone(), n.feature.clone(), n.name.trim().clone(), n.working)
+    if target.len() == 0 || feature.len() == 0 { s.change_new({ mut n => n.problem = "Choose both branches" }); return }
+    if target == feature { s.change_new({ mut n => n.problem = "Choose two different branches" }); return }
+    let id = s.take_id()
+    let project = s.project.clone()
+    let now = s.view.now.clone()
+    let refused = ""
+    try {
+        let title: Option<str> = if name.len() > 0 { .Some(name) } else { .None }
+        let _ = branchline.store.add_review(mut s.view.data, id, project, feature, .Some(target), title, working, now)?
+    } catch { e => refused = e.message }
+    if refused.len() > 0 { s.change_new({ mut n => n.problem = refused.clone() }); return }
+    s.view.dirty = true
+    s.sheet = .None
+    s.leave()
+    s.page = .Review
+    s.turn(id)
+}
+
+priv fn State.add_project(mut s: State, path: str) {
+    if branchline.store.project_at(s.view.data, path) is .Some(p) {
+        let id = p.id.clone()
+        if id != s.project { s.leave(); s.page = .Review; s.open_project(id, "") }
+        return
+    }
+    let id = s.take_id()
+    let now = s.view.now.clone()
+    try { let _ = branchline.store.add_project(mut s.view.data, id, path, .None, .None, now)? } catch { e => { s.problem = e.message; return } }
+    s.view.dirty = true
+    s.leave()
+    s.page = .Review
+    s.open_project(id, "")
+}
+
+/// Forgets kept pages and history for reviews that are gone.
+priv fn State.forget_gone(mut s: State) {
+    let live: Set<str> = Set.new()
+    for r in s.view.data.reviews { let _ = live.insert(r.id.clone()) }
+    s.back.retain({ p => live.contains(p.review) })
+    s.forward.retain({ p => live.contains(p.review) })
+    s.kept.retain({ k => live.contains(k.0[0..k.0.find("\n") ?? 0].clone()) })
+}
+
+priv fn State.remove_project(mut s: State, id: str) {
+    s.view.finish()
+    try { let _ = branchline.store.remove_project(mut s.view.data, id)? } catch { e => { s.problem = e.message; return } }
+    s.view.dirty = true
+    s.sheet = .None
+    s.forget_gone()
+    if id != s.project { return }
+    if s.view.data.projects.len() > 0 { let next = s.view.data.projects[0].id.clone(); s.open_project(next, "") } else {
+        s.project = ""
+        s.shown = ""
+        let _ = s.view.turn_to("", false)
+        s.page = .Review
+    }
+}
+
+/// How wide each project tab is.
+pub fn State.tab_w(s: State) -> f32 {
+    std.num.clamp((s.w - LEFT_PAD - 330.0) / std.num.max(s.view.data.projects.len(), 1).to_f32(), 60.0, 170.0)
+}
+
+priv fn State.shift_tab(mut s: State, from: u64, to: u64) {
+    let ids: Vec<str> = []
+    for p in s.view.data.projects { ids.push(p.id.clone()) }
+    if from >= ids.len() || to >= ids.len() || from == to { return }
+    let moved = try { ids.remove(from)? } catch { _ => return }
+    try {
+        ids.insert(to, move moved)?
+        if branchline.store.reorder_projects(mut s.view.data, ids)? { s.view.dirty = true } } catch { branchline.store.Refused { message } => s.problem = message.clone(), _ => () }
+}
+
+// ---- Messages ----
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let root = ui.key("root").child("main")
+    match move msg {
+        .View(m) => {
+            let copies = m is .Copy
+            branchline.app.on(mut s.view, move m, root.child("body").child("view"))
+            s.copied = copies
+        }
+        .Git(m) => {
+            // The tab sits in the body; its dialogs sit directly under the root.
+            let over = m is .Act(_)
+            branchline.gittab.on(mut s.git, move m, if over { ui.key("root").child("git") } else { root.child("body").child("git") })
+            if std.mem.replace(mut s.git.focus, .None) is .Some(id) { cmds.focus(id) }
+            if std.mem.replace(mut s.git.review, .None) is .Some(name) { s.review_branch(name) }
+        }
+        .Resize { w, h } => {
+            s.w = w
+            s.h = h
+            let body = std.num.max(h - TABS_H - BAR_H, 0.0)
+            s.view.resize(w, body)
+            s.git.resize(body)
+        }
+        .Tick => s.ask(true)
+        .Refresh => if s.page == .Git { s.enter_git() } else { s.view.finish(); s.ask(false) }
+        .Go(page) => s.go(page)
+        .Back => s.travel(false)
+        .Forward => s.travel(true)
+        .Project(id) => { s.sheet = .None; if id != s.project { s.leave(); if s.page == .Settings { s.page = .Review }; s.open_project(id, "") } else if s.page == .Settings { s.go(.Review) } }
+        .TabDown { at, x } => if at < s.view.data.projects.len() {
+            s.drag = .Some(Drag { at, from: x })
+            let id = s.view.data.projects[at].id.clone()
+            on(mut s, .Project(move id), mut cmds)
+        }
+        .TabMove(x) => if s.drag is .Some(d) {
+            if !d.moving && std.f32.abs(x - d.from) < 5.0 { return }
+            let last = s.view.data.projects.len() - 1
+            let to = std.num.min((std.num.max(x, 0.0) / s.tab_w()).to_u64(), last)
+            s.shift_tab(d.at, to)
+            s.drag = .Some(Drag { at: to, moving: true, ..d })
+        }
+        .TabUp => s.drag = .None
+        .TabMenu { at, spot } => if at < s.view.data.projects.len() { s.sheet = .TabMenu { id: s.view.data.projects[at].id.clone(), at: spot } }
+        .TabShift { id, right } => {
+            s.sheet = .None
+            let at = for i in 0..s.view.data.projects.len() { if s.view.data.projects[i].id == id { break i } } else { return }
+            if right { s.shift_tab(at, at + 1) } else if at > 0 { s.shift_tab(at, at - 1) }
+        }
+        .AddProject => { s.sheet = .None; s.choose_folder = true }
+        .Added(path) => s.add_project(path)
+        .Open(id) => { s.leave(); s.page = .Review; s.turn(id) }
+
+        .OpenPicker { what, x, y, wide } => {
+            if s.sheet is .New(_) { } else { s.sheet = .None; s.view.finish() }
+            s.picker = .Some(Picker { what, x: std.num.min(x, std.num.max(s.w - wide - 8.0, 0.0)), y, wide })
+            let (base, _, _, _) = s.pair()
+            let value = if what == .Review { s.view.review.clone() } else if what == .Target { base } else { "" }
+            let found = s.options()
+            for i in 0..found.len() { if found[i].value == value { s.move_picker(i.to_i64()) } }
+            cmds.focus(ui.key("root").child("picker").child("place").child("panel").child("query"))
+        }
+        .PickQuery(text) => { s.set_picker({ mut p => { p.query = text.clone(); p.at = 0; p.top = 0 } }) }
+        .PickMove(down) => { let at = if s.picker is .Some(p) { p.at.to_i64() } else { 0 }; s.move_picker(if down { at + 1 } else { at - 1 }) }
+        .PickWheel(dy) => {
+            let most = s.options().len()
+            let step = std.num.max((std.f32.abs(dy) / 14.0).to_u64(), 1)
+            s.set_picker({ mut p => p.top = if dy > 0.0 { std.num.min(p.top + step, if most > ROWS { most - ROWS } else { 0 }) } else if p.top > step { p.top - step } else { 0 } })
+        }
+        .PickAt(i) => { s.set_picker({ mut p => p.at = i }); s.picked() }
+        .PickDone => s.picked()
+        .ClosePicker => s.picker = .None
+
+        .Show(sheet) => {
+            s.view.finish()
+            s.picker = .None
+            if sheet is .Project { .. } { cmds.focus(ui.key("root").child("project").child("place").child("panel").child("name")) }
+            s.sheet = move sheet
+        }
+        .Close => { s.sheet = .None; s.picker = .None }
+        .NewReview => if s.project.len() > 0 {
+            s.view.finish()
+            let target = match branchline.store.project(s.view.data, s.project) { .Some(p) => p.default_base_branch.clone() ?? "", .None => "" }
+            s.sheet = .New(NewReview { target })
+        }
+        .NewName(text) => s.change_new({ mut n => n.name = text.clone() })
+        .NewWorking => s.change_new({ mut n => n.working = !n.working })
+        .NewDone => s.create_review()
+        .ProjectName(text) => if s.sheet is .Project { id, .. } { s.sheet = .Project { id: id.clone(), name: text.clone() } }
+        .ProjectDone => if s.sheet is .Project { id, name } {
+            let (id, name) = (id.clone(), name.clone())
+            try { if branchline.store.rename_project(mut s.view.data, id, name)? { s.view.dirty = true }; s.sheet = .None } catch { e => s.problem = e.message }
+        }
+        .RemoveProject(id) => s.remove_project(id)
+        .RemoveReview(id) => {
+            let project = s.project.clone()
+            try { if branchline.store.remove_review(mut s.view.data, id)? { s.view.dirty = true } } catch { e => { s.problem = e.message; return } }
+            s.sheet = .None
+            s.shown = ""
+            s.turn(branchline.store.current_id(project))
+            s.forget_gone()
+        }
+        .Theme(t) => { if branchline.store.set_theme(mut s.view.data, t) { s.view.dirty = true }; s.dress() }
+        .Dismiss => { s.problem = ""; s.view.problem = "" }
+        .Import(yes) => { s.offered = true; s.import = yes }
+    }
+    if std.mem.replace(mut s.view.focus, .None) is .Some(id) { cmds.focus(id) }
+}
+
+/// Reviews a branch from the Git tab: Current when it is checked out, otherwise a saved review.
+priv fn State.review_branch(mut s: State, branch: str) {
+    let project = s.project.clone()
+    if branch == s.head { s.leave(); s.page = .Review; s.turn(branchline.store.current_id(project)); return }
+    let target = match branchline.store.project(s.view.data, project) { .Some(p) => p.default_base_branch.clone() ?? "", .None => "" }
+    let there = for r in s.view.data.reviews { if r.project_id == project && r.kind == .Saved && r.remote != .Some(true) && r.feature_branch == branch && r.base_branch == target { break r.id.clone() } } else { "" }
+    if there.len() > 0 { s.leave(); s.page = .Review; s.turn(there); return }
+    s.sheet = .New(NewReview { target: target.clone(), feature: branch.clone() })
+    if target.len() > 0 && target != branch { s.create_review() }
+}
+
+// ---- Drawing ----
+
+priv fn tabs(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    let bar = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets { left: LEFT_PAD, top: 0.0, right: 10.0, bottom: 0.0 }, border_w: 1.0, border: .Some(k.raised) })
+    let wide = s.tab_w()
+    v.row("tabs", ui.Box { h: .Fixed(TABS_H), gap: 8.0, align: .Center, style: bar }) { mut v =>
+        let n = s.view.data.projects.len()
+        v.row("projects", ui.Box { w: .Fixed(wide * n.to_f32()), h: .Fixed(TABS_H), align: .Center }) { mut v =>
+            for i in 0..n {
+                let p = s.view.data.projects[i]
+                let on = p.id == s.project && s.page != .Settings
+                let held = s.drag is .Some(d) && d.moving && d.at == i
+                let st = v.style(ui.Style { bg: if on || held { .Some(k.raised) } else { .None }, hover_bg: .Some(k.raised), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), clip_children: true })
+                v.row_ix(i, ui.Box { w: .Fixed(wide), h: .Fixed(28.0), gap: 7.0, align: .Center, style: st }) { mut v =>
+                    branchline.kit.symbol(mut v, "icon", "folder", 11.0, if on { k.text_secondary } else { k.text_faint })
+                    v.text_box("name", p.name, .Fill, .Fixed(17.0), branchline.kit.ink(mut v, 12.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { k.text_strong } else { k.text_muted }))
+                }
+            }
+        }
+        let dragging = s.drag is .Some(_)
+        v.on_input { move e => match e.kind {
+            .Down { button, .. } => {
+                let at = (std.num.max(e.x, 0.0) / wide).to_u64()
+                if button is .Left && !e.mods.ctrl { .Send(.TabDown { at, x: e.x }) } else { .Send(.TabMenu { at, spot: ui.canvas.Pt.new(e.rect.x + e.x, TABS_H) }) }
+            }
+            .Move => if dragging { .Send(.TabMove(e.x)) } else { .Pass }
+            .Up { .. } | .Cancel => .Send(.TabUp)
+            _ => .Pass
+        } }
+        branchline.kit.icon_button(mut v, k, "add", "plus", "Add a project", false, .AddProject)
+        v.space()
+        if s.project.len() > 0 {
+            branchline.kit.pill(mut v, k, "to-review", "Reviews", s.page == .Review, .Go(.Review))
+            branchline.kit.pill(mut v, k, "to-git", "Git", s.page == .Git, .Go(.Git))
+        }
+        branchline.kit.icon_button(mut v, k, "settings", "gearshape", "Settings", s.page == .Settings, .Go(if s.page == .Settings { .Review } else { .Settings }))
+    }
+}
+
+/// The review toolbar.
+priv fn bar(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    let st = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(10.0, 0.0), border_w: 1.0, border: .Some(k.raised), clip_children: true })
+    let quiet = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet)
+    let (base, feature, current, working) = s.pair()
+    let y = TABS_H + BAR_H - 4.0
+    v.row("bar", ui.Box { h: .Fixed(BAR_H), gap: 8.0, align: .Center, style: st }) { mut v =>
+        branchline.kit.icon_button(mut v, k, "files", "sidebar.left", if s.view.side_open { "Hide files" } else { "Show files" }, false, .View(.HideSide))
+        let title = match branchline.store.review(s.view.data, s.view.review) { .Some(r) => r.name.clone(), .None => "" }
+        branchline.kit.chooser(mut v, k, "review", if title.len() > 34 { "${title[0..ui.edit_snap(title, 0, title.len(), 32)]}\u{2026}" } else { title }, .Hug, false, true, .OpenPicker { what: .Review, x: 42.0, y, wide: 440.0 })
+        branchline.kit.icon_button(mut v, k, "new", "plus", "Review another branch", false, .NewReview)
+        if current { branchline.kit.chooser(mut v, k, "target", if base.len() > 0 { base } else { "Choose a target branch" }, .Hug, true, s.branches.len() > 0, .OpenPicker { what: .Target, x: 200.0, y, wide: 420.0 }) }
+        else { v.text("base", base, branchline.kit.ink(mut v, 12.0, ui.FACE_MONO, k.text_muted)) }
+        v.text("arrow", "\u{2190}", quiet)
+        v.text("feature", if feature.len() > 0 { feature } else if s.known { "No branch checked out" } else { "" }, branchline.kit.ink(mut v, 12.0, ui.FACE_MONO, k.text_default))
+        v.text("scope", if s.view.remote { "Bitbucket" } else if working { "with local edits" } else { "commits only" }, quiet)
+        if s.loading { v.text("busy", "Reading\u{2026}", quiet) }
+        if s.notices.len() > 0 { branchline.kit.pill(mut v, k, "notices", if s.notices.len() == 1 { "1 notice" } else { "${s.notices.len()} notices" }, false, .Show(.Notices)) }
+        v.space()
+        if s.view.files.len() > 0 { v.text("count", "+${s.view.added}  \u{2212}${s.view.removed}", branchline.kit.ink(mut v, 11.5, ui.FACE_TABULAR_MONO, k.text_quiet)) }
+        let open = s.view.unresolved()
+        branchline.kit.pill(mut v, k, "feedback", if open > 0 { "Feedback $open" } else { "Feedback" }, s.view.panel, .View(.Panel))
+        if open > 0 { branchline.kit.pill(mut v, k, "copy", if s.copied { "Copied" } else { "Copy" }, s.copied, .View(.Copy)) }
+        branchline.kit.icon_button(mut v, k, "split", if s.view.split { "rectangle.split.2x1" } else { "rectangle" }, if s.view.split { "Show one column" } else { "Show side by side" }, s.view.split, .View(.Split))
+        branchline.kit.icon_button(mut v, k, "refresh", "arrow.clockwise", "Refresh", false, .Refresh)
+        branchline.kit.icon_button(mut v, k, "more", "ellipsis", "More", s.sheet is .Menu, .Show(.Menu))
+    }
+}
+
+priv fn message(mut v: ui.View<Msg>, s: State, title: str, words: str, body: |mut ui.View<Msg>| -> ()) {
+    let k = s.look
+    v.col("message", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(k.canvas) }) }) { mut v =>
+        v.text("title", title, branchline.kit.ink(mut v, 18.0, ui.FACE_SEMIBOLD, k.text_primary))
+        if words.len() > 0 { v.text("words", words, branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_muted)) }
+        v.row("acts", ui.Box { w: .Hug, gap: 8.0 }) { mut v => body(mut v) }
+    }
+}
+
+priv fn picker(mut v: ui.View<Msg>, s: State, p: Picker) {
+    let k = s.look
+    branchline.kit.popup(mut v, k, "picker", p.x, p.y, p.wide, .ClosePicker) { mut v => choices(mut v, s, p) }
+}
+
+priv fn choices(mut v: ui.View<Msg>, s: State, p: Picker) {
+    let k = s.look
+    let found = s.options()
+    v.key(.Enter, ui.Mods {}, .PickDone)
+    v.key(.Down, ui.Mods {}, .PickMove(true))
+    v.key(.Up, ui.Mods {}, .PickMove(false))
+    let hint = match p.what { .Review => "Find a review", .Target | .NewTarget => "Compare against", .NewFeature => "Review branch" }
+    branchline.kit.field(mut v, k, "query", hint, p.query, { move t => .PickQuery(move t) })
+    v.col("rows", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+        for i in p.top..std.num.min(found.len(), p.top + ROWS) { branchline.kit.item(mut v, k, "o$i", found[i].label, found[i].hint, i == p.at, false, .PickAt(i)) }
+        if found.len() == 0 { v.text("none", "Nothing matches", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(k.text_faint), pad: ui.Insets.xy(9.0, 6.0) })) }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.PickWheel(dy)), _ => .Pass } }
+    if found.len() > ROWS { v.text("count", "${p.at + 1} of ${found.len()}", v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(k.text_faint), pad: ui.Insets.xy(9.0, 3.0) })) }
+}
+
+priv fn foot(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v => v.space(); body(mut v) }
+}
+
+const HELP: [(str, str); 6] = [
+    ("Current follows your checkout", "It compares the branch you have checked out with a target you choose once. Use + to review any other branch.")
+    ("Only the branch's own changes", "Work done on the target since the branch began is left out.")
+    ("Submodules come along", "The same branch names are compared in every submodule. Missing branches appear as notices.")
+    ("It keeps up as you work", "Changes are read again every few seconds. Uncommitted edits count when the branch is checked out.")
+    ("Tick files off", "Marking a file reviewed opens the next one. If it changes later it comes back.")
+    ("Comment on lines", "Click a line number, or drag over several. Comments save as you type, and Copy puts them all on the clipboard.")
+]
+const KEYS: str = "j k  next and previous file     r  reviewed     u  show all     s  side by side     /  find     c  feedback     b  files     g  Git"
+
+priv fn new_review(mut v: ui.View<Msg>, s: State, n: NewReview) {
+    let k = s.look
+    let words = branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_secondary)
+    v.text_box("about", "Shows only what the branch adds. Work done on the target is left out.", .Fill, .Hug, words)
+    v.row("pair", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        branchline.kit.chooser(mut v, k, "target", if n.target.len() > 0 { n.target } else { "Target branch" }, .Fill, true, s.branches.len() > 0, .OpenPicker { what: .NewTarget, x: s.w / 2.0 - 260.0, y: s.h / 2.0 - 10.0, wide: 420.0 })
+        v.text("arrow", "\u{2190}", words)
+        branchline.kit.chooser(mut v, k, "feature", if n.feature.len() > 0 { n.feature } else { "Branch to review" }, .Fill, true, s.branches.len() > 0, .OpenPicker { what: .NewFeature, x: s.w / 2.0 + 14.0, y: s.h / 2.0 - 10.0, wide: 420.0 })
+    }
+    branchline.kit.field(mut v, k, "name", if n.feature.len() > 0 { n.feature } else { "Name, if you want one" }, n.name, { move t => .NewName(move t) })
+    branchline.kit.check(mut v, k, "working", "Include uncommitted changes when this branch is checked out", n.working, .NewWorking)
+    if n.problem.len() > 0 { v.text("problem", n.problem, branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text)) }
+    foot(mut v) { mut v =>
+        branchline.kit.button(mut v, k, "cancel", "Cancel", .Quiet, true, .Close)
+        branchline.kit.button(mut v, k, "create", "Create review", .Primary, n.target.len() > 0 && n.feature.len() > 0, .NewDone)
+    }
+}
+
+priv fn project(mut v: ui.View<Msg>, s: State, id: str, name: str) {
+    let k = s.look
+    v.key(.Enter, ui.Mods {}, .ProjectDone)
+    branchline.kit.field(mut v, k, "name", "Project name", name, { move t => .ProjectName(move t) })
+    if branchline.store.project(s.view.data, id) is .Some(p) {
+        v.text_box("path", p.repo_path, .Fill, .Hug, branchline.kit.ink(mut v, 11.5, ui.FACE_MONO, k.text_muted))
+        v.text("target", if p.default_base_branch is .Some(t) { "Compares against $t" } else { "No target branch yet" }, branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet))
+    }
+    v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        branchline.kit.button(mut v, k, "remove", "Remove project\u{2026}", .Danger, true, .Show(.RemoveProject(id.clone())))
+        v.space()
+        branchline.kit.button(mut v, k, "cancel", "Cancel", .Quiet, true, .Close)
+        branchline.kit.button(mut v, k, "save", "Save", .Primary, name.trim().len() > 0, .ProjectDone)
+    }
+}
+
+/// The body of a dialog that asks before deleting something.
+priv fn confirm(mut v: ui.View<Msg>, s: State, words: str, label: str, move go: Msg) {
+    let k = s.look
+    v.text_box("words", words, .Fill, .Hug, branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_secondary))
+    v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.space()
+        branchline.kit.button(mut v, k, "cancel", "Cancel", .Quiet, true, .Close)
+        branchline.kit.button(mut v, k, "go", label, .Danger, true, move go)
+    }
+}
+
+priv fn repositories(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    let strong = branchline.kit.ink(mut v, 12.5, ui.FACE_MEDIUM, k.text_primary)
+    let quiet = branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet)
+    let mono = branchline.kit.ink(mut v, 11.5, ui.FACE_MONO, k.text_muted)
+    let bad = branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text)
+    v.scroll("rows", ui.Box { h: .Fixed(std.num.clamp(s.repos.len().to_f32() * 44.0, 44.0, 440.0)), gap: 4.0 }) { mut v =>
+        for i in 0..s.repos.len() {
+            let r = s.repos[i]
+            v.col_ix(i, ui.Box { h: .Fixed(40.0), gap: 2.0 }) { mut v =>
+                v.row("top", ui.Box { gap: 8.0 }) { mut v =>
+                    v.text("name", if r.folder == "." { "Main repository" } else { r.folder }, strong)
+                    v.space()
+                    v.text("commits", if r.head.len() > 0 { "${r.base} \u{2192} ${r.head}" } else { "" }, mono)
+                }
+                let branch = if r.branch.len() > 0 { r.branch.clone() } else { "No branch checked out" }
+                v.text("state", if r.error.len() > 0 { r.error.clone() } else if r.working { "$branch, with local edits" } else { branch }, if r.error.len() > 0 { bad } else { quiet })
+            }
+        }
+        if s.repos.len() == 0 { v.text("none", "Nothing has been read yet", quiet) }
+    }
+}
+
+priv fn help(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    let words = branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_secondary)
+    let strong = branchline.kit.ink(mut v, 12.5, ui.FACE_MEDIUM, k.text_primary)
+    for i in 0..HELP.len() {
+        let (title, text) = HELP[i]
+        v.col_ix(i, ui.Box { gap: 3.0 }) { mut v => v.text("t", title, strong); v.text_box("w", text, .Fill, .Hug, words) }
+    }
+    v.text_box("keys", KEYS, .Fill, .Hug, branchline.kit.ink(mut v, 11.5, ui.FACE_REGULAR, k.text_quiet))
+}
+
+priv fn sheet(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    let words = branchline.kit.ink(mut v, 12.5, ui.FACE_REGULAR, k.text_secondary)
+    match s.sheet {
+        .None => ()
+        .Menu => branchline.kit.popup(mut v, k, "menu", s.w - 250.0, TABS_H + BAR_H - 4.0, 240.0, .Close) { mut v =>
+            branchline.kit.item(mut v, k, "project", "Project settings", "", false, false, .Show(.Project { id: s.project.clone(), name: match branchline.store.project(s.view.data, s.project) { .Some(p) => p.name.clone(), .None => "" } }))
+            branchline.kit.item(mut v, k, "repos", "Repositories", "", false, false, .Show(.Repositories))
+            branchline.kit.item(mut v, k, "help", "How Branchline works", "", false, false, .Show(.Help))
+            if !s.is_current() { branchline.kit.item(mut v, k, "delete", "Delete this review", "", false, true, .Show(.RemoveReview(s.view.review.clone()))) }
+        }
+        .TabMenu { id, at } => branchline.kit.popup(mut v, k, "tab-menu", at.x, at.y, 210.0, .Close) { mut v =>
+            let ix = for i in 0..s.view.data.projects.len() { if s.view.data.projects[i].id == id { break i } } else { return }
+            branchline.kit.item(mut v, k, "rename", "Rename", "", false, false, .Show(.Project { id: id.clone(), name: s.view.data.projects[ix].name.clone() }))
+            if ix > 0 { branchline.kit.item(mut v, k, "left", "Move left", "", false, false, .TabShift { id: id.clone(), right: false }) }
+            if ix + 1 < s.view.data.projects.len() { branchline.kit.item(mut v, k, "right", "Move right", "", false, false, .TabShift { id: id.clone(), right: true }) }
+            branchline.kit.item(mut v, k, "remove", "Remove project\u{2026}", "", false, true, .Show(.RemoveProject(id.clone())))
+        }
+        .New(n) => branchline.kit.dialog(mut v, k, "new", "Review another branch", 560.0, .Close) { mut v => new_review(mut v, s, n) }
+        .Project { id, name } => branchline.kit.dialog(mut v, k, "project", "Project settings", 520.0, .Close) { mut v => project(mut v, s, id, name) }
+        .RemoveProject(id) => branchline.kit.dialog(mut v, k, "remove", "Remove this project?", 460.0, .Close) { mut v => confirm(mut v, s, "Its reviews and comments are deleted from Branchline. The repository's files aren't touched.", "Remove project", .RemoveProject(id.clone())) }
+        .RemoveReview(id) => branchline.kit.dialog(mut v, k, "remove", "Delete this review?", 460.0, .Close) { mut v => confirm(mut v, s, "Its comments and reviewed ticks are deleted. The branches aren't touched.", "Delete review", .RemoveReview(id.clone())) }
+        .Repositories => branchline.kit.dialog(mut v, k, "repos", "Repositories", 640.0, .Close) { mut v =>
+            repositories(mut v, s)
+            foot(mut v) { mut v => branchline.kit.button(mut v, k, "close", "Close", .Plain, true, .Close) }
+        }
+        .Notices => branchline.kit.dialog(mut v, k, "notes", "Notices", 580.0, .Close) { mut v =>
+            for i in 0..s.notices.len() { v.text_box("n$i", s.notices[i], .Fill, .Hug, words) }
+            foot(mut v) { mut v => branchline.kit.button(mut v, k, "close", "Close", .Plain, true, .Close) }
+        }
+        .Help => branchline.kit.dialog(mut v, k, "help", "How Branchline works", 600.0, .Close) { mut v =>
+            help(mut v, s)
+            foot(mut v) { mut v => branchline.kit.button(mut v, k, "close", "Got it", .Primary, true, .Close) }
+        }
+    }
+}
+
+priv fn settings(mut v: ui.View<Msg>, s: State) {
+    let k = s.look
+    v.col("settings", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: v.style(ui.Style { bg: .Some(k.canvas), pad: ui.Insets.xy(40.0, 32.0) }) }) { mut v =>
+        v.text("title", "Settings", branchline.kit.ink(mut v, 20.0, ui.FACE_SEMIBOLD, k.text_strong))
+        v.text("look", "Appearance", branchline.kit.ink(mut v, 13.0, ui.FACE_SEMIBOLD, k.text_primary))
+        v.row("themes", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+            let now = s.view.data.settings.theme
+            branchline.kit.pill(mut v, k, "system", "System", now == .System, .Theme(.System))
+            branchline.kit.pill(mut v, k, "light", "Light", now == .Light, .Theme(.Light))
+            branchline.kit.pill(mut v, k, "dark", "Dark", now == .Dark, .Theme(.Dark))
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let k = s.look
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(k.canvas) }) }) { mut v =>
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            if !s.busy() && !(s.page == .Git && s.git.typing()) {
+                v.key(.Char { ch: 'g' }, ui.Mods {}, .Go(if s.page == .Git { .Review } else { .Git }))
+                v.key(.Char { ch: '?' }, ui.Mods { shift: true }, .Show(.Help))
+            }
+            v.key(.Char { ch: '[' }, ui.Mods { cmd: true }, .Back)
+            v.key(.Char { ch: ']' }, ui.Mods { cmd: true }, .Forward)
+            v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
+            v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .NewReview)
+            v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .AddProject)
+            v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Go(.Settings))
+            for i in 0..std.num.min(s.view.data.projects.len(), 9) { v.key(.Char { ch: '1' + i.to_u32() }, ui.Mods { cmd: true }, .Project(s.view.data.projects[i].id.clone())) }
+            tabs(mut v, s)
+            if s.page == .Settings { settings(mut v, s); return }
+            if s.project.len() == 0 {
+                message(mut v, s, "Add a project to start reviewing", "Choose the folder of a Git repository on this Mac.") { mut v =>
+                    branchline.kit.button(mut v, k, "add", "Choose a folder", .Primary, true, .AddProject)
+                    if !s.offered { branchline.kit.button(mut v, k, "import", "Bring over my Branchline reviews", .Plain, true, .Import(true)) }
+                }
+                return
+            }
+            if s.page == .Git {
+                v.row("body", ui.Box { h: .Fill }) { mut v => v.scope("git", { move m: branchline.gittab.Msg => .Git(move m) }, { mut v => branchline.gittab.draw(s.git, mut v) }) }
+                return
+            }
+            bar(mut v, s)
+            if s.problem.len() > 0 || s.view.problem.len() > 0 {
+                let st = v.style(ui.Style { bg: .Some(k.danger_surface), pad: ui.Insets.xy(14.0, 6.0) })
+                v.row("problem", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: st }) { mut v =>
+                    v.text_box("words", if s.problem.len() > 0 { s.problem } else { s.view.problem }, .Fill, .Hug, branchline.kit.ink(mut v, 12.0, ui.FACE_REGULAR, k.danger_text))
+                    branchline.kit.pill(mut v, k, "hide", "Dismiss", false, .Dismiss)
+                }
+            }
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+                let (base, feature, current, _) = s.pair()
+                if current && base.len() == 0 && s.known {
+                    message(mut v, s, "What are you comparing against?", "Choose the branch your work will merge into. Branchline remembers it for this project.") { mut v =>
+                        branchline.kit.chooser(mut v, k, "target", "Choose a target branch", .Fixed(260.0), true, s.branches.len() > 0, .OpenPicker { what: .Target, x: s.w / 2.0 - 210.0, y: s.h / 2.0 + 60.0, wide: 420.0 })
+                    }
+                    return
+                }
+                if current && feature.len() == 0 && s.known { message(mut v, s, "No branch is checked out", "Check one out to use Current, or review another branch.") { mut v => branchline.kit.button(mut v, k, "new", "Review another branch", .Plain, true, .NewReview) }; return }
+                if s.loading && s.view.files.len() == 0 { message(mut v, s, "Reading changes", "") { _v => () }; return }
+                v.scope("view", { move m: branchline.app.Msg => .View(move m) }, { mut v => branchline.app.draw(s.view, mut v) })
+            }
+        }
+        if s.page == .Git { v.scope("git", { move m: branchline.gittab.Msg => .Git(move m) }, { mut v => branchline.gittab.overlay(s.git, mut v) }) }
+        if s.page == .Review { v.scope("view", { move m: branchline.app.Msg => .View(move m) }, { mut v => branchline.app.overlay(s.view, mut v) }) }
+        sheet(mut v, s)
+        if s.picker is .Some(p) { picker(mut v, s, p) }
+    }
+}

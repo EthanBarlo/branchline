@@ -1,0 +1,132 @@
+/// The file list's order and folders: folders first, then names the way people count them.
+namespace branchline.tree
+
+/// One line of the list: a folder, or the file at `file`.
+pub struct Row {
+    pub depth: u64
+    /// A folder's whole path, or empty for a file.
+    pub folder: str = ""
+    /// What to show. A folder holding only one folder shares its line: `src/app`.
+    pub label: str
+    /// The file, or for a folder how many files it holds.
+    pub file: u64 = 0
+    pub files: u64 = 0
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Whether name `a` sorts before `b`, before it or neither: -1, 1 or 0. Numbers compare by value
+/// and capitals don't matter unless that is the only difference.
+priv fn names(a: [u8], b: [u8]) -> i32 {
+    let i: u64 = 0
+    let j: u64 = 0
+    let tie: i32 = 0
+    while i < a.len() && j < b.len() {
+        if digit(a[i]) && digit(b[j]) {
+            while i < a.len() && a[i] == '0' { i += 1 }
+            while j < b.len() && b[j] == '0' { j += 1 }
+            let (p, q) = (i, j)
+            while i < a.len() && digit(a[i]) { i += 1 }
+            while j < b.len() && digit(b[j]) { j += 1 }
+            if i - p != j - q { return if i - p < j - q { -1 } else { 1 } }
+            for k in 0..i - p { if a[p + k] != b[q + k] { return if a[p + k] < b[q + k] { -1 } else { 1 } } }
+            continue
+        }
+        let (x, y) = (lower(a[i]), lower(b[j]))
+        if x != y { return if x < y { -1 } else { 1 } }
+        if tie == 0 && a[i] != b[j] { tie = if a[i] < b[j] { -1 } else { 1 } }
+        i += 1
+        j += 1
+    }
+    if i < a.len() { return 1 }
+    if j < b.len() { return -1 }
+    tie
+}
+
+priv fn slash(path: [u8], from: u64) -> u64 {
+    for i in from..path.len() { if path[i] == '/' { return i } }
+    path.len()
+}
+
+/// Whether `a` comes before `b` in the list.
+pub fn before(a: str, b: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        let (p, q) = (slash(a, i), slash(b, j))
+        let (dir_a, dir_b) = (p < a.len(), q < b.len())
+        if dir_a != dir_b { return dir_a }
+        let c = names(a[i..p], b[j..q])
+        if c != 0 { return c < 0 }
+        if !dir_a { return false }
+        i = p + 1
+        j = q + 1
+    }
+}
+
+/// The positions of `paths` in list order.
+pub fn order(paths: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..paths.len() { out.push(i) }
+    out.sort_by({ a, b => if before(paths[a], paths[b]) { std.Ordering.Less } else if before(paths[b], paths[a]) { std.Ordering.Greater } else { std.Ordering.Equal } })
+    out
+}
+
+/// The list's lines for `files`, positions in `paths` already in order. Folders in `shut` hide
+/// what they hold.
+pub fn rows(paths: Vec<str>, files: Vec<u64>, shut: Map<str, bool>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    grow(paths, files, shut, 0, files.len(), 0, 0, mut out)
+    out
+}
+
+priv fn grow(paths: Vec<str>, files: Vec<u64>, shut: Map<str, bool>, from: u64, to: u64, cut: u64, depth: u64, mut out: Vec<Row>) {
+    let i = from
+    while i < to {
+        let path = paths[files[i]]
+        let end = slash(path, cut)
+        if end == path.len() {
+            out.push(Row { depth, label: path[cut..end].clone(), file: files[i] })
+            i += 1
+            continue
+        }
+        let j = i + 1
+        while j < to && inside(paths[files[j]], path[0..end + 1]) { j += 1 }
+        // Everything between the first and last file sits in every folder those two share.
+        loop {
+            let more = slash(path, end + 1)
+            if more == path.len() || !inside(paths[files[j - 1]], path[0..more + 1]) { break }
+            end = more
+        }
+        let folder = path[0..end].clone()
+        let closed = shut.contains(folder)
+        out.push(Row { depth, folder: folder.clone(), label: path[cut..end].clone(), file: files[i], files: j - i })
+        if !closed { grow(paths, files, shut, i, j, end + 1, depth + 1, mut out) }
+        i = j
+    }
+}
+
+priv fn inside(path: str, folder: [u8]) -> bool {
+    path.len() >= folder.len() && std.bytes.eq(path[0..folder.len()], folder)
+}
+
+test "folders come first and numbers count" {
+    let paths: Vec<str> = ["b.ts", "a10.ts", "a2.ts", "src/x.ts", "src/lib/y.ts", "A1.ts"]
+    let got: Vec<str> = []
+    for i in order(paths) { got.push(paths[i].clone()) }
+    assert got == ["src/lib/y.ts", "src/x.ts", "A1.ts", "a2.ts", "a10.ts", "b.ts"]
+}
+
+test "a folder holding one folder shares its line, and a shut one hides its files" {
+    let paths: Vec<str> = ["src/app/ui/a.ts", "src/app/ui/b.ts", "src/app/z.ts", "top.ts"]
+    let all: Vec<u64> = [0, 1, 2, 3]
+    let shut: Map<str, bool> = Map.new()
+    let open = rows(paths, all, shut)
+    assert open.len() == 6 && open[0].label == "src/app" && open[0].files == 3
+    assert open[1].label == "ui" && open[1].depth == 1 && open[2].label == "a.ts" && open[2].depth == 2
+    assert open[5].label == "top.ts" && open[5].file == 3
+    shut.insert("src/app/ui", true)
+    let some = rows(paths, all, shut)
+    assert some.len() == 4 && some[2].label == "z.ts"
+}

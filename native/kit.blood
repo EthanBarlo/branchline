@@ -31,17 +31,16 @@ pub fn button<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: s
         font: ui.Font.sized(12.5, ui.FACE_MEDIUM), pad: ui.Insets.xy(12.0, 6.0), radius: 6.0
         bg: .Some(bg), hover_bg: if ready { .Some(hot) } else { .None }, color: .Some(words), opacity: if ready { 1.0 } else { 0.45 }
     })
-    if ready { v.button_styled(key, label, st, move msg) } else { v.text(key, label, st); v.describe(ui.DISABLED, "") }
-}
-
-/// The look of a one-line text box.
-pub fn box_style<M>(mut v: ui.View<M>, k: branchline.theme.Look) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(k.canvas), border_w: 1.0, border: .Some(k.border_selected), radius: 5.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(k.text_primary) })
+    if ready { v.button_styled(key, label, st, move msg); return }
+    // Plain text has no background of its own, so the box around it carries the style.
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: st }) { mut v => v.text("label", label, ink(mut v, 12.5, ui.FACE_MEDIUM, words)) }
+    v.describe(ui.DISABLED, label)
 }
 
 /// A one-line text box, 30 points tall.
 pub fn field<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: str, value: str, send: |move str| -> M) {
-    let st = box_style(mut v, k)
+    // An empty box shows its label, which should look like a hint.
+    let st = v.style(ui.Style { bg: .Some(k.canvas), border_w: 1.0, border: .Some(k.border_selected), radius: 5.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(if value.len() == 0 { k.text_faint } else { k.text_primary }) })
     v.field(key, label, value, ui.FieldSpec { h: .Fixed(30.0), style: st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }, send)
 }
 
@@ -49,12 +48,12 @@ pub fn field<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: st
 pub fn check<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: str, on: bool, move msg: M) {
     let row = v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(4.0, 3.0), hover_bg: .Some(k.raised) })
     let tick = v.style(ui.Style {
-        font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center), radius: 4.0, border_w: 1.0
-        border: .Some(if on { k.accent } else { k.border_selected }), bg: .Some(if on { k.accent } else { k.canvas }), color: .Some(k.inset)
+        radius: 4.0, border_w: 1.0
+        border: .Some(if on { k.accent } else { k.border_selected }), bg: .Some(if on { k.accent } else { k.canvas })
     })
     let words = ink(mut v, 12.5, ui.FACE_REGULAR, k.text_default)
     v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: row }) { mut v =>
-        v.text_box("tick", if on { "\u{2713}" } else { "" }, .Fixed(16.0), .Fixed(16.0), tick)
+        v.row("tick", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: tick }) { mut v => if on { v.text("mark", "\u{2713}", ink(mut v, 11.0, ui.FACE_BOLD, k.inset)) } }
         v.text("label", label, words)
     }
     v.on_click(move msg)
@@ -104,4 +103,30 @@ pub fn item<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: str
         if hint.len() > 0 { v.text("hint", hint, quiet) }
     }
     v.on_click(move msg)
+}
+
+/// A Mac system symbol, such as `gearshape`.
+pub fn symbol<M>(mut v: ui.View<M>, key: str, name: str, size: f32, color: ui.Color) {
+    v.system_symbol(key, name, size + 4.0, size, 0u8, .Color { color })
+}
+
+/// A square button with a symbol. `label` is read out by VoiceOver.
+pub fn icon_button<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, name: str, label: str, on: bool, move msg: M) {
+    let st = v.style(ui.Style { radius: 6.0, bg: if on { .Some(k.interactive) } else { .None }, hover_bg: .Some(k.interactive), pressed_bg: .Some(k.hover) })
+    v.row(key, ui.Box { w: .Fixed(28.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        symbol(mut v, "symbol", name, 13.0, if on { k.text_strong } else { k.text_muted })
+    }
+    v.on_click(move msg)
+    v.describe(0u8, label)
+}
+
+/// A labelled box that opens a list when pressed.
+pub fn chooser<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, label: str, wide: ui.Sizing, mono: bool, ready: bool, move msg: M) {
+    let st = v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(9.0, 0.0), bg: .Some(k.surface), hover_bg: if ready { .Some(k.interactive) } else { .None }, border_w: 1.0, border: .Some(k.interactive), clip_children: true })
+    v.row(key, ui.Box { w: wide, h: .Fixed(26.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+        let words = ink(mut v, 12.0, if mono { ui.FACE_MONO } else { ui.FACE_MEDIUM }, if ready { k.text_default } else { k.text_faint })
+        if wide is .Hug { v.text("label", label, words) } else { v.text_box("label", label, .Fill, .Fixed(17.0), words) }
+        symbol(mut v, "more", "chevron.down", 8.0, k.text_faint)
+    }
+    if ready { v.on_click(move msg) }
 }

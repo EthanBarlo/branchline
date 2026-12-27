@@ -1,0 +1,83 @@
+/// Reads a comparison of two branches of a repository on this Mac, ready to draw.
+namespace branchline.read
+
+priv fn status_of(s: branchline.snapshot.Status) -> branchline.engine.Status {
+    match s {
+        .Added => .Added
+        .Modified => .Modified
+        .Deleted => .Deleted
+        .Renamed => .Renamed
+        .TypeChanged => .TypeChanged
+    }
+}
+
+/// Loads and highlights every `of`th file, starting at `from`, with object stores of its own.
+priv fn load_share(snap: branchline.snapshot.Snapshot, from: u64, of: u64) -> Vec<branchline.code.File> needs { std.sys.Fs } {
+    let stores: Vec<Option<git.object.Store>> = []
+    for _r in snap.repos { stores.push(.None) }
+    let out: Vec<branchline.code.File> = []
+    let i = from
+    while i < snap.files.len() {
+        let f = snap.files[i]
+        if stores[f.repo] is .None { stores[f.repo] = try { .Some(branchline.snapshot.open_store(snap.repos[f.repo])?) } catch { _ => .None } }
+        let d: branchline.engine.FileDiff = if std.mem.replace(mut stores[f.repo], .None) is .Some(st) {
+            let held = move st
+            let got: branchline.engine.FileDiff = try { branchline.snapshot.load(mut held, snap.repos[f.repo], f)? } catch {
+                branchline.snapshot.Failed { message } => branchline.engine.FileDiff { problem: message.clone() }
+                _ => branchline.engine.FileDiff { problem: "This file couldn't be read. Refresh to try again." }
+            }
+            stores[f.repo] = .Some(move held)
+            got
+        } else { branchline.engine.FileDiff { problem: "This file's repository couldn't be read." } }
+        let file = branchline.code.File.new(f.id.clone(), status_of(f.status), move d)
+        file.inner = f.path.clone()
+        file.folder = f.folder.clone()
+        file.was = if f.old_path is .Some(p) && p != f.path { p.clone() } else { "" }
+        file.fingerprint = f.fingerprint.clone()
+        file.working = f.working
+        out.push(move file)
+        i += of
+    }
+    out
+}
+
+
+priv fn short(id: Option<git.Oid>) -> str { if id is .Some(o) { o.short_hex(7) } else { "" } }
+
+/// Reads `base` against `feature`, or answers `.None` when that is still the comparison `known`.
+pub fn compare(w: branchline.desk.Want, feature: str) -> Option<branchline.desk.Found> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { branchline.snapshot.Failed } {
+    let snap = branchline.snapshot.snapshot(w.path, w.base, feature, w.working)?
+    if snap.fingerprint == w.known { return .None }
+    // Files are dealt out like cards, so one folder of big files doesn't land on one thread.
+    let hands: Vec<u64> = []
+    for i in 0..std.num.min(std.num.max(std.num.min(std.tasks.Tasks.width(), 8), 1), snap.files.len()) { hands.push(i) }
+    let done = std.tasks.par_map_dynamic(hands.view_of(), 1, { h => load_share(snap, h, hands.len()) })
+    let files: Vec<branchline.code.File> = Vec.with_capacity(snap.files.len())
+    for i in 0..snap.files.len() { files.push(std.mem.replace(mut done[i % hands.len()][i / hands.len()], branchline.code.File.new("", .Added, branchline.engine.FileDiff {}))) }
+    let reads: Vec<branchline.store.RepoRead> = []
+    let repos: Vec<branchline.desk.Repo> = []
+    for r in snap.repos {
+        reads.push(branchline.store.RepoRead { path: r.folder.clone(), unread: r.error is .Some(_) })
+        repos.push(branchline.desk.Repo { folder: r.folder.clone(), branch: r.branch.clone() ?? "", base: short(r.base_commit), head: short(r.head_commit), working: r.working, error: r.error.clone() ?? "" })
+    }
+    .Some(branchline.desk.Found { review: w.review.clone(), base: w.base.clone(), feature: feature.clone(), print: snap.fingerprint.clone(), files: move files, reads: move reads, repos: move repos, notices: snap.warnings.clone() })
+}
+
+/// The checked-out branch, empty when there is none.
+pub fn head(path: str) -> str needs { std.sys.Fs } {
+    try { git.refs.head_branch(git.open(path)?)? ?? "" } catch { _ => "" }
+}
+
+/// Local branches first, then remote ones without their `refs/` prefix.
+pub fn branches(path: str) -> Vec<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(path)?
+    let out: Vec<str> = []
+    for prefix in ["refs/heads/", "refs/remotes/"] {
+        let cut: u64 = if prefix == "refs/heads/" { 11 } else { 13 }
+        for ref in git.refs.list_refs(repo, prefix)? {
+            if ref.name.len() > cut && !ref.name.ends_with("/HEAD") { out.push(ref.name[cut..ref.name.len()].clone()) }
+        }
+    }
+    out
+}
+

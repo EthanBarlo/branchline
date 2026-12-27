@@ -1,0 +1,450 @@
+/// A box for writing several lines, with the usual Mac editing keys, undo, selection and input
+/// methods. Its height depends only on its text and width, so a virtual list can lay it out
+/// without drawing it. [[wrap]] also lays out finished comments, so both break the same way.
+namespace branchline.textbox
+
+pub const PT: f32 = 12.5
+pub const LINE_H: f32 = 18.0
+const PAD_X: f32 = 8.0
+const PAD_Y: f32 = 6.0
+const KEEP: u64 = 200
+
+pub fn font() -> ui.Font { ui.Font.sized(PT, ui.FACE_REGULAR) }
+
+/// How wide each character is in [[font]]. Measured once, because laying out text can't ask the
+/// system for sizes.
+pub struct Widths {
+    /// By character, for the 128 plain ones.
+    pub plain: Vec<f32>
+    /// Accented and other narrow letters, and full-width ones such as Chinese.
+    pub other: f32
+    pub full: f32
+}
+
+/// Every character the same width, for tests and the moment before the window has been measured.
+pub fn Widths.even(w: f32) -> Widths {
+    let plain: Vec<f32> = []
+    for _i in 0..128 { plain.push(w) }
+    Widths { plain: move plain, other: w, full: w * 2.0 }
+}
+
+pub fn Widths.measure(ask: str -> f32) -> Widths {
+    let plain: Vec<f32> = []
+    for i in 0..128 { plain.push(if i < 32 { 0.0 } else { ask(std.text.from_scalar(i.to_u32())) }) }
+    Widths { plain: move plain, other: ask("\u{e9}"), full: ask("\u{4e2d}") }
+}
+
+/// The width of the character starting with byte `c`. Later bytes of a character take none.
+priv fn Widths.of(w: Widths, c: u8) -> f32 {
+    if c < 128 { w.plain[c.to_u64()] } else if c < 192 { 0.0 } else if c >= 0xE1 { w.full } else { w.other }
+}
+
+/// One line as drawn: bytes `start..end` of the text, without the space or line break it wraps at.
+@derive(Copy, Eq, Show)
+pub struct Line { pub start: u64, pub end: u64 }
+
+/// Breaks text into lines no wider than `wide`: after spaces where possible, or inside a word too
+/// long for a line. Always answers at least one line.
+pub fn wrap(text: str, w: Widths, wide: f32) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let start: u64 = 0
+    let x: f32 = 0.0
+    // Where the line could break: the end of its last word, and where the next one starts.
+    let cut: Option<Line> = .None
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\n' {
+            out.push(Line { start, end: i })
+            start = i + 1
+            i = start
+            x = 0.0
+            cut = .None
+            continue
+        }
+        let step = w.of(c)
+        if x + step > wide && c != ' ' && i > start {
+            let next = if cut is .Some(k) { k } else { Line { start: i, end: i } }
+            out.push(Line { start, end: next.end })
+            start = next.start
+            x = 0.0
+            for k in start..i { x += w.of(text.byte(k)) }
+            cut = .None
+        }
+        x += step
+        if c == ' ' { cut = .Some(Line { start: i + 1, end: if cut is .Some(k) && k.start == i { k.end } else { i } }) }
+        i += 1
+    }
+    out.push(Line { start, end: text.len() })
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv struct Spot { priv caret: u64, priv anchor: u64 }
+
+priv struct Step { priv text: str, priv spot: Spot }
+
+pub struct Box {
+    pub text: str = ""
+    pub caret: u64 = 0
+    /// The other end of the selection; equal to `caret` when nothing is selected.
+    pub anchor: u64 = 0
+    /// What an input method is still composing, shown at the caret.
+    pub composing: str = ""
+    pub focused: bool = false
+    /// Where up and down aim, kept while moving through shorter lines.
+    priv goal: Option<f32> = .None
+    priv past: Vec<Step> = []
+    priv future: Vec<Step> = []
+    /// Whether the last change was typing, so a run of letters undoes together.
+    priv run: bool = false
+    /// Characters per press: a letter, a word or a line, set by double and triple clicks.
+    priv unit: u32 = 1
+}
+
+pub enum Msg {
+    Press { x: f32, y: f32, clicks: u32, extend: bool }
+    Drag { x: f32, y: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Type(str)
+    Compose(str)
+    Focus(bool)
+    /// Not for the box: the owner scrolls whatever the box sits in.
+    Wheel { dx: f32, dy: f32 }
+}
+
+/// What the owner should do after a message.
+pub enum Reply {
+    /// Nothing more to do.
+    None
+    Changed
+    Copy(str)
+    /// Read the clipboard, then call [[Box.insert]].
+    Paste
+    /// Command-Return, or Escape.
+    Finish
+    Cancel
+}
+
+pub fn Box.new(text: str) -> Box { Box { text: text.clone(), caret: text.len(), anchor: text.len() } }
+
+pub fn Box.from(b: Box) -> u64 { std.num.min(b.caret, b.anchor) }
+pub fn Box.to(b: Box) -> u64 { std.num.max(b.caret, b.anchor) }
+
+/// How tall the box is at `wide` points, between `least` and `most` lines.
+pub fn height(text: str, w: Widths, wide: f32, least: u64, most: u64) -> f32 {
+    let n = std.num.clamp(wrap(text, w, wide - PAD_X * 2.0).len(), least, most)
+    n.to_f32() * LINE_H + PAD_Y * 2.0
+}
+
+priv fn Box.place(mut b: Box, at: u64, extend: bool) {
+    b.caret = at
+    if !extend { b.anchor = at }
+    b.goal = .None
+    b.run = false
+}
+
+priv fn Box.keep(mut b: Box) {
+    if b.past.len() == KEEP { let _ = try { b.past.remove(0)?; true } catch { _ => false } }
+    b.past.push(Step { text: b.text.clone(), spot: Spot { caret: b.caret, anchor: b.anchor } })
+    b.future.clear()
+}
+
+/// Puts `text` in place of the selection. Typing one letter after another undoes as one step.
+pub fn Box.insert(mut b: Box, text: str, typed: bool) {
+    if !(typed && b.run && b.caret == b.anchor) { b.keep() }
+    let (from, to) = (b.from(), b.to())
+    b.text = "${b.text[0..from]}$text${b.text[to..b.text.len()]}"
+    b.place(from + text.len(), false)
+    b.run = typed && text != " " && text != "\n"
+}
+
+/// Moves one step back or forward through the changes. Answers whether there was one.
+priv fn Box.travel(mut b: Box, back: bool) -> bool {
+    let to = try { if back { b.past.pop()? } else { b.future.pop()? } } catch { std.NotFound {} => return false }
+    let now = Step { text: b.text.clone(), spot: Spot { caret: b.caret, anchor: b.anchor } }
+    if back { b.future.push(move now) } else { b.past.push(move now) }
+    b.text = to.text.clone()
+    b.caret = to.spot.caret
+    b.anchor = to.spot.anchor
+    b.goal = .None
+    b.run = false
+    true
+}
+
+/// The drawn line holding byte `at`. A caret at a wrap belongs to the line it starts.
+priv fn line_of(lines: Vec<Line>, at: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..lines.len() { if lines[i].start <= at { found = i } }
+    found
+}
+
+priv fn x_of(text: str, w: Widths, l: Line, at: u64) -> f32 {
+    let x: f32 = 0.0
+    for i in l.start..std.num.min(at, text.len()) { x += w.of(text.byte(i)) }
+    x
+}
+
+/// The character edge nearest `x` on a line.
+priv fn at_x(text: str, w: Widths, l: Line, x: f32) -> u64 {
+    let at = l.start
+    let sum: f32 = 0.0
+    while at < l.end {
+        let next = l.start + ui.edit_step(text, l.start, l.end - l.start, at - l.start, true, .Grapheme)
+        let step: f32 = 0.0
+        for i in at..next { step += w.of(text.byte(i)) }
+        if x < sum + step / 2.0 { return at }
+        sum += step
+        at = next
+    }
+    at
+}
+
+priv fn Box.hit(b: Box, w: Widths, wide: f32, x: f32, y: f32) -> u64 {
+    let lines = wrap(b.text, w, wide - PAD_X * 2.0)
+    let row = std.num.clamp((y - PAD_Y) / LINE_H, 0.0, (lines.len() - 1).to_f32())
+    at_x(b.text, w, lines[row.to_u64()], x - PAD_X)
+}
+
+/// The whole paragraph around `at`, as a triple click selects it.
+priv fn paragraph(text: str, at: u64) -> (u64, u64) {
+    let from = at
+    while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+    let to = at
+    while to < text.len() && text.byte(to) != '\n' { to += 1 }
+    (from, to)
+}
+
+priv fn Box.vertical(mut b: Box, w: Widths, wide: f32, down: bool, extend: bool) {
+    let lines = wrap(b.text, w, wide - PAD_X * 2.0)
+    let row = line_of(lines, b.caret)
+    let x = b.goal ?? x_of(b.text, w, lines[row], b.caret)
+    let at = if down {
+        if row + 1 < lines.len() { at_x(b.text, w, lines[row + 1], x) } else { b.text.len() }
+    } else if row > 0 { at_x(b.text, w, lines[row - 1], x) } else { 0u64 }
+    b.place(at, extend)
+    b.goal = .Some(x)
+}
+
+/// Where a key takes the caret. Line steps stop at the edge of the drawn line.
+priv fn Box.target(b: Box, w: Widths, wide: f32, right: bool, unit: ui.CaretUnit) -> u64 {
+    if unit is .Line {
+        let lines = wrap(b.text, w, wide - PAD_X * 2.0)
+        let l = lines[line_of(lines, b.caret)]
+        return if right { std.num.max(l.end, b.caret) } else { l.start }
+    }
+    ui.edit_step(b.text, 0, b.text.len(), b.caret, right, unit)
+}
+
+priv fn Box.press_key(mut b: Box, key: ui.KeyIn, mods: ui.Mods, w: Widths, wide: f32) -> Reply {
+    match key {
+        .Escape => return .Cancel
+        .Enter => {
+            if mods.cmd { return .Finish }
+            b.insert("\n", true)
+            return .Changed
+        }
+        .Up | .Down => {
+            let down = key is .Down
+            if mods.cmd { b.place(if down { b.text.len() } else { 0 }, mods.shift) } else { b.vertical(w, wide, down, mods.shift) }
+            return .None
+        }
+        _ => ()
+    }
+    match ui.edit_key(key, mods) {
+        .Pass => { if key is .Space && !mods.cmd && !mods.ctrl { b.insert(" ", true); return .Changed }; .None }
+        .SelectAll => { b.anchor = 0; b.caret = b.text.len(); .None }
+        .Copy => if b.caret == b.anchor { .None } else { .Copy(b.text[b.from()..b.to()].clone()) }
+        .Cut => {
+            if b.caret == b.anchor { return .None }
+            let cut = b.text[b.from()..b.to()].clone()
+            b.insert("", false)
+            .Copy(move cut)
+        }
+        .Paste => .Paste
+        .Undo => if b.travel(true) { .Changed } else { .None }
+        .Redo => if b.travel(false) { .Changed } else { .None }
+        .Move { unit, right, extend } => {
+            let at = if !extend && unit is .Grapheme && b.caret != b.anchor { if right { b.to() } else { b.from() } } else { b.target(w, wide, right, unit) }
+            b.place(at, extend)
+            .None
+        }
+        .Delete { unit, right } => {
+            if b.caret == b.anchor { b.anchor = b.target(w, wide, right, unit) }
+            if b.caret == b.anchor { return .None }
+            b.insert("", false)
+            .Changed
+        }
+    }
+}
+
+pub fn on(mut b: Box, move msg: Msg, w: Widths, wide: f32) -> Reply {
+    match move msg {
+        .Press { x, y, clicks, extend } => {
+            let at = b.hit(w, wide, x, y)
+            b.focused = true
+            b.unit = if extend { 1 } else { std.num.min(clicks, 3) }
+            b.place(at, extend)
+            if b.unit > 1 {
+                let (from, to) = if b.unit == 2 { ui.edit_run(b.text, 0, b.text.len(), at) } else { paragraph(b.text, at) }
+                b.anchor = from
+                b.caret = to
+            }
+            .None
+        }
+        .Drag { x, y } => {
+            let at = b.hit(w, wide, x, y)
+            if b.unit == 1 { b.place(at, true) } else {
+                let (from, to) = if b.unit == 2 { ui.edit_run(b.text, 0, b.text.len(), at) } else { paragraph(b.text, at) }
+                b.caret = if at < b.anchor { from } else { to }
+            }
+            .None
+        }
+        .Key { key, mods } => b.press_key(key, mods, w, wide)
+        .Type(text) => { b.composing = ""; b.insert(text, true); .Changed }
+        .Compose(text) => { b.composing = move text; .None }
+        .Wheel { .. } => .None
+        .Focus(on) => { b.focused = on; if !on { b.composing = "" }; .None }
+    }
+}
+
+/// Turns raw input into a message. Shortcuts the box doesn't use go on to the window.
+pub fn listen(e: ui.InputEvent) -> Option<Msg> {
+    match e.kind {
+        .Down { button, clicks } => if button is .Left { .Some(.Press { x: e.x, y: e.y, clicks, extend: e.mods.shift }) } else { .None }
+        .Move => .Some(.Drag { x: e.x, y: e.y })
+        .Key { key, .. } => {
+            let mine = match key {
+                .Enter | .Escape | .Up | .Down | .Space => !e.mods.ctrl
+                _ => !(ui.edit_key(key, e.mods) is .Pass)
+            }
+            if mine { .Some(.Key { key, mods: e.mods }) } else { .None }
+        }
+        .Text { text } => .Some(.Type(text.clone()))
+        .Composing { text, .. } => .Some(.Compose(text.clone()))
+        .Focus => .Some(.Focus(true))
+        .Blur => .Some(.Focus(false))
+        .Wheel { dx, dy, .. } => .Some(.Wheel { dx, dy })
+        _ => .None
+    }
+}
+
+/// Draws the box and hands its input to `send`. `held` says whether the left button is down in it,
+/// so plain pointer moves are left alone.
+pub fn draw<M>(mut v: ui.View<M>, k: branchline.theme.Look, key: str, hint: str, b: Box, w: Widths, wide: f32, high: f32, held: bool, send: |move Msg| -> M) {
+    let shell = v.style(ui.Style { bg: .Some(k.canvas), border_w: 1.0, border: .Some(if b.focused { k.focus } else { k.border_selected }), radius: 5.0, clip_children: true })
+    let words = v.style(ui.Style { font: font(), color: .Some(k.text_primary), skip_text_measure: true })
+    // While composing, the unfinished text is shown in place and underlined.
+    let shown = if b.composing.len() > 0 { "${b.text[0..b.caret]}${b.composing}${b.text[b.caret..b.text.len()]}" } else { b.text.clone() }
+    let caret = b.caret + b.composing.len()
+    let lines = wrap(shown, w, wide - PAD_X * 2.0)
+    let row = line_of(lines, caret)
+    // Scrolled so the caret stays in view.
+    let room = std.num.max(((high - PAD_Y * 2.0) / LINE_H).to_u64(), 1)
+    let first = if row >= room { row + 1 - room } else { 0u64 }
+    v.stack(key, ui.Box { w: .Fixed(wide), h: .Fixed(high), style: shell }) { mut v =>
+        if shown.len() == 0 {
+            v.text("hint", hint, v.style(ui.Style { font: font(), color: .Some(k.text_faint), pad: ui.Insets.xy(PAD_X, PAD_Y) }))
+        }
+        for i in first..std.num.min(lines.len(), first + room) {
+            let l = lines[i]
+            let y = PAD_Y + (i - first).to_f32() * LINE_H
+            if b.composing.len() == 0 && b.caret != b.anchor && b.from() <= l.end && b.to() > l.start {
+                let from = std.num.max(b.from(), l.start)
+                let to = std.num.min(b.to(), l.end)
+                let x0 = v.measure_text(shown[l.start..from], font())
+                let x1 = v.measure_text(shown[l.start..to], font())
+                let past = b.to() > l.end && i + 1 < lines.len()
+                patch(mut v, "sel$i", PAD_X + x0, y, x1 - x0 + (if past { 5.0 } else { 0.0 }), LINE_H, k.selection)
+            }
+            let at = v.style(ui.Style { pad: ui.Insets { left: PAD_X, top: y, right: 0.0, bottom: 0.0 } })
+            v.col("line$i", ui.Box { w: .Fixed(wide), h: .Fixed(y + LINE_H), style: at }) { mut v =>
+                v.text_box("t", shown[l.start..l.end], .Fill, .Fixed(LINE_H), words)
+            }
+        }
+        if b.focused {
+            let l = lines[row]
+            let x = PAD_X + v.measure_text(shown[l.start..std.num.min(caret, l.end)], font())
+            let y = PAD_Y + (row - first).to_f32() * LINE_H
+            if b.composing.len() > 0 {
+                let from = PAD_X + v.measure_text(shown[l.start..std.num.max(b.caret, l.start)], font())
+                patch(mut v, "composing", from, y + LINE_H - 2.0, std.num.max(x - from, 0.0), 1.0, k.focus)
+            }
+            patch(mut v, "caret", x, y + 1.0, 1.5, LINE_H - 2.0, k.text_strong)
+        }
+    }
+    v.on_input { move e =>
+        if e.kind is .Move && !held { return .Pass }
+        match listen(e) { .Some(m) => .Send(send(move m)), .None => .Pass }
+    }
+}
+
+/// A filled rectangle at a place inside a stack.
+priv fn patch<M>(mut v: ui.View<M>, key: str, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let at = v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    let fill = v.style(ui.Style { bg: .Some(ink) })
+    v.col(key, ui.Box { w: .Fixed(x + w), h: .Fixed(y + h), style: at }) { mut v => v.rect("fill", ui.Box { w: .Fixed(w), h: .Fixed(h), style: fill }) }
+}
+
+priv fn cuts(text: str, columns: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in wrap(text, Widths.even(1.0), columns.to_f32()) { out.push(text[l.start..l.end].clone()) }
+    out
+}
+
+test "text wraps at spaces, then inside words that are too long" {
+    assert cuts("one two three", 7) == ["one two", "three"]
+    assert cuts("one  two", 4) == ["one", "two"]
+    assert cuts("abcdefgh ij", 4) == ["abcd", "efgh", "ij"]
+    assert cuts("a\n\nb\n", 9) == ["a", "", "b", ""]
+    assert cuts("", 5) == [""]
+}
+
+priv fn press(mut b: Box, key: ui.KeyIn, mods: ui.Mods) -> Reply { on(mut b, .Key { key, mods }, Widths.even(10.0), 116.0) }
+
+test "typing, deleting and undo" {
+    let b = Box.new("")
+    for c in ["h", "i"] { let _ = on(mut b, .Type(c.clone()), Widths.even(10.0), 116.0) }
+    let _ = press(mut b, .Enter, ui.Mods {})
+    let _ = on(mut b, .Type("you"), Widths.even(10.0), 116.0)
+    assert b.text == "hi\nyou"
+    let _ = press(mut b, .Backspace, ui.Mods { opt: true })
+    assert b.text == "hi\n"
+    let _ = press(mut b, .Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert b.text == "hi\nyou"
+    let _ = press(mut b, .Char { ch: 'z' }, ui.Mods { cmd: true })
+    let _ = press(mut b, .Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert b.text == ""
+    let _ = press(mut b, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+    assert b.text == "hi\n" || b.text == "hi"
+}
+
+test "up and down keep their column through a short line" {
+    let b = Box.new("abcdef\nx\nabcdef")
+    let _ = press(mut b, .Left, ui.Mods {})
+    let _ = press(mut b, .Up, ui.Mods {})
+    assert b.caret == 8
+    let _ = press(mut b, .Up, ui.Mods {})
+    assert b.caret == 5
+    let _ = press(mut b, .Down, ui.Mods { shift: true })
+    assert b.caret == 8 && b.anchor == 5
+}
+
+test "clicks find characters, words and paragraphs" {
+    let b = Box.new("one two\nthree")
+    let w = Widths.even(10.0)
+    let _ = on(mut b, .Press { x: 8.0 + 44.0, y: 10.0, clicks: 1, extend: false }, w, 116.0)
+    assert b.caret == 4 && b.anchor == 4
+    let _ = on(mut b, .Press { x: 8.0 + 44.0, y: 10.0, clicks: 2, extend: false }, w, 116.0)
+    assert b.from() == 4 && b.to() == 7
+    let _ = on(mut b, .Press { x: 8.0, y: 30.0, clicks: 3, extend: false }, w, 116.0)
+    assert b.from() == 8 && b.to() == 13
+    assert on(mut b, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, w, 116.0) is .Copy(t) && t == "three"
+}
+
+test "a box grows with its text and stops at its limit" {
+    let w = Widths.even(10.0)
+    assert height("", w, 116.0, 1, 5) == LINE_H + 12.0
+    assert height("a\nb\nc", w, 116.0, 1, 5) == LINE_H * 3.0 + 12.0
+    assert height("a\nb\nc\nd\ne\nf\ng", w, 116.0, 1, 5) == LINE_H * 5.0 + 12.0
+}
